@@ -46,6 +46,11 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
 4. Brand fonts/logo; Canva brand templates with autofill fields.
 5. Refine agent instructions with the owner's feedback.
 
+## Demo for the owner
+`python -m app.demo` runs one full editorial day in test mode against a separate database (use `DATABASE_URL=.../studio_demo`):
+trend scan, plan, writing, QC, visuals, social, owner decisions (2 approved, 1 sent back for revision), simulated publishing
+and the evening Growth report. Published walkthrough: https://claude.ai/artifact/1iNXAMjwrqbRrBa3ubnJbK
+
 ## How to resume development
 ```
 su postgres -c "/usr/lib/postgresql/16/bin/pg_ctl -D /tmp/pg/data -l /tmp/pg/log -o '-p 5432 -k /tmp/pg' start"
