@@ -1,0 +1,101 @@
+{
+  "name": "WF99 Studio error handler",
+  "nodes": [
+    {
+      "id": "63b7a2ec-7bf7-520b-add0-ed58daed9bdd",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "91dd8e87-bc63-53b3-ab8c-c0cfdd86a844",
+      "name": "Sign error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst e = $json;\nconst body = JSON.stringify({\n  workflow: (e.workflow && e.workflow.name) || 'unknown',\n  execution_id: e.execution && e.execution.id ? String(e.execution.id) : null,\n  node: e.execution && e.execution.lastNodeExecuted || null,\n  message: (e.execution && e.execution.error && e.execution.error.message) || 'unknown error',\n});\nconst ts = Math.floor(Date.now() / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { body, ts, sig } }];"
+      }
+    },
+    {
+      "id": "49dacb3b-e4be-58ed-b350-c5593d385b03",
+      "name": "Studio error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/error",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Studio-Timestamp",
+              "value": "={{ $json.ts }}"
+            },
+            {
+              "name": "X-Studio-Signature",
+              "value": "={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "active": false,
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Sign error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign error": {
+      "main": [
+        [
+          {
+            "node": "Studio error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Belgrade"
+  },
+  "tags": [
+    {
+      "name": "cliche-studio"
+    }
+  ],
+  "pinData": {}
+}

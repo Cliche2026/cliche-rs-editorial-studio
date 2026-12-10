@@ -1,0 +1,56 @@
+# Cliché Editorial Studio: progress
+
+Updated: 2026-12-10. Architecture: approved proposal (Claude Doc CSemDyLxcM7Wd5x6x54yMN).
+
+## Status in one line
+The whole system runs end to end in **test mode**: 9 operational agents plus 2 registered but disabled (Commercial, Affiliate), DB-enforced approval and publishing gate, dashboard (Serbian Latin / English), n8n workflows, and deploy files. **No live integration is connected or verified yet.** Every external call (AI, WordPress, Meta, Canva, GA4/GSC, Telegram) is simulated and labelled `[TEST]` / `SIMULACIJA` until credentials are added and the owner switches that integration to live.
+
+## Done (tested here)
+| Area | What works | Verified by |
+|---|---|---|
+| Infra / DB | Postgres 16 + pgvector, migrations 001–004, idempotent seed | migrate + seed run twice |
+| Auth / roles | bcrypt + TOTP 2FA + JWT; owner (approves, live, budget) vs admin (technical, cannot approve) vs editor vs viewer | test_api.py, test_gate.py |
+| Approval gate | approval bound to exact content hash (text + images / post); any edit invalidates it; publishing only through `claim_publication_job`; one open job and one publication per channel+content; `unknown` outcome never auto-retried, only reconciled | test_gate.py (14 tests) |
+| Agent runtime | versioned instructions, rollback, pause/disable, daily limit, per-agent budget with reservation, KB retrieval, untrusted-data wrapping, JSON schema + repair, cost events | test_pipeline.py |
+| Agents (9) | Trend, Editor-in-Chief, Writer, Horoscope (real ephemeris), QC & SEO (+ deterministic checks), Designer (Pillow templates; Canva Autofill adapter), Web Publisher, Social, Growth & Analytics | full simulated day: topics → plan → articles → QC → visuals → social → awaiting approval → approve → publish (simulated) |
+| Agent page | run now, test, preview, edit instructions (new version), provider/model, compare models, data sources, schedule, daily limit, budget, history, performance, feedback, versions, rollback, enable/pause | dashboard + API tests |
+| Budget | EUR 40 limit, fixed costs counted, normal/economy/critical/blocked levels, per-agent budgets, missing price ⇒ paid call blocked | test_pipeline.py |
+| Dashboard | 14 pages, mobile layout, approval preview/edit/approve/reject/revision/schedule, social previews, calendar, analytics, costs, settings (integrations, users, 2FA, audit) | `npm run build` clean; screenshots desktop + mobile, no console errors |
+| n8n | 8 workflow exports (dispatcher, production, publishing, budget, feedback, archive, manual full day, error handler), HMAC-signed, idempotent | test_n8n_exports.py; signing JS executed in Node against the API (signed call 200, retry = duplicate, tampered = 401) |
+| Deploy | Dockerfile, docker-compose (Postgres+pgvector, API, n8n, Caddy, nightly backups), .env.example, WordPress helper plugin | compose YAML parsed; **image build not run** (no Docker daemon in dev container) |
+
+Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
+
+## Simulated, not live (needs credentials + owner OK)
+| Integration | Needed from Cliché | Notes |
+|---|---|---|
+| OpenAI (text, images, embeddings) | API key on a Cliché-owned account, spending limit set in OpenAI | prices verified 2026-12-09; first live call needs owner OK |
+| WordPress | dedicated Author user + application password; helper plugin on a **staging copy** first | plugin must not go on live site without explicit OK |
+| Meta (IG + FB) | Meta app, Page + IG Business link, long-lived Page token with publish + insights scopes | |
+| Canva | Developer Portal integration (client id/secret), OAuth connect from Settings; brand templates with autofill fields | Autofill + brand templates are available on Canva Pro per canva.dev (account needs MFA). Programmatic templates are the fallback |
+| GA4 + Search Console | service account JSON, added to GA4 property and GSC | |
+| Telegram (notifications) | bot token + chat id | optional; dashboard notifications work without it |
+| Hosting | VPS (≈ €7/month) + DNS for studio.cliche.rs and n8n.studio.cliche.rs | Supabase optional instead of bundled Postgres |
+
+## Known issues / limits
+- Dev container blocks RSS hosts and cliche.rs, so feeds and the archive import were only tested with simulated items.
+- Live adapters are written to the official API docs but have never made a real call.
+- Docker image build and the compose stack were not run here.
+- Brand fonts and logo not yet in `brand/` (renderer falls back to DejaVu).
+- Agent instructions are first drafts in Serbian; owner is expected to refine them in the dashboard (versioned).
+
+## Remaining
+1. Deploy on Cliché VPS, run E2E in test mode there.
+2. Add credentials one integration at a time; check connection from Settings; owner switches to live (needs 2FA).
+3. Staging WordPress test of the helper plugin and first real publish.
+4. Brand fonts/logo; Canva brand templates with autofill fields.
+5. Refine agent instructions with the owner's feedback.
+
+## How to resume development
+```
+su postgres -c "/usr/lib/postgresql/16/bin/pg_ctl -D /tmp/pg/data -l /tmp/pg/log -o '-p 5432 -k /tmp/pg' start"
+cd api && ../.venv/bin/python -m app.migrate && ../.venv/bin/python -m app.seed --owner-email x --owner-password y
+../.venv/bin/uvicorn app.main:app --port 8000      # dashboard served from web/dist
+cd ../web && npm run dev                            # or: npm run build
+python n8n/build_workflows.py                       # regenerate n8n exports
+```

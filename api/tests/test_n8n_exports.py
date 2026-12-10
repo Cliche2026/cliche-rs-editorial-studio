@@ -1,0 +1,32 @@
+"""The n8n exports must call only real Studio actions, sign every call, and keep workflows inactive on import."""
+import json
+import pathlib
+
+from app.services import actions
+
+WF = pathlib.Path(__file__).resolve().parents[2] / "n8n" / "workflows"
+
+
+def test_exports_call_real_actions_and_are_signed():
+    files = sorted(WF.glob("*.json"))
+    assert len(files) >= 8
+    for f in files:
+        wf = json.loads(f.read_text())
+        assert wf["active"] is False, f.name
+        names = {n["name"] for n in wf["nodes"]}
+        for n in wf["nodes"]:
+            if n["type"] == "n8n-nodes-base.httpRequest":
+                url = n["parameters"]["url"]
+                path = url.split("}}", 1)[1]
+                if path.startswith("/api/n8n/run/"):
+                    action = path.rsplit("/", 1)[1]
+                    assert action == "dispatch" or action in actions.ACTIONS, (f.name, action)
+                else:
+                    assert path == "/api/n8n/error"
+                hdrs = {h["name"] for h in n["parameters"]["headerParameters"]["parameters"]}
+                assert {"X-Studio-Timestamp", "X-Studio-Signature"} <= hdrs
+        for src, c in wf["connections"].items():
+            assert src in names
+            for out in c["main"]:
+                for link in out:
+                    assert link["node"] in names

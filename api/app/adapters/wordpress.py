@@ -34,6 +34,15 @@ def _base() -> str:
 def find_existing(key: str, slug: str) -> dict | None:
     """Reconciliation lookup: a post with our idempotency key (or, failing that, our slug)."""
     with httpx.Client(timeout=get_settings().http_timeout, headers=_auth()) as c:
+        # 1) by idempotency key (needs the Cliché Studio Helper plugin; WordPress may have changed the slug)
+        r = c.get(f"{_base()}/posts", params={"cliche_studio_key": key, "status": "publish,future,draft,pending,private",
+                                              "context": "edit", "_fields": "id,link,slug,status,meta"})
+        if r.status_code >= 400:
+            raise UnknownOutcome(f"lookup failed {r.status_code}")
+        for p in r.json():
+            if (p.get("meta") or {}).get("_cliche_studio_key") == key:
+                return p
+        # 2) by slug (fallback when the plugin is missing and meta is not exposed)
         r = c.get(f"{_base()}/posts", params={"slug": slug, "status": "publish,future,draft,pending,private",
                                               "context": "edit", "_fields": "id,link,slug,status,meta"})
         if r.status_code >= 400:

@@ -1,0 +1,199 @@
+{
+  "name": "WF01 Studio production pipeline",
+  "nodes": [
+    {
+      "id": "b24a015f-9349-5759-9a5e-97c346f9c00d",
+      "name": "Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "d88d213f-578d-551e-a91f-da9fb14d7619",
+      "name": "Sign tasks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'tasks';\nconst bucketSeconds = 600;\nconst now = Date.now();\nconst trig = $('Schedule').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${action}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+      }
+    },
+    {
+      "id": "bd9634fb-d64c-5314-ad03-90f97d9a9554",
+      "name": "Studio tasks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/tasks",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Studio-Timestamp",
+              "value": "={{ $json.ts }}"
+            },
+            {
+              "name": "X-Studio-Signature",
+              "value": "={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "ee10d20a-9e3a-5ccd-9af3-cb84c922b198",
+      "name": "Sign advance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'advance';\nconst bucketSeconds = 600;\nconst now = Date.now();\nconst trig = $('Schedule').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${action}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+      }
+    },
+    {
+      "id": "7c528e83-be3b-5eb8-a07c-8339a88cda93",
+      "name": "Studio advance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/advance",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Studio-Timestamp",
+              "value": "={{ $json.ts }}"
+            },
+            {
+              "name": "X-Studio-Signature",
+              "value": "={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "c88a858e-cee3-5040-873b-0d57388e0407",
+      "name": "Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -220
+      ],
+      "parameters": {
+        "content": "Every 10 min. Writer runs open tasks, then QC > design > social advance each article one step. Nothing is published here: finished items wait for owner approval.",
+        "width": 420,
+        "height": 160
+      }
+    }
+  ],
+  "connections": {
+    "Schedule": {
+      "main": [
+        [
+          {
+            "node": "Sign tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign tasks": {
+      "main": [
+        [
+          {
+            "node": "Studio tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Studio tasks": {
+      "main": [
+        [
+          {
+            "node": "Sign advance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign advance": {
+      "main": [
+        [
+          {
+            "node": "Studio advance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Belgrade",
+    "saveManualExecutions": true,
+    "errorWorkflow": "WF99 Studio error handler"
+  },
+  "tags": [
+    {
+      "name": "cliche-studio"
+    }
+  ],
+  "pinData": {}
+}

@@ -1,0 +1,10 @@
+{$STUDIO_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy api:8000
+	header Strict-Transport-Security "max-age=31536000"
+}
+
+{$N8N_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy n8n:5678
+}

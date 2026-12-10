@@ -88,5 +88,11 @@ def _internal_scheduler() -> None:
 @app.on_event("startup")
 def startup() -> None:
     import os
+    s = get_settings()
+    if s.is_production:
+        weak = [n for n, v in (("STUDIO_JWT_SECRET", s.jwt_secret), ("STUDIO_SERVICE_TOKEN", s.service_token))
+                if len(v) < 32 or v.startswith("dev")]
+        if weak:
+            raise RuntimeError("refusing to start in production with weak/default secrets: " + ", ".join(weak))
     if os.environ.get("STUDIO_INTERNAL_SCHEDULER", "false").lower() == "true":
         threading.Thread(target=_internal_scheduler, daemon=True).start()
