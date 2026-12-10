@@ -1,0 +1,249 @@
+"""Idempotent seed of reference data: categories, agents (+ initial instruction versions from agents/instructions),
+integrations, settings, sources, zodiac signs, design templates and verified model prices.
+
+Usage: python -m app.seed [--owner-email x --owner-password y --owner-name z]
+"""
+import argparse
+
+from psycopg.types.json import Jsonb
+
+from . import db
+from .agents.schemas import BY_AGENT
+from .config import get_settings
+from .security import hash_password
+
+CATEGORIES = [
+    # slug, sr, en, wp_category_id (None until mapped from cliche.rs), target share %
+    ("moda", "Moda", "Fashion", None, 18), ("lepota", "Lepota", "Beauty", None, 16),
+    ("lifestyle", "Lifestyle", "Lifestyle", None, 16), ("horoskop", "Horoskop", "Horoscope", None, 10),
+    ("zabava", "Zabava", "Entertainment", None, 14), ("mans-world", "Man's World", "Man's World", None, 10),
+    ("zdravlje", "Zdravlje", "Health", None, 10),
+]
+SECTIONS = [
+    ("the-cliche-edit", "The Cliché Edit", "The Cliché Edit",
+     "Nedeljni izbor mode, proizvoda, destinacija, trendova i uredničkih preporuka."),
+    ("the-belgrade-edit", "The Belgrade Edit", "The Belgrade Edit",
+     "Premium lokalni vodič: nova mesta, restorani, kulturni događaji, izložbe i urbani život u Beogradu."),
+    ("cliche-people", "Cliché People", "Cliché People",
+     "Originalni intervjui. Samo na osnovu stvarnih intervjua, odobrenih transkripata ili verifikovanog materijala."),
+    ("cliche-select", "Cliché Select", "Cliché Select",
+     "Kurirane preporuke proizvoda; kasnije affiliate i partnerstva."),
+]
+
+# key, number, name_sr, name_en, role_sr, provider, model, temperature, max_tokens, budget eur, daily limit, status, commercial, schedule
+AGENTS = [
+    ("editor_in_chief", 1, "Glavni urednik", "Editor-in-Chief", "Vodi tim, pravi planove i dodeljuje zadatke",
+     "openai", "gpt-6.1-terra", 0.5, 6000, 2.5, 6, "enabled", False,
+     [{"cron": "15 7 * * *", "task": "daily_plan", "label": "Dnevni plan"},
+      {"cron": "0 20 * * *", "task": "daily_review", "label": "Večernji pregled"},
+      {"cron": "0 8 * * 1", "task": "weekly_plan", "label": "Nedeljni plan"},
+      {"cron": "0 9 1 * *", "task": "monthly_plan", "label": "Mesečni plan"}]),
+    ("trend_intelligence", 2, "Trendovi i tržišni uvid", "Trend & Market Intelligence",
+     "Prati izvore i predlaže 15–20 tema dnevno", "openai", "gpt-6.1-terra", 0.7, 8000, 4.0, 4, "enabled", False,
+     [{"cron": "0 6 * * *", "task": "scan", "label": "Jutarnje skeniranje"},
+      {"cron": "0 12 * * *", "task": "scan_quick", "label": "Podnevna provera"},
+      {"cron": "0 17 * * *", "task": "scan_quick", "label": "Popodnevna provera"}]),
+    ("content_writer", 3, "Pisac sadržaja", "Content Writer", "Piše originalne premium tekstove",
+     "openai", "gpt-6.2-sol", 0.8, 9000, 11.0, 8, "enabled", False, []),
+    ("horoscope", 4, "Horoskop specijalista", "Horoscope Specialist", "Dnevni, nedeljni, mesečni i ljubavni horoskop",
+     "openai", "gpt-6.2-sol", 0.9, 9000, 2.5, 4, "enabled", False,
+     [{"cron": "0 14 * * *", "task": "horoscope_daily", "label": "Sutrašnji dnevni horoskop"},
+      {"cron": "0 14 * * 4", "task": "horoscope_weekly", "label": "Nedeljni horoskop"},
+      {"cron": "0 14 25 * *", "task": "horoscope_monthly", "label": "Mesečni horoskop"}]),
+    ("quality_control", 5, "Kontrola kvaliteta i SEO", "Quality Control & SEO", "Proverava tačnost, jezik i SEO",
+     "openai", "gpt-6.1-terra", 0.2, 4000, 4.5, 20, "enabled", False, []),
+    ("designer", 6, "Art direktor i dizajner", "Art Director & Designer", "Vizuali za sajt i mreže",
+     "openai", "gpt-6-luna", 0.6, 2000, 4.0, 12, "enabled", False, []),
+    ("web_publisher", 7, "Objavljivanje na sajt", "WordPress Publishing", "Objavljuje samo odobren sadržaj",
+     "none", "none", 0, 0, 0, 50, "enabled", False,
+     [{"cron": "*/5 * * * *", "task": "publish_due", "label": "Objava zakazanog"}]),
+    ("social_media", 8, "Menadžer društvenih mreža", "Social Media Manager", "Objave za Instagram i Facebook",
+     "openai", "gpt-6.1-terra", 0.8, 4000, 1.5, 10, "enabled", False, []),
+    ("growth_analytics", 9, "Rast i analitika", "Growth & Analytics", "Analiza rezultata i preporuke",
+     "openai", "gpt-6-luna", 0.3, 4000, 1.0, 4, "enabled", False,
+     [{"cron": "0 3 * * *", "task": "collect", "label": "Prikupljanje analitike"},
+      {"cron": "0 20 * * *", "task": "report_daily", "label": "Dnevni izveštaj"},
+      {"cron": "0 9 * * 1", "task": "report_weekly", "label": "Nedeljni izveštaj"},
+      {"cron": "0 9 1 * *", "task": "report_monthly", "label": "Mesečni izveštaj"}]),
+    ("commercial", 10, "Komercijalni agent", "Commercial Agent", "Partnerstva i sponzorisani sadržaj (kasnije)",
+     "openai", "gpt-6.1-terra", 0.7, 4000, 0, 0, "disabled", True, []),
+    ("affiliate", 11, "Affiliate agent", "Affiliate Agent", "Cliché Select i affiliate linkovi (kasnije)",
+     "openai", "gpt-6.1-terra", 0.7, 4000, 0, 0, "disabled", True, []),
+]
+
+INTEGRATIONS = [
+    # key, name, publishing?, secret env names, config
+    ("openai", "OpenAI (tekst, slike, embedding)", False, ["OPENAI_API_KEY"], {"base_url": "https://api.openai.com/v1"}),
+    ("anthropic", "Anthropic (alternativni model)", False, ["ANTHROPIC_API_KEY"], {}),
+    ("wordpress", "WordPress — cliche.rs", True, ["WP_USERNAME", "WP_APP_PASSWORD"],
+     {"base_url": "https://cliche.rs", "post_status_on_publish": "publish", "default_author_id": None,
+      "yoast_fields_via": "cliche-studio-helper plugin (needs authorisation)"}),
+    ("meta", "Meta — Instagram i Facebook", True, ["META_PAGE_TOKEN"],
+     {"graph_version": "v24.0", "page_id": None, "ig_user_id": None}),
+    ("canva", "Canva Connect API", False, ["CANVA_CLIENT_ID", "CANVA_CLIENT_SECRET", "CANVA_REFRESH_TOKEN"],
+     {"brand_kit": None, "use_for_formats": ["ig_post", "ig_carousel", "ig_story", "fb_post", "horoscope_ig"]}),
+    ("ga4", "Google Analytics 4 (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"property_id": None}),
+    ("gsc", "Google Search Console (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"site_url": "sc-domain:cliche.rs"}),
+    ("wp_archive", "cliche.rs arhiva (javni REST, čitanje)", False, [], {"base_url": "https://cliche.rs", "per_page": 100}),
+    ("telegram", "Telegram obaveštenja", False, ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"], {}),
+    ("n8n", "n8n orkestracija", False, ["N8N_WEBHOOK_SECRET", "STUDIO_SERVICE_TOKEN"], {}),
+]
+
+SETTINGS = {
+    "publishing_paused": False,
+    "paused_channels": [],
+    "agents_paused": False,
+    "editors_can_approve": False,
+    "qc_max_revisions": 2,
+    "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
+                   "fb_posts_per_day": 2, "ai_images_per_day": 2, "horoscope_daily": True},
+    "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
+               "fixed_monthly": [{"name": "VPS (n8n + API)", "eur": 7.0}, {"name": "Off-site backup", "eur": 0.5}],
+               "batch_where_possible": True},
+    "timezone": "Europe/Belgrade",
+    "publish_slots": ["08:00", "11:00", "14:00", "18:00", "21:00"],
+    "brand": {"ivory": "#FAF7F2", "black": "#111111", "champagne": "#B89B6A", "name": "CLICHÉ"},
+}
+
+SOURCES = [
+    ("Vogue", "https://www.vogue.com/feed/rss", "en", "international", "moda", 5),
+    ("ELLE", "https://www.elle.com/rss/all.xml/", "en", "international", "moda", 4),
+    ("Harper's Bazaar", "https://www.harpersbazaar.com/rss/all.xml/", "en", "international", "moda", 4),
+    ("GQ", "https://www.gq.com/feed/rss", "en", "international", "mans-world", 4),
+    ("Esquire", "https://www.esquire.com/rss/all.xml/", "en", "international", "mans-world", 4),
+    ("Allure", "https://www.allure.com/feed/rss", "en", "international", "lepota", 4),
+    ("Byrdie", "https://www.byrdie.com/rss", "en", "international", "lepota", 3),
+    ("Cosmopolitan", "https://www.cosmopolitan.com/rss/all.xml/", "en", "international", "lifestyle", 3),
+    ("Grazia", "https://graziadaily.co.uk/feed/", "en", "international", "moda", 3),
+    ("People", "https://people.com/feed/", "en", "international", "zabava", 3),
+    ("Condé Nast Traveler", "https://www.cntraveler.com/feed/rss", "en", "international", "lifestyle", 4),
+    ("Time Out", "https://www.timeout.com/rss", "en", "international", "lifestyle", 3),
+    ("Journal.rs", "https://www.journal.rs/feed/", "sr", "serbia", "lifestyle", 3),
+    ("Buro 24/7", "https://www.buro247.rs/feed", "sr", "serbia", "moda", 3),
+]
+
+ZODIAC = [
+    ("ovan", 1, "Ovan", "Aries", "21. mart – 20. april", "vatra", "kardinalni", "Mars", ["hrabrost", "inicijativa", "energija"]),
+    ("bik", 2, "Bik", "Taurus", "21. april – 20. maj", "zemlja", "fiksni", "Venera", ["stabilnost", "čulnost", "istrajnost"]),
+    ("blizanci", 3, "Blizanci", "Gemini", "21. maj – 20. jun", "vazduh", "promenljivi", "Merkur", ["radoznalost", "komunikacija", "duh"]),
+    ("rak", 4, "Rak", "Cancer", "21. jun – 22. jul", "voda", "kardinalni", "Mesec", ["nežnost", "intuicija", "dom"]),
+    ("lav", 5, "Lav", "Leo", "23. jul – 22. avgust", "vatra", "fiksni", "Sunce", ["šarm", "kreativnost", "velikodušnost"]),
+    ("devica", 6, "Devica", "Virgo", "23. avgust – 22. septembar", "zemlja", "promenljivi", "Merkur", ["preciznost", "briga", "analiza"]),
+    ("vaga", 7, "Vaga", "Libra", "23. septembar – 22. oktobar", "vazduh", "kardinalni", "Venera", ["harmonija", "estetika", "diplomatija"]),
+    ("skorpija", 8, "Škorpija", "Scorpio", "23. oktobar – 21. novembar", "voda", "fiksni", "Pluton i Mars", ["strast", "dubina", "transformacija"]),
+    ("strelac", 9, "Strelac", "Sagittarius", "22. novembar – 21. decembar", "vatra", "promenljivi", "Jupiter", ["optimizam", "avantura", "sloboda"]),
+    ("jarac", 10, "Jarac", "Capricorn", "22. decembar – 20. januar", "zemlja", "kardinalni", "Saturn", ["ambicija", "disciplina", "odgovornost"]),
+    ("vodolija", 11, "Vodolija", "Aquarius", "21. januar – 19. februar", "vazduh", "fiksni", "Uran i Saturn", ["originalnost", "nezavisnost", "vizija"]),
+    ("ribe", 12, "Ribe", "Pisces", "20. februar – 20. mart", "voda", "promenljivi", "Neptun i Jupiter", ["mašta", "empatija", "umetnost"]),
+]
+
+# Template layouts are interpreted by services/renderer.py (programmatic fallback to Canva).
+def _layout(kind: str) -> dict:
+    base = {"background": "palette", "margin": 0.07, "logo": True}
+    if kind == "web_featured":
+        return {**base, "image_area": [0, 0, 0.58, 1], "text_area": [0.62, 0.12, 0.96, 0.88],
+                "kicker_size": 0.032, "title_size": 0.075, "align": "left"}
+    if kind in ("ig_post", "fb_post", "sponsored_ig"):
+        return {**base, "image_area": [0, 0, 1, 0.62], "text_area": [0.08, 0.66, 0.92, 0.95],
+                "kicker_size": 0.028, "title_size": 0.06, "align": "left",
+                "label": "SPONZORISANO" if kind == "sponsored_ig" else None}
+    if kind == "ig_carousel":
+        return {**base, "image_area": None, "text_area": [0.1, 0.2, 0.9, 0.85], "kicker_size": 0.03,
+                "title_size": 0.07, "body_size": 0.036, "align": "left", "page_numbers": True}
+    if kind == "ig_story":
+        return {**base, "image_area": [0, 0, 1, 0.55], "text_area": [0.1, 0.6, 0.9, 0.9], "kicker_size": 0.022,
+                "title_size": 0.05, "body_size": 0.03, "align": "center", "swipe_hint": "Pročitaj na cliche.rs"}
+    if kind == "horoscope_ig":
+        return {**base, "image_area": None, "text_area": [0.1, 0.18, 0.9, 0.9], "kicker_size": 0.03,
+                "title_size": 0.08, "body_size": 0.034, "align": "center", "zodiac_glyph": True}
+    return base
+
+
+TEMPLATES = [
+    ("web_featured", "Sajt — naslovna slika članka", "web_featured", 1200, 675),
+    ("ig_post", "Instagram objava 4:5", "ig_post", 1080, 1350),
+    ("ig_carousel", "Instagram karusel slajd 4:5", "ig_carousel", 1080, 1350),
+    ("ig_story", "Instagram Story 9:16", "ig_story", 1080, 1920),
+    ("fb_post", "Facebook objava", "fb_post", 1200, 630),
+    ("horoscope_ig", "Horoskop — Instagram kartica", "horoscope_ig", 1080, 1350),
+    ("horoscope_story", "Horoskop — Story", "ig_story", 1080, 1920),
+    ("sponsored_ig", "Sponzorisani sadržaj — Instagram", "sponsored_ig", 1080, 1350),
+]
+
+# Prices verified on developers.openai.com/api/docs/pricing on 2026-12-09 (USD per 1M tokens).
+PRICES = [
+    ("openai", "gpt-6-luna", "text", 0.10, 0.01, 0.50, None, "cheap"),
+    ("openai", "gpt-6.1-terra", "text", 1.00, 0.05, 5.00, None, "mid"),
+    ("openai", "gpt-6.2-sol", "text", 2.00, 0.10, 10.00, None, "strong"),
+    ("openai", "gpt-6.2-astra", "text", 8.00, 0.40, 40.00, None, "premium"),
+    ("openai", "gpt-5.4-mini", "text", 0.75, 0.075, 4.50, None, "mid"),
+    ("openai", "text-embedding-3-small", "embedding", 0.02, 0, 0, None, None),
+    # image tokens: $8 in / $30 out per 1M; ~1,600 output tokens for a medium 1024x1536 image -> ~$0.05 estimate
+    ("openai", "gpt-image-2", "image", 5.00, 1.25, 30.00, 0.05, None),
+    ("mock", "mock-1", "text", 0, 0, 0, None, "test"),
+]
+
+
+def seed(owner_email: str | None = None, owner_password: str | None = None, owner_name: str = "Vlasnik") -> dict:
+    s = get_settings()
+    shared = (s.instructions_dir / "_shared.md").read_text()
+    out = {"agents_created": 0}
+    with db.tx() as c:
+        for i, (slug, sr, en, wp, share) in enumerate(CATEGORIES):
+            c.execute("""insert into categories(kind, slug, name_sr, name_en, wp_category_id, target_share, sort)
+                         values ('category', %s, %s, %s, %s, %s, %s) on conflict (slug) do nothing""",
+                      [slug, sr, en, wp, share, i])
+        for i, (slug, sr, en, desc) in enumerate(SECTIONS):
+            c.execute("""insert into categories(kind, slug, name_sr, name_en, description, sort)
+                         values ('section', %s, %s, %s, %s, %s) on conflict (slug) do nothing""",
+                      [slug, sr, en, desc, 100 + i])
+        for (key, num, sr, en, role, prov, model, temp, maxtok, budget, limit, status, comm, sched) in AGENTS:
+            row = c.execute("select id from agents where key = %s", [key]).fetchone()
+            if row:
+                continue
+            a = c.execute("""insert into agents(key, number, name_sr, name_en, role_sr, role_en, status, is_commercial,
+                             monthly_budget_eur, daily_task_limit) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                          [key, num, sr, en, role, en, status, comm, budget, limit]).fetchone()
+            instr = (s.instructions_dir / f"{key}.md").read_text().strip() + "\n\n" + shared
+            v = c.execute("""insert into agent_versions(agent_id, version_no, instructions, provider, model, temperature,
+                             max_output_tokens, output_schema, schedule, data_sources, change_note)
+                             values (%s, 1, %s, %s, %s, %s, %s, %s, %s, %s, 'Početna verzija') returning id""",
+                          [a["id"], instr, prov, model, temp, maxtok, Jsonb(BY_AGENT[key]), Jsonb(sched),
+                           Jsonb(["all_enabled_sources"] if key == "trend_intelligence" else [])]).fetchone()
+            c.execute("update agents set active_version_id = %s where id = %s", [v["id"], a["id"]])
+            out["agents_created"] += 1
+        for key, name, pub, secrets, cfg in INTEGRATIONS:
+            c.execute("""insert into integrations(key, name, is_publishing, secret_names, config, mode)
+                         values (%s,%s,%s,%s,%s,'test') on conflict (key) do nothing""",
+                      [key, name, pub, secrets, Jsonb(cfg)])
+        for k, v in SETTINGS.items():
+            c.execute("insert into settings(key, value) values (%s, %s) on conflict (key) do nothing", [k, Jsonb(v)])
+        for name, url, lang, region, cat, trust in SOURCES:
+            c.execute("""insert into sources(name, url, language, region, category_hint, trust)
+                         values (%s,%s,%s,%s,%s,%s) on conflict (url) do nothing""", [name, url, lang, region, cat, trust])
+        for key, o, sr, en, rng, el, mod, ruler, traits in ZODIAC:
+            c.execute("""insert into zodiac_signs values (%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict (key) do nothing""",
+                      [key, o, sr, en, rng, el, mod, ruler, Jsonb(traits)])
+        for key, name, fmt, w, h in TEMPLATES:
+            c.execute("""insert into design_templates(key, name, format, width, height, layout)
+                         values (%s,%s,%s,%s,%s,%s) on conflict (key) do nothing""",
+                      [key, name, fmt, w, h, Jsonb(_layout(key if key in ("horoscope_ig", "sponsored_ig") else fmt))])
+        for prov, model, kind, i_, ci, o_, per_img, tier in PRICES:
+            c.execute("""insert into model_prices(provider, model, kind, input_per_m_usd, cached_input_per_m_usd,
+                         output_per_m_usd, per_image_usd, tier, verified_at, source_url)
+                         values (%s,%s,%s,%s,%s,%s,%s,%s,'2026-12-09','https://developers.openai.com/api/docs/pricing')
+                         on conflict (provider, model) do nothing""", [prov, model, kind, i_, ci, o_, per_img, tier])
+        if owner_email and owner_password:
+            c.execute("""insert into app_users(email, name, password_hash, role) values (%s,%s,%s,'owner')
+                         on conflict (email) do nothing""", [owner_email, owner_name, hash_password(owner_password)])
+            out["owner"] = owner_email
+    return out
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--owner-email")
+    p.add_argument("--owner-password")
+    p.add_argument("--owner-name", default="Vlasnik")
+    a = p.parse_args()
+    print(seed(a.owner_email, a.owner_password, a.owner_name))

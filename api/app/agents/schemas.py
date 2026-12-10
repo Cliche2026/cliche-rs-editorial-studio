@@ -1,0 +1,151 @@
+"""Initial JSON output schemas per agent. They are copied into agent_versions.output_schema at seed time
+and are editable/versioned from the dashboard like the instructions."""
+
+S = {"type": "string"}
+I = {"type": "integer", "minimum": 0, "maximum": 100}
+STR_ARR = {"type": "array", "items": S}
+
+SOURCE = {"type": "object", "properties": {"url": S, "title": S, "publication": S, "published_at": S},
+          "required": ["url", "title"]}
+
+TREND = {
+    "type": "object",
+    "properties": {
+        "topics": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "headline": S, "category": S, "section": S, "angle": S, "description": S,
+                "sources": {"type": "array", "items": SOURCE},
+                "relevance_score": I, "trend_score": I, "seo_score": I, "social_score": I, "local_score": I,
+                "originality": S, "originality_score": I,
+                "recommended_date": S, "est_cost_eur": {"type": "number"},
+            },
+            "required": ["headline", "category", "angle", "description", "sources", "relevance_score",
+                         "trend_score", "seo_score", "social_score", "local_score", "originality",
+                         "recommended_date"],
+        }},
+        "notes": S,
+    },
+    "required": ["topics"],
+}
+
+EIC = {
+    "type": "object",
+    "properties": {
+        "summary": S,
+        "selected": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"topic_id": S, "priority": {"type": "integer", "minimum": 1, "maximum": 5},
+                           "kind": S, "brief": S, "target_words": {"type": "integer"},
+                           "publish_slot": S, "reason": S},
+            "required": ["topic_id", "priority", "brief", "reason"]}},
+        "rejected": {"type": "array", "items": {
+            "type": "object", "properties": {"topic_id": S, "reason": S}, "required": ["topic_id", "reason"]}},
+        "category_balance_note": S,
+        "bottlenecks": STR_ARR,
+        "instruction_proposals": {"type": "array", "items": {
+            "type": "object", "properties": {"agent_key": S, "proposal": S, "rationale": S},
+            "required": ["agent_key", "proposal", "rationale"]}},
+    },
+    "required": ["summary", "selected", "rejected"],
+}
+
+ARTICLE = {
+    "type": "object",
+    "properties": {
+        "headline": S, "subtitle": S, "intro": S, "body_md": S, "category": S,
+        "tags": STR_ARR, "seo_title": S, "meta_description": S, "slug": S,
+        "sources": {"type": "array", "items": SOURCE},
+        "internal_links": {"type": "array", "items": {"type": "object",
+                           "properties": {"title": S, "url": S}, "required": ["title"]}},
+        "visual_brief": S, "social_angle": S, "revision_notes": S,
+    },
+    "required": ["headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description",
+                 "slug", "sources", "visual_brief", "social_angle"],
+}
+
+SIGN_DAILY = {"type": "object", "properties": {"general": S, "love": S, "career": S, "wellbeing": S, "inspiration": S},
+              "required": ["general", "love", "career", "wellbeing", "inspiration"]}
+HOROSCOPE = {
+    "type": "object",
+    "properties": {
+        "period": S, "headline": S, "intro": S, "seo_title": S, "meta_description": S, "slug": S,
+        "astro_context": S,
+        "signs": {"type": "object", "properties": {k: SIGN_DAILY for k in [
+            "ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac", "jarac", "vodolija", "ribe"]},
+            "required": ["ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac",
+                         "jarac", "vodolija", "ribe"]},
+        "social_teaser": S, "disclaimer": S,
+    },
+    "required": ["period", "headline", "intro", "signs", "disclaimer"],
+}
+
+QC = {
+    "type": "object",
+    "properties": {
+        "scores": {"type": "object", "properties": {
+            "accuracy": I, "language": I, "tone": I, "structure": I, "seo": I, "originality": I}},
+        "issues": {"type": "array", "items": {"type": "object", "properties": {
+            "severity": {"type": "string", "enum": ["low", "medium", "high"]},
+            "type": S, "location": S, "problem": S, "suggestion": S},
+            "required": ["severity", "type", "problem"]}},
+        "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
+        "recommendation": {"type": "string", "enum": ["pass", "revise", "reject"]},
+        "summary": S,
+        "seo_suggestions": {"type": "object", "properties": {"seo_title": S, "meta_description": S, "slug": S}},
+    },
+    "required": ["scores", "issues", "risk_level", "recommendation", "summary"],
+}
+
+DESIGN = {
+    "type": "object",
+    "properties": {
+        "overlay_title": S, "kicker": S, "alt_text": S, "mood": S,
+        "palette": {"type": "string", "enum": ["ivory", "noir", "champagne", "blush", "sage"]},
+        "image_prompt": S, "use_ai_image": {"type": "boolean"},
+        "carousel_slides": {"type": "array", "items": {"type": "object",
+                            "properties": {"title": S, "text": S}, "required": ["title"]}},
+        "story_frames": {"type": "array", "items": {"type": "object",
+                         "properties": {"title": S, "text": S}, "required": ["title"]}},
+    },
+    "required": ["overlay_title", "kicker", "alt_text", "palette", "use_ai_image"],
+}
+
+SOCIAL = {
+    "type": "object",
+    "properties": {
+        "instagram_feed": {"type": "object", "properties": {"caption": S, "hashtags": STR_ARR}, "required": ["caption", "hashtags"]},
+        "instagram_carousel": {"type": "object", "properties": {
+            "caption": S, "hashtags": STR_ARR,
+            "slides": {"type": "array", "items": {"type": "object", "properties": {"title": S, "text": S}, "required": ["title"]}}},
+            "required": ["caption", "slides"]},
+        "instagram_story": {"type": "object", "properties": {
+            "frames": {"type": "array", "items": {"type": "object", "properties": {"title": S, "text": S}, "required": ["title"]}},
+            "link_sticker_text": S}, "required": ["frames"]},
+        "facebook": {"type": "object", "properties": {"text": S}, "required": ["text"]},
+        "reel_concept": S,
+    },
+    "required": ["instagram_feed", "instagram_story", "facebook"],
+}
+
+GROWTH = {
+    "type": "object",
+    "properties": {
+        "summary": S,
+        "highlights": {"type": "array", "items": {"type": "object", "properties": {"label": S, "value": S, "comment": S}, "required": ["label"]}},
+        "recommendations": {"type": "array", "items": {"type": "object", "properties": {
+            "for_agent": S, "action": S, "reason": S, "priority": {"type": "integer"}}, "required": ["action", "reason"]}},
+        "data_gaps": STR_ARR,
+    },
+    "required": ["summary", "highlights", "recommendations"],
+}
+
+COMMERCIAL = {"type": "object", "properties": {"proposals": {"type": "array", "items": {"type": "object"}}}, "required": ["proposals"]}
+AFFILIATE = {"type": "object", "properties": {"products": {"type": "array", "items": {"type": "object"}}}, "required": ["products"]}
+PUBLISHER = {"type": "object", "properties": {}, "required": []}
+
+BY_AGENT = {
+    "editor_in_chief": EIC, "trend_intelligence": TREND, "content_writer": ARTICLE, "horoscope": HOROSCOPE,
+    "quality_control": QC, "designer": DESIGN, "web_publisher": PUBLISHER, "social_media": SOCIAL,
+    "growth_analytics": GROWTH, "commercial": COMMERCIAL, "affiliate": AFFILIATE,
+}

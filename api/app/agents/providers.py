@@ -1,0 +1,166 @@
+"""AI provider adapters. Each returns parsed JSON plus token usage.
+
+Which provider actually runs is decided by the 'openai' / 'anthropic' integration mode:
+  live  -> real API call (paid, needs API key in the environment)
+  test  -> the deterministic MockProvider; output is clearly labelled [TEST] and costs nothing
+The model configured on the agent version is kept, so switching to live needs no other change.
+"""
+import base64
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from .. import db
+from ..config import get_settings
+
+
+class ProviderError(Exception):
+    def __init__(self, msg: str, retryable: bool = False):
+        super().__init__(msg)
+        self.retryable = retryable
+
+
+@dataclass
+class Completion:
+    data: dict
+    text: str
+    input_tokens: int
+    output_tokens: int
+    provider: str
+    model: str
+    simulated: bool = False
+    raw: dict = field(default_factory=dict)
+
+
+def integration_mode(key: str) -> str:
+    return db.val("select mode::text from integrations where key = %s", [key]) or "disabled"
+
+
+def resolve_provider(provider: str) -> tuple[str, bool]:
+    """Returns (provider_to_use, simulated)."""
+    if provider in ("mock", "none"):
+        return "mock", True
+    mode = integration_mode(provider)
+    if mode == "live" and get_settings().secret("OPENAI_API_KEY" if provider == "openai" else "ANTHROPIC_API_KEY"):
+        return provider, False
+    return "mock", True
+
+
+def _extract_json(text: str) -> dict:
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.strip("`")
+        t = t[t.find("{"):]
+    start, end = t.find("{"), t.rfind("}")
+    if start < 0 or end < 0:
+        raise ProviderError("model did not return JSON")
+    return json.loads(t[start:end + 1])
+
+
+class OpenAIProvider:
+    name = "openai"
+
+    def __init__(self) -> None:
+        self.key = get_settings().secret("OPENAI_API_KEY")
+        cfg = db.val("select config from integrations where key = 'openai'") or {}
+        self.base = cfg.get("base_url", "https://api.openai.com/v1")
+
+    def _post(self, path: str, body: dict) -> dict:
+        try:
+            r = httpx.post(f"{self.base}{path}", json=body, timeout=get_settings().http_timeout * 3,
+                           headers={"Authorization": f"Bearer {self.key}"})
+        except httpx.HTTPError as e:
+            raise ProviderError(f"openai network error: {e}", retryable=True) from e
+        if r.status_code >= 400:
+            raise ProviderError(f"openai {r.status_code}: {r.text[:500]}", retryable=r.status_code in (429, 500, 502, 503))
+        return r.json()
+
+    def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
+                 max_tokens: int, **_: Any) -> Completion:
+        body: dict = {"model": model, "max_output_tokens": max_tokens,
+                      "input": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                      "text": {"format": {"type": "json_schema", "name": "studio_output", "schema": schema, "strict": False}}}
+        if temperature is not None:
+            body["temperature"] = float(temperature)
+        data = self._post("/responses", body)
+        text = data.get("output_text") or "".join(
+            c.get("text", "") for o in data.get("output", []) for c in (o.get("content") or []) if c.get("type") in ("output_text", "text"))
+        usage = data.get("usage", {})
+        return Completion(_extract_json(text), text, usage.get("input_tokens", 0), usage.get("output_tokens", 0),
+                          "openai", model, raw={"id": data.get("id")})
+
+    def image(self, prompt: str, size: str = "1024x1536", model: str = "gpt-image-2", quality: str = "medium") -> bytes:
+        data = self._post("/images/generations", {"model": model, "prompt": prompt, "size": size, "quality": quality, "n": 1})
+        return base64.b64decode(data["data"][0]["b64_json"])
+
+    def embed(self, texts: list[str], model: str = "text-embedding-3-small") -> tuple[list[list[float]], int]:
+        data = self._post("/embeddings", {"model": model, "input": texts})
+        return [d["embedding"] for d in data["data"]], data.get("usage", {}).get("total_tokens", 0)
+
+
+class AnthropicProvider:
+    name = "anthropic"
+
+    def __init__(self) -> None:
+        self.key = get_settings().secret("ANTHROPIC_API_KEY")
+
+    def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
+                 max_tokens: int, **_: Any) -> Completion:
+        body = {"model": model, "max_tokens": max_tokens, "system": system,
+                "messages": [{"role": "user", "content": user}],
+                "tools": [{"name": "studio_output", "description": "Return the result", "input_schema": schema}],
+                "tool_choice": {"type": "tool", "name": "studio_output"}}
+        if temperature is not None:
+            body["temperature"] = float(temperature)
+        try:
+            r = httpx.post("https://api.anthropic.com/v1/messages", json=body, timeout=get_settings().http_timeout * 3,
+                           headers={"x-api-key": self.key or "", "anthropic-version": "2023-06-01"})
+        except httpx.HTTPError as e:
+            raise ProviderError(f"anthropic network error: {e}", retryable=True) from e
+        if r.status_code >= 400:
+            raise ProviderError(f"anthropic {r.status_code}: {r.text[:500]}", retryable=r.status_code in (429, 500, 529))
+        d = r.json()
+        block = next((b for b in d.get("content", []) if b.get("type") == "tool_use"), None)
+        if not block:
+            raise ProviderError("anthropic returned no structured output")
+        u = d.get("usage", {})
+        return Completion(block["input"], json.dumps(block["input"], ensure_ascii=False), u.get("input_tokens", 0),
+                          u.get("output_tokens", 0), "anthropic", model)
+
+
+class MockProvider:
+    """Deterministic test-mode provider. Never calls the network, costs nothing, output marked [TEST]."""
+    name = "mock"
+
+    def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
+                 max_tokens: int, agent_key: str = "", context: dict | None = None, **_: Any) -> Completion:
+        from .mock import generate
+        t0 = time.time()
+        data = generate(agent_key, context or {}, schema)
+        text = json.dumps(data, ensure_ascii=False)
+        _ = t0
+        return Completion(data, text, max(1, len(system + user) // 4), max(1, len(text) // 4), "mock", model, simulated=True)
+
+    def image(self, prompt: str, size: str = "1024x1536", **_: Any) -> bytes:
+        from ..services.renderer import placeholder_photo
+        w, h = (int(x) for x in size.split("x"))
+        return placeholder_photo(prompt, w, h)
+
+    def embed(self, texts: list[str], **_: Any) -> tuple[list[list[float]], int]:
+        import hashlib
+        out = []
+        for t in texts:
+            vec = [0.0] * 1536
+            for word in t.lower().split():
+                h = int(hashlib.md5(word.encode()).hexdigest(), 16)
+                vec[h % 1536] += 1.0
+            norm = sum(v * v for v in vec) ** 0.5 or 1.0
+            out.append([v / norm for v in vec])
+        return out, 0
+
+
+def get_provider(name: str):
+    return {"openai": OpenAIProvider, "anthropic": AnthropicProvider}.get(name, MockProvider)()
