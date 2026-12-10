@@ -1,0 +1,224 @@
+import { useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { marked } from "marked";
+import { api, patch, post } from "../api";
+import { CHANNEL_LABELS, useT } from "../i18n";
+import { can, useUser } from "../auth";
+import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
+
+export default function Approvals() {
+  const t = useT();
+  const [filter, setFilter] = useState("awaiting_approval,needs_human_decision");
+  const { data, isLoading } = useQuery({ queryKey: ["articles", filter], queryFn: () => api(`/api/articles?state=${filter}`) });
+  return (
+    <Page kicker="Urednička odluka" title={t("approvals")}>
+      <Tabs active={filter} onChange={setFilter} tabs={[["awaiting_approval,needs_human_decision", "Čeka odluku"], ["approved,scheduled", "Odobreno i zakazano"],
+        ["published", "Objavljeno"], ["rejected", "Odbijeno"], ["qc_review,revision,writing,visuals,social_prep", "U izradi"]]} />
+      {isLoading ? <Loading /> : !data?.length ? <Empty /> :
+        <div className="grid gap-3">{data.map((a: any) => (
+          <Link key={a.id} to={`/approvals/${a.id}`} className="card p-4 flex flex-wrap items-center gap-3 hover:border-[var(--color-ink)]">
+            <div className="flex-1 min-w-[220px]"><div className="kicker !text-[10px]">{a.section || a.category} · {a.kind === "horoscope" ? "Horoskop" : "Članak"} · v{a.version_no}</div>
+              <div className="serif text-xl leading-tight">{a.title}</div></div>
+            <div className="flex gap-2 items-center"><TestBadge on={a.is_test} />{a.qc && <span className="badge">QC: {a.qc}</span>}<StateBadge s={a.state} /></div>
+            <div className="text-xs text-[var(--color-muted)] w-28 text-right">{dt(a.updated_at)}</div>
+          </Link>))}</div>}
+    </Page>
+  );
+}
+
+function toLocalInput(d: Date) { const p = (n: number) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; }
+function nextSlot() { const d = new Date(); d.setMinutes(0, 0, 0); d.setHours(d.getHours() + 2); return toLocalInput(d); }
+
+export function ApprovalDetail() {
+  const { id } = useParams(); const t = useT(); const u = useUser(); const qc = useQueryClient(); const a = useAsync();
+  const { data, isLoading } = useQuery({ queryKey: ["article", id], queryFn: () => api(`/api/articles/${id}`) });
+  const [tab, setTab] = useState("preview");
+  const [when, setWhen] = useState(nextSlot());
+  const [comment, setComment] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [viewVersion, setViewVersion] = useState<any>(null);
+  if (isLoading || !data) return <Loading />;
+  const { article: art, version: v } = data;
+  const refresh = () => { qc.invalidateQueries(); };
+  const act = (path: string, body: any = {}) => a.run(async () => { await post(path, body); refresh(); });
+  const canApprove = can(u, "approve");
+  const inReview = ["awaiting_approval", "needs_human_decision"].includes(art.state);
+  const primary = data.assets.find((x: any) => x.active && x.is_primary) || data.assets.find((x: any) => x.active);
+  const review = data.reviews[0];
+  const extra = v?.extra || {};
+  return (
+    <Page kicker={`${art.section || art.category || ""} · v${v?.version_no}`} title={(v?.headline || art.title)}
+      actions={<><Link to="/approvals" className="btn btn-ghost btn-sm">← {t("approvals")}</Link><StateBadge s={art.state} /><TestBadge on={art.is_test} /></>}>
+      <ErrorBox error={a.error} />
+      <div className="grid lg:grid-cols-[1fr_340px] gap-6">
+        <div className="min-w-0">
+          <Tabs active={tab} onChange={setTab} tabs={[["preview", t("preview")], ["social", `${t("social")} (${data.social.length})`], ["seo", "SEO i izvori"],
+            ["qc", t("qc")], ["versions", `${t("versions")} (${data.versions.length})`], ["log", "Istorija"]]} />
+          {tab === "preview" && <article className="card p-5 md:p-8">
+            {primary && <img src={primary.url} className="w-full rounded-xl mb-6 border border-[var(--color-line)]" alt={primary.alt_text} />}
+            <div className="kicker mb-2">{art.section || art.category}</div>
+            <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
+            {v.subtitle && <p className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3">{v.subtitle}</p>}
+            {v.intro && <p className="mt-5 text-lg font-medium leading-relaxed">{v.intro}</p>}
+            <div className="prose-cliche mt-4" dangerouslySetInnerHTML={{ __html: marked.parse(v.body_md || "", { async: false }) as string }} />
+            {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
+          </article>}
+          {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}</div>}
+          {tab === "seo" && <Card>
+            <dl className="grid sm:grid-cols-[160px_1fr] gap-x-4 gap-y-3 text-sm">
+              <dt className="text-[var(--color-muted)]">SEO naslov</dt><dd>{v.seo_title} <span className="text-xs text-[var(--color-muted)]">({v.seo_title?.length})</span></dd>
+              <dt className="text-[var(--color-muted)]">Meta opis</dt><dd>{v.meta_description} <span className="text-xs text-[var(--color-muted)]">({v.meta_description?.length})</span></dd>
+              <dt className="text-[var(--color-muted)]">Slug</dt><dd className="font-mono text-xs">cliche.rs/{v.slug}/</dd>
+              <dt className="text-[var(--color-muted)]">Tagovi</dt><dd>{(v.tags || []).map((x: string) => <span key={x} className="badge mr-1">{x}</span>)}</dd>
+              <dt className="text-[var(--color-muted)]">Izvori</dt><dd>{(v.sources || []).length === 0 ? "—" : <ul className="space-y-1">{v.sources.map((s: any, i: number) =>
+                <li key={i}><a href={s.url} target="_blank" rel="noreferrer noopener" className="underline">{s.title || s.url}</a> <span className="text-xs text-[var(--color-muted)]">{s.publication} {s.published_at?.slice(0, 10)}</span></li>)}</ul>}</dd>
+              <dt className="text-[var(--color-muted)]">Interni linkovi</dt><dd>{(v.internal_links || []).map((l: any, i: number) => <div key={i}>{l.title}</div>)}{!v.internal_links?.length && "—"}</dd>
+              <dt className="text-[var(--color-muted)]">Vizuelni brif</dt><dd>{v.visual_brief}</dd>
+              <dt className="text-[var(--color-muted)]">Ugao za mreže</dt><dd>{v.social_angle}</dd>
+              {data.topic && <><dt className="text-[var(--color-muted)]">Tema</dt><dd>{data.topic.headline} — {data.topic.angle}</dd></>}
+              {art.meta?.reel_concept && <><dt className="text-[var(--color-muted)]">Ideja za Reel</dt><dd>{art.meta.reel_concept}</dd></>}
+            </dl>
+          </Card>}
+          {tab === "qc" && <div className="space-y-4">{data.reviews.length === 0 ? <Empty /> : data.reviews.map((r: any) => (
+            <Card key={r.id} title={<span>v{r.version_no} · {r.recommendation === "pass" ? "Prošlo" : r.recommendation === "revise" ? "Potrebne izmene" : "Odbijeno"} <span className="badge ml-2">rizik: {r.risk_level}</span></span>}>
+              <p className="text-sm mb-3">{r.summary}</p>
+              {Object.keys(r.scores || {}).length > 0 && <div className="flex flex-wrap gap-2 mb-3">{Object.entries(r.scores).map(([k, s]: any) => <span key={k} className="badge">{k}: {s}</span>)}</div>}
+              {(r.issues || []).map((i: any, n: number) => <div key={n} className="text-sm py-1.5 border-t border-[var(--color-line)]"><span className={`badge mr-2 ${i.severity === "high" ? "badge-err" : i.severity === "medium" ? "badge-gold" : ""}`}>{i.severity}</span>{i.problem} {i.suggestion && <span className="text-[var(--color-muted)]">→ {i.suggestion}</span>}</div>)}
+              <details className="mt-3 text-sm"><summary className="cursor-pointer text-[var(--color-muted)]">Automatske provere ({(r.deterministic_checks || []).filter((c: any) => !c.ok).length} upozorenja)</summary>
+                {(r.deterministic_checks || []).map((c: any) => <div key={c.check} className="py-1">{c.ok ? "✓" : "✗"} {c.check} {!c.ok && <span className="text-[var(--color-muted)]">— {c.message}</span>}</div>)}</details>
+            </Card>))}</div>}
+          {tab === "versions" && <Card>{data.versions.map((x: any) => (
+            <div key={x.id} className="flex flex-wrap items-center gap-3 py-2 border-b border-[var(--color-line)] last:border-0 text-sm">
+              <b className="w-10">v{x.version_no}</b><span className="flex-1">{x.author_kind === "human" ? `👤 ${x.author_name}` : `AI · ${x.author_agent_key}`} — {x.change_note}</span>
+              <span className="text-xs font-mono text-[var(--color-muted)]">{x.content_hash.slice(0, 10)}</span><span className="text-xs text-[var(--color-muted)]">{dt(x.created_at)}</span>
+              <button className="btn btn-ghost btn-sm" onClick={async () => setViewVersion(await api(`/api/articles/${id}/versions/${x.id}`))}>{t("preview")}</button></div>))}</Card>}
+          {tab === "log" && <Card>
+            <h3 className="text-lg mb-2">Odluke</h3>{data.approvals.length === 0 ? <Empty /> : data.approvals.map((p: any) => <div key={p.id} className="text-sm py-1">{dt(p.created_at)} · <b>{p.decision}</b> · {p.approver} · {CHANNEL_LABELS[p.channel]} {p.valid ? <span className="badge badge-ok">važeće</span> : p.invalidated_reason && <span className="badge">poništeno: {p.invalidated_reason}</span>} {p.comment && `— ${p.comment}`}</div>)}
+            <h3 className="text-lg mt-4 mb-2">Objave</h3>{data.jobs.length === 0 ? <Empty /> : data.jobs.map((j: any) => <div key={j.id} className="text-sm py-1">{CHANNEL_LABELS[j.channel]} · <StateBadge s={j.state} /> · {j.mode === "simulated" ? t("simulated") : t("live")} · {dt(j.scheduled_for)} {j.last_error && <span className="text-[var(--color-err)]">{j.last_error}</span>}</div>)}
+            <h3 className="text-lg mt-4 mb-2">AI pozivi ({eur(data.cost_eur, 4)})</h3>{data.runs.map((r: any) => <div key={r.id} className="text-sm py-0.5">{dt(r.created_at)} · {r.name_sr} · {r.provider}/{r.model} · {eur(r.actual_cost_eur, 4)} · <StateBadge s={r.status} /></div>)}
+          </Card>}
+        </div>
+        <aside className="space-y-4 lg:sticky lg:top-4 self-start">
+          {canApprove && inReview && <Card title="Odluka">
+            <label className="label">Termin objave na sajtu</label>
+            <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
+            <div className="grid gap-2">
+              <button className="btn btn-primary justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+              <button className="btn btn-gold justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment })}>{t("publishNow")}</button>
+              <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { comment })}>Samo odobri (zakaži kasnije)</button>
+            </div>
+            <textarea className="input mt-4" rows={3} placeholder="Komentar ili uputstvo za izmene…" value={comment} onChange={e => setComment(e.target.value)} />
+            <div className="grid grid-cols-2 gap-2 mt-2">
+              <button className="btn btn-ghost btn-sm justify-center" disabled={a.busy || !comment.trim()} onClick={() => act(`/api/articles/${id}/revision`, { comment })}>{t("revision")}</button>
+              <button className="btn btn-danger btn-sm justify-center" disabled={a.busy} onClick={() => confirm("Odbiti tekst?") && act(`/api/articles/${id}/reject`, { comment })}>{t("reject")}</button>
+            </div>
+            <p className="text-xs text-[var(--color-muted)] mt-3">Odobrenje važi samo za ovu tačnu verziju (hash {data.current_hash?.slice(0, 10)}). Svaka izmena teksta ili slike traži novo odobrenje. Objave za mreže odobravaš posebno.</p>
+          </Card>}
+          {canApprove && art.state === "approved" && <Card title="Zakazivanje">
+            <input type="datetime-local" className="input mb-2" value={when} onChange={e => setWhen(e.target.value)} />
+            <button className="btn btn-primary w-full justify-center" onClick={() => act(`/api/articles/${id}/schedule`, { when: new Date(when).toISOString() })}>{t("schedule")}</button></Card>}
+          {canApprove && art.state === "scheduled" && <Card title="Zakazano"><p className="text-sm mb-3">{dt(art.scheduled_for)}</p>
+            <button className="btn btn-ghost w-full justify-center" onClick={() => act(`/api/articles/${id}/unschedule`)}>Otkaži termin</button></Card>}
+          {can(u, "edit_content") && !["published", "publishing"].includes(art.state) && <Card title="Uređivanje">
+            <div className="grid gap-2">
+              <button className="btn btn-ghost justify-center" onClick={() => setEditing(true)}>{t("edit")} tekst</button>
+              {inReview && <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/regenerate-visuals`)}>Nove vizuale</button>}
+              <UploadImage id={id!} onDone={refresh} />
+            </div></Card>}
+          <Card title="Podaci">
+            <div className="text-sm space-y-1">
+              <div>AI trošak: <b>{eur(data.cost_eur, 4)}</b></div>
+              <div>Revizija: {art.revision_count}</div>
+              <div>Napravljeno: {dt(art.created_at)}</div>
+              {data.publications.map((p: any) => <div key={p.id}>{CHANNEL_LABELS[p.channel]}: {p.mode === "simulated" ? <TestBadge label={t("simulated")} /> : <a className="underline" href={p.external_url} target="_blank" rel="noreferrer">{p.external_url}</a>}</div>)}
+            </div>
+            <FeedbackBox articleId={id!} />
+          </Card>
+        </aside>
+      </div>
+      {editing && <EditModal v={v} id={id!} onClose={() => { setEditing(false); refresh(); }} />}
+      <Modal open={!!viewVersion} onClose={() => setViewVersion(null)} title={`Verzija ${viewVersion?.version_no}`} wide>
+        {viewVersion && <div><h2 className="text-2xl">{viewVersion.headline}</h2><p className="serif text-lg">{viewVersion.subtitle}</p>
+          <div className="prose-cliche" dangerouslySetInnerHTML={{ __html: marked.parse(viewVersion.body_md || "", { async: false }) as string }} /></div>}
+      </Modal>
+    </Page>
+  );
+}
+
+function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
+  const a = useAsync();
+  return <label className="btn btn-ghost justify-center cursor-pointer">{a.busy ? "…" : "Postavi svoju fotografiju"}
+    <input type="file" accept="image/*" className="hidden" onChange={e => {
+      const f = e.target.files?.[0]; if (!f) return;
+      const fd = new FormData(); fd.append("file", f);
+      a.run(async () => { await api(`/api/articles/${id}/assets?alt=${encodeURIComponent(f.name)}`, { method: "POST", form: fd }); onDone(); });
+    }} /><ErrorBox error={a.error} /></label>;
+}
+
+function FeedbackBox({ articleId }: { articleId: string }) {
+  const [rating, setRating] = useState(0); const [c, setC] = useState(""); const [sent, setSent] = useState(false); const a = useAsync();
+  if (sent) return <p className="text-xs text-[var(--color-ok)] mt-3">Hvala, ocena je sačuvana za pisca.</p>;
+  return <div className="mt-4 pt-3 border-t border-[var(--color-line)]"><div className="label">Oceni rad pisca</div>
+    <div className="flex gap-1 mb-2">{[1, 2, 3, 4, 5].map(n => <button key={n} onClick={() => setRating(n)} className={`text-xl ${n <= rating ? "text-[var(--color-champagne)]" : "text-[var(--color-line)]"}`}>★</button>)}</div>
+    <input className="input text-sm" placeholder="Šta da pisac radi drugačije?" value={c} onChange={e => setC(e.target.value)} />
+    <button className="btn btn-ghost btn-sm mt-2" disabled={!rating && !c} onClick={() => a.run(async () => { await post("/api/agents/content_writer/feedback", { article_id: articleId, rating: rating || null, comment: c }); setSent(true); })}>Pošalji</button></div>;
+}
+
+function EditModal({ v, id, onClose }: { v: any; id: string; onClose: () => void }) {
+  const [f, setF] = useState({ headline: v.headline, subtitle: v.subtitle, intro: v.intro, body_md: v.body_md, seo_title: v.seo_title, meta_description: v.meta_description, slug: v.slug, tags: (v.tags || []).join(", "), note: "" });
+  const a = useAsync();
+  const set = (k: string) => (e: any) => setF({ ...f, [k]: e.target.value });
+  return <Modal open onClose={onClose} title="Izmena teksta" wide>
+    <div className="grid gap-3">
+      {[["headline", "Naslov"], ["subtitle", "Podnaslov"]].map(([k, l]) => <div key={k}><label className="label">{l}</label><input className="input" value={(f as any)[k]} onChange={set(k)} /></div>)}
+      <div><label className="label">Uvod</label><textarea className="input" rows={3} value={f.intro} onChange={set("intro")} /></div>
+      <div><label className="label">Tekst (Markdown: ## podnaslov, **bold**)</label><textarea className="input font-mono text-sm" rows={16} value={f.body_md} onChange={set("body_md")} /></div>
+      <div className="grid md:grid-cols-2 gap-3">
+        <div><label className="label">SEO naslov ({f.seo_title.length}/60)</label><input className="input" value={f.seo_title} onChange={set("seo_title")} /></div>
+        <div><label className="label">Slug</label><input className="input font-mono text-sm" value={f.slug} onChange={set("slug")} /></div>
+      </div>
+      <div><label className="label">Meta opis ({f.meta_description.length}/155)</label><textarea className="input" rows={2} value={f.meta_description} onChange={set("meta_description")} /></div>
+      <div><label className="label">Tagovi (zarez)</label><input className="input" value={f.tags} onChange={set("tags")} /></div>
+      <div><label className="label">Napomena o izmeni</label><input className="input" value={f.note} onChange={set("note")} /></div>
+      <ErrorBox error={a.error} />
+      <p className="text-xs text-[var(--color-muted)]">Čuvanje pravi novu verziju (autor: ti). Automatske provere se ponovo pokreću, a prethodno odobrenje prestaje da važi.</p>
+      <div className="flex gap-2 justify-end"><button className="btn btn-ghost" onClick={onClose}>Otkaži</button>
+        <button className="btn btn-primary" disabled={a.busy} onClick={() => a.run(async () => { await patch(`/api/articles/${id}`, { ...f, tags: f.tags.split(",").map((x: string) => x.trim()).filter(Boolean) }); onClose(); })}>Sačuvaj novu verziju</button></div>
+    </div>
+  </Modal>;
+}
+
+export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
+  const t = useT(); const u = useUser(); const a = useAsync();
+  const [i, setI] = useState(0); const [edit, setEdit] = useState(false); const [cap, setCap] = useState(s.caption); const [tags, setTags] = useState((s.hashtags || []).join(" "));
+  const [when, setWhen] = useState(nextSlot());
+  const assets = s.assets || [];
+  const story = s.channel === "instagram_story";
+  const act = (p: string, b: any = {}) => a.run(async () => { await post(p, b); onChange(); });
+  return (
+    <div className="card overflow-hidden">
+      <div className="px-4 py-2 flex justify-between items-center border-b border-[var(--color-line)]"><span className="text-sm font-semibold">{CHANNEL_LABELS[s.channel]}</span><span className="flex gap-1"><TestBadge on={s.is_test} /><StateBadge s={s.state} /></span></div>
+      {assets.length > 0 && <div className="relative bg-[var(--color-ivory-2)]">
+        <img src={assets[i]?.url} className={`w-full ${story ? "aspect-[9/16] max-h-[520px] object-contain" : "object-contain"}`} />
+        {assets.length > 1 && <div className="absolute bottom-2 inset-x-0 flex justify-center gap-1">{assets.map((_: any, n: number) =>
+          <button key={n} onClick={() => setI(n)} className={`w-2 h-2 rounded-full ${n === i ? "bg-[var(--color-ink)]" : "bg-white/80"}`} />)}</div>}
+      </div>}
+      <div className="p-4 text-sm">
+        {edit ? <><textarea className="input" rows={6} value={cap} onChange={e => setCap(e.target.value)} />
+          <input className="input mt-2" value={tags} onChange={e => setTags(e.target.value)} placeholder="#hashtag #drugi" />
+          <div className="flex gap-2 mt-2"><button className="btn btn-primary btn-sm" onClick={() => a.run(async () => { await patch(`/api/social/${s.id}`, { caption: cap, hashtags: tags.split(/\s+/).map((x: string) => x.replace(/^#/, "")).filter(Boolean) }); setEdit(false); onChange(); })}>{t("save")}</button>
+            <button className="btn btn-ghost btn-sm" onClick={() => setEdit(false)}>{t("cancel")}</button></div></>
+          : <><p className="whitespace-pre-wrap">{s.caption || (s.slides || []).map((x: any) => x.title).join(" · ")}</p>
+            <p className="text-[var(--color-champagne-2)] mt-2">{(s.hashtags || []).map((h: string) => "#" + h).join(" ")}</p></>}
+        <ErrorBox error={a.error} />
+        {can(u, "approve") && ["awaiting_approval", "draft"].includes(s.state) && !edit && <div className="mt-3 space-y-2">
+          <input type="datetime-local" className="input" value={when} onChange={e => setWhen(e.target.value)} />
+          <div className="flex flex-wrap gap-2"><button className="btn btn-primary btn-sm" disabled={a.busy} onClick={() => act(`/api/social/${s.id}/approve`, { scheduled_for: new Date(when).toISOString() })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+            <button className="btn btn-ghost btn-sm" onClick={() => setEdit(true)}>{t("edit")}</button>
+            <button className="btn btn-danger btn-sm" onClick={() => act(`/api/social/${s.id}/reject`)}>{t("reject")}</button></div></div>}
+        {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}
+      </div>
+    </div>
+  );
+}

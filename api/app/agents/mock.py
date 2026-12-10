@@ -34,7 +34,7 @@ def _trend(ctx: dict) -> dict:
         cat = cats[(i + _h(it["title"])) % len(cats)]
         base = _h(it["title"] + str(i))
         topics.append({
-            "headline": f"{T}{it['title'][:70]} — šta to znači za Beograd",
+            "headline": f"{T}{it['title'] if len(it['title']) <= 70 else it['title'][:70].rsplit(' ', 1)[0]} — šta to znači za Beograd",
             "category": cat, "section": "",
             "angle": "Lokalni ugao: kako se trend uklapa u beogradski stil i šta je dostupno kod nas.",
             "description": f"Test nominacija zasnovana na izvoru „{it.get('source', 'izvor')}“. Prava analiza stiže kada se uključi AI model.",
@@ -115,7 +115,7 @@ def _writer(ctx: dict) -> dict:
             f"## Cliché zaključak\n\n{p[10]}")
     srcs = [{"url": s.get("url"), "title": s.get("title", ""), "publication": s.get("publication", ""),
              "published_at": s.get("published_at", "")} for s in (ctx.get("sources") or []) if s.get("url")]
-    head = f"{topic[:80]}"
+    head = topic if len(topic) <= 90 else topic[:90].rsplit(" ", 1)[0]
     seo = f"{topic[:52]} | Cliché"
     meta = (f"{topic[:70]}: šta trend znači za Beograd, kako ga nositi i šta kažu izvori. Cliché urednički vodič za ovu sezonu i dalje."
             )[:155]
