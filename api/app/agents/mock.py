@@ -72,16 +72,36 @@ def _eic(ctx: dict) -> dict:
             "bottlenecks": [], "instruction_proposals": []}
 
 
+_SENT = [
+    "Kada govorimo o temi „{t}“, ne govorimo o prolaznoj modi, već o promeni načina na koji biramo, trošimo i živimo",
+    "U Beogradu se to već vidi u malim konceptualnim radnjama, na terasama Dorćola i u načinu na koji se oblačimo za posao",
+    "Premium ne znači skupo, već promišljeno: manje stvari, bolji materijali i jasniji lični stil",
+    "Izvori koje navodimo ukazuju na nekoliko pravaca koji će obeležiti sezonu, a mi smo ih prilagodili domaćem kontekstu",
+    "Prvi korak je jednostavan: pogledajte šta već imate i izdvojite komade koje zaista nosite",
+    "Drugi korak traži malo više hrabrosti, jer podrazumeva jedan upečatljiv detalj koji menja celu kombinaciju",
+    "Treći korak je strpljenje, jer se dobar stil gradi sezonama, a ne jednim odlaskom u kupovinu",
+    "Domaći dizajneri sve češće nude komade koji se lako uklapaju u ovaj pravac, uz pristupačnije cene od uvoznih brendova",
+    "Stilisti savetuju da se trend testira kroz aksesoare pre nego što se uloži u veće komade",
+    "Za večernje izlaske dovoljno je pojačati jednu teksturu, dok dnevna varijanta ostaje svedena",
+    "Na društvenim mrežama trend se pojavljuje u stotinama varijacija, ali najbolje izgleda u svom najjednostavnijem obliku",
+    "Ono što ga razlikuje od prethodnih sezona jeste naglasak na trajnosti i kvalitetu izrade",
+    "Kod nas se ovaj pristup savršeno uklapa u ritam grada koji voli eleganciju bez napora",
+    "Cliché preporuka je da birate ono što ćete nositi i za pet godina, a ne samo ove zime",
+    "Ako tražite inspiraciju, prošetajte Kosančićevim vencem ili svratite u neku od novih galerija na Savamali",
+    "Važno je i kako se osećate u onome što nosite, jer samopouzdanje ostaje najvažniji modni detalj",
+    "Cene variraju, ali dobar izbor postoji u gotovo svakom budžetu, od domaćih radionica do premium butika",
+    "Na kraju, trend treba da služi vama, a ne obrnuto, i upravo je to suština uredničkog pristupa",
+]
+_FILL = ["Detalj koji pravi razliku često je sasvim mali", "Ovaj pristup traži meru i jasnu ideju",
+         "Rezultat je izgled koji deluje opušteno, ali promišljeno", "Upravo tu leži njegova privlačnost za urbanu publiku"]
+
+
 def _paragraphs(topic: str, n: int) -> list[str]:
-    base = [
-        f"Kada govorimo o temi „{topic}“, ne govorimo o prolaznoj modi, već o promeni načina na koji biramo, trošimo i živimo.",
-        "U Beogradu se to već vidi: u malim konceptualnim radnjama, na terasama Dorćola i u načinu na koji se oblačimo za posao.",
-        "Ključ je u meri. Premium ne znači skupo, već promišljeno: manje stvari, bolji materijali, jasniji lični stil.",
-        "Stručnjaci koje navode izvori ukazuju na nekoliko pravaca koji će obeležiti sezonu, a mi smo ih prilagodili domaćem kontekstu.",
-        "Za one koji žele da počnu odmah, predlažemo tri jednostavna koraka koja ne zahtevaju veliki budžet.",
-        "Na kraju, najvažnije je da trend služi vama, a ne obrnuto. Cliché preporuka: birajte ono što ćete nositi i za pet godina.",
-    ]
-    return [T + p for p in (base * 3)[:n]]
+    out = []
+    for i in range(n):
+        sents = [_SENT[(i * 3 + k) % len(_SENT)].format(t=topic) + f" ({i + 1}.{k + 1})" for k in range(3)]
+        out.append(T + ". ".join(sents) + ". " + _FILL[i % len(_FILL)] + f", što je posebno važno u delu {i + 1}.")
+    return out
 
 
 def _writer(ctx: dict) -> dict:
@@ -97,8 +117,10 @@ def _writer(ctx: dict) -> dict:
              "published_at": s.get("published_at", "")} for s in (ctx.get("sources") or []) if s.get("url")]
     head = f"{topic[:80]}"
     seo = f"{topic[:52]} | Cliché"
-    meta = (f"{topic[:90]}: šta trend znači za Beograd, kako ga nositi i šta kažu izvori. Cliché vodič za ovu sezonu."
-            )[:155].ljust(140, ".")
+    meta = (f"{topic[:70]}: šta trend znači za Beograd, kako ga nositi i šta kažu izvori. Cliché urednički vodič za ovu sezonu i dalje."
+            )[:155]
+    if len(meta) < 140:
+        meta = (meta + " Saveti, ideje i lokalni kontekst za vaš stil.")[:155]
     return {"headline": T + head, "subtitle": "Urednički vodič kroz temu koja obeležava sezonu",
             "intro": T + f"Sve što treba da znate o temi „{topic}“, iz ugla Cliché redakcije.",
             "body_md": body, "category": cat, "tags": [cat.lower(), "trend", "beograd", "cliche"],
@@ -117,14 +139,14 @@ def _horoscope(ctx: dict) -> dict:
     for i, s in enumerate(SIGNS):
         m = MOODS[(_h(d + s) + i) % len(MOODS)]
         signs[s] = {"general": f"{T}Dan donosi {m}. {('Mesec u znaku ' + moon + ' pojačava intuiciju.') if moon else ''}".strip(),
-                    "love": f"{T}U ljubavi: iskren razgovor otvara vrata bliskosti.",
-                    "career": f"{T}Na poslu: jedan fokusiran zadatak vredi više od pet započetih.",
-                    "wellbeing": f"{T}Blagostanje: kratka šetnja i rano veče vraćaju balans.",
+                    "love": f"{T}{s.capitalize()} u ljubavi: iskren razgovor otvara vrata bliskosti, posebno uveče ({i + 1}).",
+                    "career": f"{T}{s.capitalize()} na poslu: jedan fokusiran zadatak vredi više od pet započetih ({i + 1}).",
+                    "wellbeing": f"{T}{s.capitalize()} i blagostanje: kratka šetnja i rano veče vraćaju balans ({i + 1}).",
                     "inspiration": f"{T}„Mir je najelegantniji modni detalj.“"}
     label = {"daily": "Dnevni", "weekly": "Nedeljni", "monthly": "Mesečni", "yearly": "Godišnji", "love": "Ljubavni"}.get(period, "Dnevni")
     return {"period": period, "headline": f"{T}{label} horoskop za {d}", "intro": T + "Šta vam zvezde poručuju — uz osmeh.",
             "seo_title": f"{label} horoskop {d} | Cliché"[:60],
-            "meta_description": f"{label} horoskop za sve znakove za {d}: ljubav, posao, blagostanje i inspiracija. Cliché horoskop za vaš dan."[:155],
+            "meta_description": f"{label} horoskop za sve znakove za {d}: ljubav, posao, blagostanje i inspiracija. Cliché horoskop za vaš dan, uz osmeh i bez stresa."[:155],
             "slug": slugify(f"{label} horoskop {d}"), "astro_context": T + (f"Mesec je u znaku {moon}." if moon else ""),
             "signs": signs, "social_teaser": T + "Proverite šta vam donosi dan ✨",
             "disclaimer": "Horoskop je zabavnog karaktera i ne predstavlja predviđanje niti stručni savet."}

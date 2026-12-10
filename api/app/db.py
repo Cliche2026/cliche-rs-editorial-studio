@@ -4,10 +4,15 @@ from typing import Any, Iterator
 
 import psycopg
 from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
+from psycopg.types.json import Jsonb, JsonbDumper, set_json_dumps
 from psycopg_pool import ConnectionPool
 
 from .config import get_settings
+
+import json as _json
+
+set_json_dumps(lambda o: _json.dumps(o, default=str, ensure_ascii=False))
+psycopg.adapters.register_dumper(dict, JsonbDumper)   # dict params always go to jsonb
 
 _pool: ConnectionPool | None = None
 
@@ -35,12 +40,22 @@ def tx() -> Iterator[psycopg.Connection]:
             yield conn
 
 
+def _wrap(v: Any) -> Any:
+    """dicts and lists of objects go to jsonb; lists of scalars stay Postgres arrays.
+    Pass Jsonb(...) explicitly for an empty list bound to a jsonb column."""
+    if isinstance(v, dict):
+        return Jsonb(v)
+    if isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+        return Jsonb(v)
+    return v
+
+
 def _adapt(params: Any) -> Any:
     if params is None:
         return None
     if isinstance(params, dict):
-        return {k: (Jsonb(v) if isinstance(v, (dict, list)) and not k.endswith("_arr") else v) for k, v in params.items()}
-    return [Jsonb(v) if isinstance(v, (dict, list)) else v for v in params]
+        return {k: _wrap(v) for k, v in params.items()}
+    return [_wrap(v) for v in params]
 
 
 def all(sql: str, params: Any = None, conn: psycopg.Connection | None = None) -> list[dict]:

@@ -1,0 +1,561 @@
+"""Domain logic of each agent: what it reads, the model call (via runtime.run_agent) and what it writes.
+Agents never call each other; they read and write the shared database, and the pipeline/n8n moves work along."""
+import re
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from .. import db
+from ..adapters import canva as canva_ad
+from ..adapters import notify
+from ..adapters.base import is_live
+from ..services import budget, checks, dedupe, ephemeris, renderer, rss, storage
+from .mock import slugify
+from .providers import get_provider, resolve_provider
+from .runtime import run_agent
+
+TZ = ZoneInfo("Europe/Belgrade")
+
+
+def today_local() -> date:
+    return datetime.now(TZ).date()
+
+
+def _cat_map() -> dict:
+    m = {}
+    for c in db.all("select id, slug, name_sr, name_en, kind from categories where active"):
+        for k in (c["slug"], c["name_sr"].lower(), c["name_en"].lower()):
+            m[k] = c
+    return m
+
+
+def _set_state(article_id: str, state: str, conn=None) -> None:
+    db.exec("update articles set state = %s where id = %s", [state, article_id], conn)
+
+
+# ======================================================================== 02 Trend
+def trend_scan(*, trigger: str = "workflow", user_id: str | None = None, quick: bool = False, fetch: bool = True,
+               is_test: bool = False, execution_id: str | None = None) -> dict:
+    fetched = rss.fetch_all() if fetch else []
+    items = db.all("""select i.id::text, i.title, i.summary, i.url, i.published_at, s.name source, s.language, s.region
+                        from source_items i join sources s on s.id = i.source_id
+                       where i.used_in_topic is null and i.fetched_at > now() - interval '36 hours'
+                       order by s.trust desc, i.published_at desc nulls last limit 120""")
+    if not items and resolve_provider("openai")[1]:
+        rss.simulate_items()
+        items = db.all("""select i.id::text, i.title, i.summary, i.url, i.published_at, s.name source
+                            from source_items i join sources s on s.id = i.source_id
+                           where i.used_in_topic is null and i.fetched_at > now() - interval '36 hours' limit 120""")
+    prod = db.setting("production", {})
+    count = 6 if quick else int(prod.get("topics_per_scan", 18))
+    cats = db.all("select name_sr, kind, description from categories where active order by sort")
+    recent = [r["headline"] for r in db.all("select headline from topics where created_at > now() - interval '30 days' order by created_at desc limit 80")]
+    archive = [r["title"] for r in db.all("select title from wp_archive order by published_at desc nulls last limit 150")]
+    task = {"date": today_local().isoformat(), "count": count, "mode": "quick" if quick else "full",
+            "categories": [c["name_sr"] for c in cats if c["kind"] == "category"],
+            "sections": [{"name": c["name_sr"], "description": c["description"]} for c in cats if c["kind"] == "section"],
+            "recent_topics": recent, "archive_titles": archive}
+    res = run_agent("trend_intelligence", task=task, external=items, trigger=trigger, user_id=user_id, is_test=is_test,
+                    task_kind="scan", knowledge_query="trendovi publika Cliché",
+                    mock_context={"items": items, "categories": task["categories"], "date": task["date"], "count": count},
+                    workflow_execution_id=execution_id)
+    if is_test:
+        return {"run_id": res.run_id, "preview": res.output, "fetched": fetched}
+    cm = _cat_map()
+    created = []
+    urls = {i["url"]: i["id"] for i in items}
+    for t in res.output.get("topics", []):
+        cat = cm.get((t.get("category") or "").lower())
+        sec = cm.get((t.get("section") or "").lower())
+        # only keep source URLs that actually came from the fetched data (no invented sources)
+        srcs = [s for s in t.get("sources", []) if s.get("url") in urls]
+        dup = dedupe.check(t["headline"])
+        rd = t.get("recommended_date")
+        try:
+            rd = date.fromisoformat(rd) if rd else None
+        except ValueError:
+            rd = None
+        row = db.one("""insert into topics(headline, category_id, section_id, angle, description, sources, relevance_score,
+                        trend_score, seo_score, social_score, local_score, originality, originality_score, recommended_date,
+                        est_cost_eur, duplicate_of, duplicate_score, run_id, is_test)
+                        values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                     [t["headline"], cat["id"] if cat and cat["kind"] == "category" else None,
+                      sec["id"] if sec and sec["kind"] == "section" else None, t.get("angle", ""), t.get("description", ""),
+                      _j(srcs), t.get("relevance_score"), t.get("trend_score"), t.get("seo_score"), t.get("social_score"),
+                      t.get("local_score"), t.get("originality", ""), t.get("originality_score"), rd, t.get("est_cost_eur"),
+                      (dup["match"] or {}).get("title") if dup["score"] >= 0.45 else None, dup["score"], res.run_id, res.simulated])
+        for s in srcs:
+            db.exec("update source_items set used_in_topic = %s where id = %s", [row["id"], urls[s["url"]]])
+        created.append(str(row["id"]))
+    db.audit("agent", "trend_intelligence", "topics.nominated", "agent_run", res.run_id, {"count": len(created)})
+    return {"run_id": res.run_id, "topics": created, "simulated": res.simulated, "fetched": fetched}
+
+
+# ======================================================================== 01 Editor-in-Chief
+def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user_id: str | None = None,
+               is_test: bool = False, execution_id: str | None = None) -> dict:
+    d = plan_date or today_local()
+    topics = db.all("""select t.id::text, t.headline, c.name_sr category, s.name_sr section, t.angle, t.description,
+                              t.relevance_score, t.trend_score, t.seo_score, t.social_score, t.local_score, t.originality_score,
+                              t.duplicate_score, t.duplicate_of, t.recommended_date
+                         from topics t left join categories c on c.id = t.category_id left join categories s on s.id = t.section_id
+                        where t.status = 'nominated' and t.created_at > now() - interval '4 days'
+                        order by t.created_at desc limit 60""")
+    mix = db.all("""select c.name_sr category, c.target_share, count(a.id) last_7_days from categories c
+                    left join articles a on a.category_id = c.id and a.created_at > now() - interval '7 days' and a.kind = 'article'
+                    where c.kind = 'category' group by c.name_sr, c.target_share, c.sort order by c.sort""")
+    prod = db.setting("production", {})
+    level = budget.status()["level"]
+    per_day = int(prod.get("articles_per_day", 4))
+    if level == "economy":
+        per_day = max(1, per_day - 2)
+    elif level in ("critical", "blocked"):
+        per_day = 1 if level == "critical" else 0
+    report = db.one("select summary, recommendations from reports order by created_at desc limit 1")
+    backlog = db.all("select state::text, count(*) n from articles where state not in ('published','rejected') group by state")
+    feedback = db.all("""select a.key agent, f.rating, f.comment from agent_feedback f join agents a on a.id = f.agent_id
+                         where f.status = 'open' order by f.created_at desc limit 20""")
+    task = {"date": d.isoformat(), "articles_per_day": per_day, "budget_level": level, "category_mix": mix,
+            "pipeline_backlog": backlog, "latest_growth_report": report, "owner_feedback": feedback,
+            "publish_slots": db.setting("publish_slots", [])}
+    res = run_agent("editor_in_chief", task=task, external=topics, trigger=trigger, user_id=user_id, is_test=is_test,
+                    task_kind="daily_plan", priority=1, knowledge_query="urednička politika plan kategorije",
+                    mock_context={**task, "topics": topics}, workflow_execution_id=execution_id)
+    if is_test:
+        return {"run_id": res.run_id, "preview": res.output}
+    out = res.output
+    valid_ids = {t["id"] for t in topics}
+    tasks = []
+    with db.tx() as c:
+        plan = c.execute("""insert into editorial_plans(period, plan_date, summary, notes, run_id, is_test)
+                            values ('day', %s, %s, %s, %s, %s) returning id""",
+                         [d, out.get("summary", ""), {"category_balance": out.get("category_balance_note"),
+                                                      "bottlenecks": out.get("bottlenecks", []), "rejected": out.get("rejected", [])},
+                          res.run_id, res.simulated]).fetchone()
+        for i, s in enumerate(out.get("selected", [])[:per_day]):
+            if s["topic_id"] not in valid_ids:
+                continue
+            t = c.execute("update topics set status = 'selected', decided_by_kind = 'agent', decision_note = %s where id = %s returning category_id, section_id",
+                          [s.get("reason", ""), s["topic_id"]]).fetchone()
+            slot = s.get("publish_slot") or "11:00"
+            try:
+                hh, mm = (int(x) for x in slot.split(":"))
+            except ValueError:
+                hh, mm = 11, 0
+            due = datetime(d.year, d.month, d.day, hh, mm, tzinfo=TZ)
+            tk = c.execute("""insert into tasks(plan_id, topic_id, agent_key, kind, category_id, brief, priority, due_at, is_test)
+                              values (%s,%s,'content_writer','article',%s,%s,%s,%s,%s) returning id""",
+                           [plan["id"], s["topic_id"], t["category_id"],
+                            {"brief": s["brief"], "target_words": s.get("target_words", 1000), "publish_slot": slot,
+                             "section_id": str(t["section_id"]) if t["section_id"] else None},
+                            s.get("priority", 3), due, res.simulated]).fetchone()
+            tasks.append(str(tk["id"]))
+        for r in out.get("rejected", []):
+            if r["topic_id"] in valid_ids:
+                c.execute("update topics set status = 'deferred', decided_by_kind = 'agent', decision_note = %s where id = %s and status = 'nominated'",
+                          [r.get("reason", ""), r["topic_id"]])
+        for p in out.get("instruction_proposals", []) or []:
+            ag = c.execute("select id, active_version_id from agents where key = %s", [p["agent_key"]]).fetchone()
+            if ag:
+                base = c.execute("select instructions from agent_versions where id = %s", [ag["active_version_id"]]).fetchone()
+                c.execute("""insert into instruction_proposals(agent_id, base_version_id, proposed_instructions, rationale, proposed_by_run)
+                             values (%s,%s,%s,%s,%s)""",
+                          [ag["id"], ag["active_version_id"], base["instructions"] + "\n\n# Predlog dopune\n" + p["proposal"],
+                           p["rationale"], res.run_id])
+    ensure_horoscope_task(d + timedelta(days=1))
+    return {"run_id": res.run_id, "plan_id": str(plan["id"]), "tasks": tasks, "simulated": res.simulated}
+
+
+def ensure_horoscope_task(day: date, period: str = "daily") -> str | None:
+    kind = f"horoscope_{period}"
+    ex = db.one("select id from tasks where kind = %s and brief->>'date' = %s and status <> 'cancelled'", [kind, day.isoformat()])
+    if ex:
+        return None
+    cat = db.one("select id from categories where slug = 'horoskop'")
+    r = db.one("""insert into tasks(agent_key, kind, category_id, brief, priority, due_at)
+                  values ('horoscope', %s, %s, %s, 1, %s) returning id""",
+               [kind, cat["id"] if cat else None, {"date": day.isoformat(), "period": period},
+                datetime(day.year, day.month, day.day, 6, 30, tzinfo=TZ)])
+    return str(r["id"])
+
+
+# ======================================================================== 03 Writer
+def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
+    t = db.one("select * from tasks where id = %s", [task_id])
+    topic = db.one("select * from topics where id = %s", [t["topic_id"]]) if t["topic_id"] else None
+    cat = db.one("select * from categories where id = %s", [t["category_id"]]) if t["category_id"] else None
+    article = db.one("select * from articles where id = %s", [t["article_id"]]) if t["article_id"] else None
+    feedback, previous = [], None
+    if article:
+        prev = db.one("select * from article_versions where id = %s", [article["current_version_id"]])
+        previous = {k: prev[k] for k in ("headline", "subtitle", "intro", "body_md", "seo_title", "meta_description", "slug")} if prev else None
+        qr = db.one("select issues, summary from quality_reviews where article_version_id = %s order by created_at desc limit 1",
+                    [article["current_version_id"]])
+        if qr:
+            feedback.append({"from": "quality_control", "summary": qr["summary"], "issues": qr["issues"]})
+        for a in db.all("select comment from approvals where article_id = %s and decision = 'revision_requested' order by created_at desc limit 3", [article["id"]]):
+            feedback.append({"from": "owner", "comment": a["comment"]})
+    links = db.all("select title, url from wp_archive where similarity(title, %s) > 0.15 order by similarity(title, %s) desc limit 8",
+                   [topic["headline"] if topic else "", topic["headline"] if topic else ""])
+    task = {"brief": t["brief"], "category": cat["name_sr"] if cat else None,
+            "topic": {k: topic[k] for k in ("headline", "angle", "description")} if topic else None,
+            "internal_link_candidates": links, "revision_feedback": feedback, "previous_version": previous}
+    external = topic["sources"] if topic else []
+    db.exec("update tasks set status = 'in_progress', attempts = attempts + 1 where id = %s", [task_id])
+    try:
+        res = run_agent("content_writer", task=task, external=external, trigger=trigger, user_id=user_id, task_id=task_id,
+                        task_kind="article", priority=t["priority"], knowledge_query=(topic or {}).get("headline", ""),
+                        category_id=str(t["category_id"]) if t["category_id"] else None,
+                        mock_context={"brief": t["brief"].get("brief", ""), "topic": topic, "category": cat["name_sr"] if cat else None,
+                                      "sources": external, "feedback": feedback}, workflow_execution_id=execution_id)
+    except Exception as e:
+        db.exec("update tasks set status = case when attempts >= 2 then 'failed' else 'pending' end, last_error = %s where id = %s",
+                [str(e)[:500], task_id])
+        raise
+    o = res.output
+    with db.tx() as c:
+        if not article:
+            article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
+                                   values ('article', %s, %s, %s, %s, %s, 'writing', %s) returning *""",
+                                [o["headline"], t["category_id"], (t["brief"] or {}).get("section_id"), t["topic_id"], task_id,
+                                 res.simulated]).fetchone()
+            c.execute("update tasks set article_id = %s where id = %s", [article["id"], task_id])
+            if t["topic_id"]:
+                c.execute("update topics set status = 'used' where id = %s", [t["topic_id"]])
+        else:
+            if article["state"] in ("revision", "needs_human_decision", "failed"):
+                c.execute("update articles set state = 'writing' where id = %s", [article["id"]])
+        srcs = o.get("sources", [])
+        allowed = {s.get("url") for s in external}
+        verified_sources = [s for s in srcs if s.get("url") in allowed]
+        c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, subtitle,
+                     intro, body_md, category_id, tags, seo_title, meta_description, slug, sources, internal_links,
+                     visual_brief, social_angle, change_note)
+                     values (%s, 0, 'agent', 'content_writer', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                  [article["id"], res.run_id, o["headline"], o.get("subtitle", ""), o.get("intro", ""), o["body_md"],
+                   t["category_id"], o.get("tags", [])[:12], o.get("seo_title", ""), o.get("meta_description", ""),
+                   slugify(o.get("slug") or o["headline"]), _j(verified_sources), _j(o.get("internal_links", [])),
+                   o.get("visual_brief", ""), o.get("social_angle", ""), o.get("revision_notes", "") or "Nacrt"])
+        c.execute("update articles set state = 'qc_review' where id = %s", [article["id"]])
+        c.execute("update tasks set status = 'done' where id = %s", [task_id])
+    return {"run_id": res.run_id, "article_id": str(article["id"]), "simulated": res.simulated}
+
+
+def _j(x):
+    from psycopg.types.json import Jsonb
+    return Jsonb(x)
+
+
+# ======================================================================== 04 Horoscope
+PERIOD_SR = {"daily": "Dnevni", "weekly": "Nedeljni", "monthly": "Mesečni", "yearly": "Godišnji", "love": "Ljubavni"}
+
+
+def produce_horoscope(period: str, day: date, *, task_id: str | None = None, trigger: str = "workflow",
+                      user_id: str | None = None, force: bool = False, is_test: bool = False,
+                      execution_id: str | None = None) -> dict:
+    existing = db.one("""select a.id from articles a join article_versions v on v.id = a.current_version_id
+                         where a.kind = 'horoscope' and v.extra->>'period' = %s and v.extra->>'date' = %s
+                           and a.state <> 'rejected'""", [period, day.isoformat()])
+    if existing and not force and not is_test:
+        return {"article_id": str(existing["id"]), "skipped": "exists"}
+    eph = ephemeris.for_day(day)
+    recent = db.all("""select v.extra->'signs'->'ovan'->>'general' g from articles a join article_versions v on v.id = a.current_version_id
+                       where a.kind = 'horoscope' order by a.created_at desc limit 14""")
+    signs = db.all("select key, name_sr, date_range, element, modality, ruler, traits from zodiac_signs order by ord")
+    task = {"period": period, "date": day.isoformat(), "label": PERIOD_SR.get(period, period), "signs_reference": signs,
+            "ephemeris": eph, "avoid_repeating": [r["g"] for r in recent if r["g"]]}
+    res = run_agent("horoscope", task=task, trigger=trigger, user_id=user_id, is_test=is_test, task_id=task_id,
+                    task_kind="horoscope_daily" if period == "daily" else "horoscope", priority=1,
+                    knowledge_query="horoskop ton", mock_context={"period": period, "date": day.isoformat(), "ephemeris": eph},
+                    idempotency_key=None if (force or is_test) else f"horoscope:{period}:{day.isoformat()}",
+                    workflow_execution_id=execution_id)
+    if is_test:
+        return {"run_id": res.run_id, "preview": res.output}
+    o = res.output
+    names = {s["key"]: s["name_sr"] for s in signs}
+    body = (o.get("astro_context") or "") + "\n\n" + "\n\n".join(
+        f"## {names[k]}\n\n**Opšte:** {v['general']}\n\n**Ljubav:** {v['love']}\n\n**Posao:** {v['career']}\n\n"
+        f"**Blagostanje:** {v['wellbeing']}\n\n*{v['inspiration']}*" for k, v in o["signs"].items() if k in names) + \
+        f"\n\n---\n\n*{o['disclaimer']}*"
+    cat = db.one("select id from categories where slug = 'horoskop'")
+    with db.tx() as c:
+        a = c.execute("""insert into articles(kind, title, category_id, task_id, state, is_test)
+                         values ('horoscope', %s, %s, %s, 'writing', %s) returning id""",
+                      [o["headline"], cat["id"] if cat else None, task_id, res.simulated]).fetchone()
+        c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, intro,
+                     body_md, category_id, tags, seo_title, meta_description, slug, extra, social_angle, visual_brief)
+                     values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                  [a["id"], res.run_id, o["headline"], o.get("intro", ""), body, cat["id"] if cat else None,
+                   ["horoskop", PERIOD_SR.get(period, "").lower()], o.get("seo_title") or o["headline"][:60],
+                   o.get("meta_description", ""), slugify(o.get("slug") or o["headline"]),
+                   _j({"period": period, "date": day.isoformat(), "signs": o["signs"], "disclaimer": o["disclaimer"],
+                       "ephemeris": {"moon": eph["moon"], "retrograde": eph["retrograde"], "upcoming": eph["upcoming_moon_phases"]}}),
+                   o.get("social_teaser", ""), "Horoskop kartice po znacima"])
+        c.execute("update articles set state = 'qc_review' where id = %s", [a["id"]])
+        if task_id:
+            c.execute("update tasks set status = 'done', article_id = %s where id = %s", [a["id"], task_id])
+    return {"run_id": res.run_id, "article_id": str(a["id"]), "simulated": res.simulated}
+
+
+# ======================================================================== 05 QC
+def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, deterministic_only: bool = False,
+           execution_id: str | None = None) -> dict:
+    a = db.one("select * from articles where id = %s", [article_id])
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    sec = db.one("select slug from categories where id = %s", [a["section_id"]]) if a["section_id"] else None
+    vd = {**v, "section_slug": sec["slug"] if sec else None}
+    det = checks.run(vd, a["kind"])
+    if deterministic_only:
+        blocking = checks.blocking(det)
+        db.exec("""insert into quality_reviews(article_version_id, deterministic_checks, risk_level, recommendation, blocking, summary)
+                   values (%s,%s,%s,%s,%s,%s)""",
+                [v["id"], det, "high" if blocking else "low", "revise" if blocking else "pass", blocking,
+                 "Automatske provere posle izmene vlasnika."])
+        return {"recommendation": "revise" if blocking else "pass", "checks": det}
+    payload = {k: v[k] for k in ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug")}
+    payload["kind"] = a["kind"]
+    res = run_agent("quality_control", task={"article": payload, "automatic_checks": det,
+                                             "revision_count": a["revision_count"]},
+                    external=v["sources"], trigger=trigger, user_id=user_id, task_kind="qc", priority=2,
+                    knowledge_query="pravopis stil Cliché", mock_context={"version": payload, "checks": det},
+                    category_id=str(a["category_id"]) if a["category_id"] else None, workflow_execution_id=execution_id)
+    o = res.output
+    blocking = checks.blocking(det) or o["recommendation"] == "reject"
+    rec = o["recommendation"]
+    if checks.blocking(det) and rec == "pass":
+        rec = "revise"
+    max_rev = int(db.setting("qc_max_revisions", 2))
+    with db.tx() as c:
+        c.execute("""insert into quality_reviews(article_version_id, run_id, scores, issues, deterministic_checks, risk_level,
+                     recommendation, blocking, summary) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                  [v["id"], res.run_id, _j(o.get("scores", {})), _j(o.get("issues", [])), _j(det), o["risk_level"], rec,
+                   blocking, o.get("summary", "")])
+        if rec == "pass":
+            c.execute("update articles set state = 'visuals' where id = %s", [article_id])
+            nxt = "visuals"
+        elif rec == "revise" and a["revision_count"] < max_rev:
+            c.execute("update articles set state = 'revision', revision_count = revision_count + 1 where id = %s", [article_id])
+            if a["kind"] == "article":
+                c.execute("""insert into tasks(agent_key, kind, category_id, brief, priority, article_id, topic_id, assigned_by, is_test)
+                             values ('content_writer', 'revision', %s, %s, 2, %s, %s, 'quality_control', %s)""",
+                          [a["category_id"], _j({"brief": "Revizija prema primedbama kontrole kvaliteta."}), article_id,
+                           a["topic_id"], a["is_test"]])
+            nxt = "revision"
+        else:
+            c.execute("update articles set state = 'needs_human_decision' where id = %s", [article_id])
+            nxt = "needs_human_decision"
+    if nxt == "needs_human_decision":
+        notify.send("Tekst traži tvoju odluku", f"„{a['title']}“: kontrola kvaliteta ({rec}).", "warning", f"/approvals/{article_id}")
+    return {"run_id": res.run_id, "recommendation": rec, "next": nxt}
+
+
+def revise_horoscope(article_id: str) -> dict:
+    """Horoscope revisions are regenerated by the Horoscope agent with QC feedback (same article, new version)."""
+    a = db.one("select a.*, v.extra from articles a join article_versions v on v.id = a.current_version_id where a.id = %s", [article_id])
+    day = date.fromisoformat(a["extra"]["date"])
+    res = produce_horoscope(a["extra"]["period"], day, force=True, is_test=True)
+    o = res["preview"]
+    with db.tx() as c:
+        c.execute("update articles set state = 'writing' where id = %s", [article_id])
+        cur = c.execute("select * from article_versions where id = %s", [a["current_version_id"]]).fetchone()
+        extra = {**cur["extra"], "signs": o["signs"], "disclaimer": o["disclaimer"]}
+        c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, intro, body_md,
+                     category_id, tags, seo_title, meta_description, slug, extra, social_angle, change_note)
+                     values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Revizija')""",
+                  [article_id, res["run_id"], cur["headline"], cur["intro"], cur["body_md"], cur["category_id"], cur["tags"],
+                   cur["seo_title"], cur["meta_description"], cur["slug"], _j(extra), cur["social_angle"]])
+        c.execute("update articles set state = 'qc_review' where id = %s", [article_id])
+    return {"article_id": article_id}
+
+
+# ======================================================================== 06 Designer
+def _ai_images_today() -> int:
+    return db.val("select count(*) from visual_assets where origin = 'ai_generated' and created_at >= date_trunc('day', now())")
+
+
+def _render_asset(article_id: str | None, template_key: str, content: dict, photo: bytes | None, alt: str, *,
+                  social_post_id: str | None = None, run_id: str | None = None, primary: bool = False,
+                  origin_photo: str | None = None) -> dict:
+    tpl = db.one("select * from design_templates where key = %s and active", [template_key])
+    origin = "template_render"
+    data = None
+    if tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva"):
+        try:
+            data = canva_ad.autofill_and_export(tpl["canva_brand_template_id"],
+                                                {"TITLE": content.get("title", ""), "KICKER": content.get("kicker", ""),
+                                                 "BODY": content.get("body", "")}, content.get("title", "Cliché"), photo,
+                                                tpl["width"], tpl["height"])
+            origin = "canva"
+        except Exception as e:  # Canva failure falls back to the internal renderer
+            notify.send("Canva nije uspela — korišćen rezervni šablon", str(e)[:300], "warning", "/visuals")
+    if data is None:
+        data = renderer.render(tpl, content, photo)
+    if origin_photo == "ai_generated" and origin == "template_render":
+        origin = "ai_generated"
+    path, h = storage.save(f"assets/{article_id or 'misc'}/{template_key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", data)
+    return db.one("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height, storage_path, origin,
+                     license, credit, alt_text, content_hash, is_primary, run_id)
+                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
+                  [article_id, social_post_id, tpl["id"], "web_featured" if template_key == "web_featured" else tpl["format"],
+                   tpl["width"], tpl["height"], path, origin,
+                   "AI generisano (OpenAI), vlasništvo Cliché" if origin == "ai_generated" else "Cliché šablon",
+                   "Cliché" if origin != "ai_generated" else "Cliché / AI", alt, h, primary, run_id])
+
+
+def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
+    a = db.one("select * from articles where id = %s", [article_id])
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    cat = db.one("select name_sr from categories where id = %s", [a["section_id"] or a["category_id"]]) if (a["section_id"] or a["category_id"]) else None
+    art = {"headline": v["headline"], "subtitle": v["subtitle"], "category": cat["name_sr"] if cat else "Cliché",
+           "visual_brief": v["visual_brief"], "body_md": v["body_md"][:3000], "kind": a["kind"]}
+    level = budget.status()["level"]
+    ai_allowed = level == "normal" and _ai_images_today() < int(db.setting("production", {}).get("ai_images_per_day", 2))
+    res = run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level},
+                    trigger=trigger, user_id=user_id, task_kind="visuals", knowledge_query="vizuelni identitet",
+                    mock_context={"article": art}, workflow_execution_id=execution_id)
+    o = res.output
+    photo, photo_origin = None, None
+    if o.get("use_ai_image") and ai_allowed and a["kind"] == "article":
+        photo, photo_origin = _ai_image(o.get("image_prompt", ""), res.run_id)
+    elif a["kind"] == "article":
+        photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
+    db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [article_id])
+    content = {"kicker": o.get("kicker"), "title": o.get("overlay_title") or v["headline"].replace("[TEST] ", ""),
+               "palette": o.get("palette", "ivory")}
+    asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
+                          primary=True, origin_photo=photo_origin)
+    db.exec("update articles set design_spec = %s, state = 'social_prep' where id = %s",
+            [{**o, "photo_asset": None, "has_photo": photo is not None}, article_id])
+    if photo is not None:
+        storage.save(f"assets/{article_id}/photo.png", photo)
+    return {"run_id": res.run_id, "asset_id": str(asset["id"])}
+
+
+def _ai_image(prompt: str, run_id: str) -> tuple[bytes | None, str | None]:
+    prov, simulated = resolve_provider("openai")
+    price = budget.price_for("openai", "gpt-image-2")
+    est = 0.0 if simulated else budget.usd_to_eur(float((price or {}).get("per_image_usd") or 0.05))
+    agent = db.one("select * from agents where key = 'designer'")
+    try:
+        res_id = budget.reserve(agent, est, "visuals", 3, run_id)
+    except budget.BudgetBlocked:
+        return None, None
+    try:
+        data = get_provider(prov).image(prompt + ". No text, no logos, no real people.", "1024x1536")
+    except Exception as e:
+        budget.release(res_id)
+        notify.send("AI slika nije generisana", str(e)[:300], "warning")
+        return None, None
+    budget.record_cost(run_id=run_id, agent_key="designer", provider="openai" if not simulated else "mock", model="gpt-image-2",
+                       kind="image", units={"images": 1}, est=est, cost=est, is_test=simulated)
+    budget.settle(res_id)
+    return data, "ai_generated" if not simulated else None
+
+
+# ======================================================================== 08 Social
+def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
+    a = db.one("select * from articles where id = %s", [article_id])
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
+    art = {"headline": v["headline"], "subtitle": v["subtitle"], "intro": v["intro"], "social_angle": v["social_angle"],
+           "category": cat["name_sr"] if cat else "", "kind": a["kind"], "url": f"https://cliche.rs/{v['slug']}/"}
+    res = run_agent("social_media", task={"article": art, "body_excerpt": v["body_md"][:2500]}, trigger=trigger, user_id=user_id,
+                    task_kind="social", knowledge_query="društvene mreže ton", mock_context={"article": art},
+                    workflow_execution_id=execution_id)
+    o = res.output
+    spec = a["design_spec"] or {}
+    pal = spec.get("palette", "ivory")
+    kicker = spec.get("kicker") or (cat["name_sr"].upper() if cat else "CLICHÉ")
+    title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
+    photo = None
+    try:
+        photo = storage.read(f"assets/{article_id}/photo.png")
+    except FileNotFoundError:
+        pass
+    db.exec("update social_posts set state = 'rejected' where article_id = %s and state in ('draft','awaiting_approval')", [article_id])
+    created = []
+
+    def post(channel: str, caption: str, hashtags: list, slides: list, renders: list[tuple[str, dict, bytes | None]]) -> None:
+        sp = db.one("""insert into social_posts(article_id, channel, caption, hashtags, slides, link_url, run_id, is_test)
+                       values (%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                    [article_id, channel, caption, hashtags, _j(slides), art["url"], res.run_id, a["is_test"]])
+        ids = [str(_render_asset(article_id, tk, c, ph, c.get("title", ""), social_post_id=str(sp["id"]), run_id=res.run_id)["id"])
+               for tk, c, ph in renders]
+        db.exec("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, sp["id"]])
+        created.append(str(sp["id"]))
+
+    if a["kind"] == "horoscope":
+        signs = (v["extra"] or {}).get("signs", {})
+        cards = [("horoscope_ig", {"kicker": "HOROSKOP", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)] + \
+                [("horoscope_ig", {"kicker": k.upper(), "title": db.val("select name_sr from zodiac_signs where key=%s", [k]),
+                                   "body": s.get("general", "").replace("[TEST] ", "")[:220], "sign": k, "palette": "noir",
+                                   "page": i + 2, "total": 13}, None) for i, (k, s) in enumerate(signs.items())]
+        post("instagram_carousel", o.get("instagram_carousel", {}).get("caption") or o["instagram_feed"]["caption"],
+             o["instagram_feed"].get("hashtags", []), [], cards[:10])
+        post("instagram_story", "", [], o["instagram_story"]["frames"],
+             [("horoscope_story", {"kicker": "HOROSKOP", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)])
+        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": "noir"}, None)])
+    else:
+        post("instagram_feed", o["instagram_feed"]["caption"], o["instagram_feed"].get("hashtags", []), [],
+             [("ig_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
+        car = o.get("instagram_carousel") or {}
+        slides = car.get("slides") or spec.get("carousel_slides") or []
+        if slides:
+            n = len(slides[:7])
+            post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), slides[:7],
+                 [("ig_carousel", {"kicker": kicker if i == 0 else "", "title": s.get("title", ""), "body": s.get("text", ""),
+                                   "palette": pal, "page": i + 1, "total": n}, None) for i, s in enumerate(slides[:7])])
+        frames = o["instagram_story"]["frames"][:4]
+        post("instagram_story", "", [], frames,
+             [("ig_story", {"kicker": kicker, "title": f.get("title", ""), "body": f.get("text", ""), "palette": pal}, photo if i == 0 else None)
+              for i, f in enumerate(frames)])
+        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
+    db.exec("update articles set state = 'awaiting_approval', meta = meta || %s where id = %s",
+            [{"reel_concept": o.get("reel_concept", "")}, article_id])
+    notify.send("Novo za odobrenje", f"„{v['headline']}“ i {len(created)} objava za mreže čekaju tvoje odobrenje.", "info",
+                f"/approvals/{article_id}")
+    return {"run_id": res.run_id, "social_posts": created}
+
+
+# ======================================================================== 09 Growth
+def growth_report(kind: str = "daily", *, trigger: str = "workflow", user_id: str | None = None, is_test: bool = False,
+                  execution_id: str | None = None) -> dict:
+    end = today_local() - timedelta(days=1)
+    start = end if kind == "daily" else end - timedelta(days=6 if kind == "weekly" else 29)
+    rows = db.all("""select source, metric, dimension, dimension_value, sum(value) value, bool_or(is_simulated) simulated
+                     from analytics_metrics where date between %s and %s group by 1,2,3,4 order by 1,2""", [start, end])
+    simulated = any(r["simulated"] for r in rows if r["source"] != "internal")
+    metrics = {f"{r['source']}.{r['metric']}" + (f"[{r['dimension_value']}]" if r["dimension"] != "total" else ""):
+               (float(r["value"]) if r["value"] is not None else None) for r in rows}
+    content = db.all("""select a.title, c.name_sr category, p.channel::text, p.mode, p.published_at from publications p
+                        join articles a on a.id::text = p.content_key left join categories c on c.id = a.category_id
+                        where p.published_at::date between %s and %s""", [start, end])
+    costs = db.all("""select agent_key, sum(cost_eur) eur from cost_events where created_at::date between %s and %s and not is_test
+                      group by agent_key""", [start, end])
+    task = {"kind": kind, "period": f"{start} – {end}", "metrics": metrics, "published": content, "costs": costs,
+            "data_is_simulated": simulated}
+    res = run_agent("growth_analytics", task=task, trigger=trigger, user_id=user_id, is_test=is_test, task_kind="report",
+                    mock_context={"metrics": metrics, "period": task["period"], "simulated": simulated},
+                    workflow_execution_id=execution_id)
+    if is_test:
+        return {"run_id": res.run_id, "preview": res.output}
+    o = res.output
+    r = db.one("""insert into reports(kind, period_start, period_end, summary, highlights, recommendations, run_id, is_test)
+                  values (%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+               [kind, start, end, o["summary"], _j(o.get("highlights", [])), _j(o.get("recommendations", [])), res.run_id, simulated or res.simulated])
+    return {"run_id": res.run_id, "report_id": str(r["id"])}
+
+
+# ======================================================================== 01 evening review
+def daily_review(*, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
+    """Evening check by the Editor-in-Chief: production status today (deterministic summary + notification)."""
+    d = today_local()
+    st = db.all("""select t.status, count(*) n from tasks t join editorial_plans p on p.id = t.plan_id
+                   where p.plan_date = %s group by t.status""", [d])
+    waiting = db.val("select count(*) from articles where state = 'awaiting_approval'")
+    stuck = db.all("""select title, state::text from articles where state in ('failed','needs_human_decision')
+                      or (state in ('writing','qc_review') and updated_at < now() - interval '3 hours')""")
+    summary = {"tasks": {r["status"]: r["n"] for r in st}, "awaiting_approval": waiting, "stuck": stuck}
+    notify.send("Večernji pregled redakcije",
+                f"Zadaci: {summary['tasks']}. Čeka odobrenje: {waiting}. Zastoji: {len(stuck)}.", "info", "/")
+    db.audit("agent", "editor_in_chief", "daily_review", None, None, summary)
+    return summary

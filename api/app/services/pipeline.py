@@ -1,0 +1,75 @@
+"""Moves content through the pipeline. n8n calls these entry points on schedule/events (see n8n/workflows);
+`tick` advances everything one step and is also what the dashboard's "Pokreni proizvodnju" button runs."""
+from datetime import date, timedelta
+
+from .. import db
+from ..agents import handlers as h
+from ..agents.runtime import AgentUnavailable
+from . import budget, publishing
+
+
+def _safe(label: str, fn, *a, **kw) -> dict:
+    try:
+        return {"step": label, "ok": True, "result": fn(*a, **kw)}
+    except (AgentUnavailable, budget.BudgetBlocked) as e:
+        return {"step": label, "ok": False, "skipped": str(e)}
+    except Exception as e:  # recorded; one failure never stops the rest of the tick
+        db.notify("Greška u proizvodnji", f"{label}: {str(e)[:300]}", "error")
+        return {"step": label, "ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
+
+
+def run_tasks(limit: int = 6, execution_id: str | None = None) -> list[dict]:
+    out = []
+    tasks = db.all("""select * from tasks where status = 'pending' and (due_at is null or due_at <= now() + interval '18 hours')
+                      order by priority, due_at nulls last limit %s""", [limit])
+    for t in tasks:
+        tid = str(t["id"])
+        if t["kind"] in ("article", "revision"):
+            out.append(_safe(f"writer:{tid}", h.write_article, tid, execution_id=execution_id))
+        elif t["kind"].startswith("horoscope_"):
+            period = t["kind"].split("_", 1)[1]
+            day = date.fromisoformat(t["brief"]["date"])
+            r = _safe(f"horoscope:{period}:{day}", h.produce_horoscope, period, day, task_id=tid, execution_id=execution_id)
+            if r.get("ok") and r["result"].get("skipped"):
+                db.exec("update tasks set status = 'done' where id = %s", [tid])
+            out.append(r)
+    return out
+
+
+def advance_articles(limit: int = 10, execution_id: str | None = None) -> list[dict]:
+    out = []
+    for a in db.all("select id, state::text, kind from articles where state in ('qc_review','visuals','social_prep') order by updated_at limit %s", [limit]):
+        aid = str(a["id"])
+        if a["state"] == "qc_review":
+            out.append(_safe(f"qc:{aid}", h.review, aid, execution_id=execution_id))
+        elif a["state"] == "visuals":
+            out.append(_safe(f"design:{aid}", h.design, aid, execution_id=execution_id))
+        elif a["state"] == "social_prep":
+            out.append(_safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id))
+    for a in db.all("select id from articles where state = 'revision' and kind = 'horoscope' limit 3"):
+        out.append(_safe(f"horoscope_revision:{a['id']}", h.revise_horoscope, str(a["id"])))
+    return out
+
+
+def tick(rounds: int = 4, execution_id: str | None = None) -> dict:
+    """Run pending tasks, then advance articles several steps (QC -> visuals -> social), then due publications."""
+    log = {"tasks": run_tasks(execution_id=execution_id), "advance": []}
+    for _ in range(rounds):
+        step = advance_articles(execution_id=execution_id)
+        log["advance"].extend(step)
+        log["tasks"].extend(run_tasks(execution_id=execution_id))
+        if not step:
+            break
+    log["publish"] = publishing.process_due()
+    return log
+
+
+def scheduled_horoscopes(today: date) -> list:
+    """Daily at 14:00: tomorrow's daily; Thursday: next week's; 25th: next month's."""
+    made = [h.ensure_horoscope_task(today + timedelta(days=1), "daily")]
+    if today.weekday() == 3:
+        made.append(h.ensure_horoscope_task(today + timedelta(days=(7 - today.weekday())), "weekly"))
+    if today.day == 25:
+        nm = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+        made.append(h.ensure_horoscope_task(nm, "monthly"))
+    return [m for m in made if m]

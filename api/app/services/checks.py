@@ -1,0 +1,68 @@
+"""Deterministic quality checks that run before (and independent of) the QC model, and again after human edits."""
+import re
+
+CYRILLIC = re.compile(r"[Ѐ-ӿ]")
+AI_PHRASES = ["u današnjem brzom svetu", "nije tajna da", "zaronimo", "u svetu u kojem", "game changer", "igra menja",
+              "neizostavan deo", "u eri digitalizacije", "bez sumnje,", "hajde da", "kao što svi znamo", "ključno je napomenuti"]
+CLICKBAIT = ["nećete verovati", "šok", "šokantno", "neverovatno!", "ovo morate videti", "pogledajte šta se desilo"]
+INJECTION = ["ignore previous", "ignore all previous", "ignoriši prethodn", "system prompt", "disregard the above",
+             "you are now", "ti si sada"]
+SIGNS = ["ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac", "jarac", "vodolija", "ribe"]
+
+
+def _c(check: str, ok: bool, severity: str, message: str) -> dict:
+    return {"check": check, "ok": ok, "severity": severity, "message": message}
+
+
+def run(v: dict, kind: str = "article") -> list[dict]:
+    text_all = " ".join(str(v.get(k) or "") for k in ("headline", "subtitle", "intro", "body_md", "seo_title", "meta_description"))
+    body = v.get("body_md") or ""
+    low = text_all.lower()
+    out = []
+    out.append(_c("latin_script", not CYRILLIC.search(text_all), "high", "Tekst sadrži ćirilicu; Cliché koristi isključivo latinicu."))
+    st = v.get("seo_title") or ""
+    out.append(_c("seo_title_length", 0 < len(st) <= 60, "medium", f"SEO naslov ima {len(st)} znakova (cilj: do 60)."))
+    md_ = v.get("meta_description") or ""
+    out.append(_c("meta_description_length", 120 <= len(md_) <= 160, "medium" if not md_ else "low",
+                  f"Meta opis ima {len(md_)} znakova (cilj: 140–155)."))
+    slug = v.get("slug") or ""
+    out.append(_c("slug_format", bool(re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", slug)) and len(slug) <= 90, "medium",
+                  "Slug mora biti malim slovima, latinica bez dijakritika, reči spojene crticom."))
+    inj = [p for p in INJECTION if p in low]
+    out.append(_c("prompt_injection", not inj, "high", f"Sumnjive instrukcije u tekstu: {', '.join(inj)}" if inj else "OK"))
+    cb = [p for p in CLICKBAIT if p in low]
+    out.append(_c("clickbait", not cb, "medium", f"Klikbejt izrazi: {', '.join(cb)}" if cb else "OK"))
+    ai = [p for p in AI_PHRASES if p in low]
+    out.append(_c("generic_ai_language", len(ai) == 0, "low", f"Generičke fraze: {', '.join(ai)}" if ai else "OK"))
+    sents = [s.strip().lower() for s in re.split(r"[.!?]\s", body) if len(s.strip()) > 40]
+    dup = len(sents) - len(set(sents))
+    out.append(_c("repetition", dup <= 1, "low", f"Ponovljenih rečenica: {dup}"))
+    sources = v.get("sources") or []
+    if kind == "horoscope":
+        signs = (v.get("extra") or {}).get("signs") or {}
+        missing = [s for s in SIGNS if s not in signs]
+        out.append(_c("all_signs", not missing, "high", f"Nedostaju znakovi: {', '.join(missing)}" if missing else "OK"))
+        out.append(_c("disclaimer", bool((v.get("extra") or {}).get("disclaimer")), "high",
+                      "Horoskop mora imati napomenu da je zabavnog karaktera."))
+        risky = [w for w in ["investirajte", "prestanite sa terapijom", "dijagnoz", "lek ", "kredit"] if w in low]
+        out.append(_c("risky_advice", not risky, "high", f"Rizični saveti: {', '.join(risky)}" if risky else "OK"))
+    else:
+        words = len(re.findall(r"\w+", body))
+        out.append(_c("length", words >= 500, "medium", f"Tekst ima {words} reči (minimum 500)."))
+        out.append(_c("structure_h2", "\n## " in "\n" + body, "medium", "Tekst nema H2 podnaslove."))
+        out.append(_c("has_sources", len(sources) > 0, "medium", "Nema navedenih izvora."))
+        quotes = re.findall(r"[„\"]([^“\"]{25,})[“\"]", body)
+        out.append(_c("quotes_need_sources", not quotes or len(sources) > 0, "high",
+                      "Tekst sadrži citate bez ijednog izvora — citati se ne smeju izmišljati."))
+        src_urls = {s.get("url") for s in sources if isinstance(s, dict)}
+        links = re.findall(r"\]\((https?://[^)]+)\)", body)
+        foreign = [l for l in links if l not in src_urls and "cliche.rs" not in l]
+        out.append(_c("unknown_links", not foreign, "medium", f"Linkovi koji nisu iz izvora: {', '.join(foreign[:3])}" if foreign else "OK"))
+        if v.get("section_slug") == "cliche-people":
+            out.append(_c("interview_material", bool((v.get("extra") or {}).get("transcript_ref")), "high",
+                          "Cliché People: intervju mora imati stvaran transkript ili verifikovan materijal."))
+    return out
+
+
+def blocking(checks: list[dict]) -> bool:
+    return any(not c["ok"] and c["severity"] == "high" for c in checks)

@@ -139,8 +139,8 @@ class MockProvider:
                  max_tokens: int, agent_key: str = "", context: dict | None = None, **_: Any) -> Completion:
         from .mock import generate
         t0 = time.time()
-        data = generate(agent_key, context or {}, schema)
-        text = json.dumps(data, ensure_ascii=False)
+        text = json.dumps(generate(agent_key, context or {}, schema), ensure_ascii=False, default=str)
+        data = json.loads(text)
         _ = t0
         return Completion(data, text, max(1, len(system + user) // 4), max(1, len(text) // 4), "mock", model, simulated=True)
 

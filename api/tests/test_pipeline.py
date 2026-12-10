@@ -1,0 +1,46 @@
+"""End-to-end editorial pipeline in test mode: trend -> plan -> write -> QC -> visuals -> social -> approval -> publish."""
+from datetime import datetime, timedelta, timezone
+
+import psycopg
+import pytest
+
+from app import db
+from app.agents import handlers as h
+from app.services import pipeline, publishing
+
+
+def test_full_pipeline(owner):
+    r = h.trend_scan(fetch=False)
+    assert r["simulated"] and len(r["topics"]) >= 6
+    plan = h.daily_plan()
+    assert plan["tasks"], plan
+    log = pipeline.tick(rounds=6)
+    errors = [x for x in log["tasks"] + log["advance"] if not x["ok"]]
+    assert not errors, errors
+    waiting = db.all("select * from articles where state = 'awaiting_approval'")
+    assert waiting, db.all("select title, state from articles")
+    art = waiting[0]
+    assets = db.all("select * from visual_assets where article_id = %s and active", [art["id"]])
+    assert any(a["format"] == "web_featured" for a in assets)
+    posts = db.all("select * from social_posts where article_id = %s", [art["id"]])
+    assert {p["channel"] for p in posts} >= {"instagram_feed", "instagram_story", "facebook"}
+    # approve + schedule now -> simulated publication
+    publishing.approve_article(str(art["id"]), owner, "OK", datetime.now(timezone.utc) - timedelta(seconds=1))
+    res = [r for r in publishing.process_due() if r["job_id"] == str(db.val("select id from publication_jobs where article_id = %s", [art["id"]]))]
+    assert res and res[0]["ok"] and res[0]["mode"] == "simulated", res
+    a2 = db.one("select state::text from articles where id = %s", [art["id"]])
+    assert a2["state"] == "published"
+    pub = db.one("select * from publications where content_key = %s", [str(art["id"])])
+    assert pub["mode"] == "simulated"
+    # social: approve one post and publish
+    p = posts[0]
+    publishing.approve_social(str(p["id"]), owner, datetime.now(timezone.utc) - timedelta(seconds=1))
+    jid = str(db.val("select id from publication_jobs where social_post_id = %s", [p["id"]]))
+    assert publishing.process_job(jid)["ok"]
+    # horoscope produced for tomorrow
+    assert db.val("select count(*) from articles where kind = 'horoscope'") >= 1
+
+
+def test_costs_recorded_as_test(owner):
+    assert db.val("select count(*) from cost_events where is_test") > 0
+    assert db.val("select coalesce(sum(cost_eur),0) from cost_events where not is_test") == 0
