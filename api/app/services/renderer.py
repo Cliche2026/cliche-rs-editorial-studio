@@ -148,7 +148,8 @@ def render(template: dict, content: dict, photo: bytes | None = None) -> bytes:
     if L.get("swipe_hint"):
         sf = font("sans", int(H * 0.022))
         hint = L["swipe_hint"]
-        d.text(((W - d.textlength(hint, font=sf)) / 2, H - m * 2), hint, font=sf, fill=_hex(pal["accent"]))
+        hy = H - m - int(min(W, H) * 0.035) - sf.size - int(H * 0.025)   # above the logo, never overlapping it
+        d.text(((W - d.textlength(hint, font=sf)) / 2, hy), hint, font=sf, fill=_hex(pal["accent"]))
     label = content.get("label") or L.get("label")
     if label:
         sf = font("sans", int(H * 0.02))

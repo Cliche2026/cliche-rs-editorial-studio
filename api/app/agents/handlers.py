@@ -517,24 +517,50 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
 
 
 # ======================================================================== 09 Growth
-def growth_report(kind: str = "daily", *, trigger: str = "workflow", user_id: str | None = None, is_test: bool = False,
-                  execution_id: str | None = None) -> dict:
-    end = today_local() - timedelta(days=1)
-    start = end if kind == "daily" else end - timedelta(days=6 if kind == "weekly" else 29)
+def _metrics(start, end) -> tuple[dict, bool]:
     rows = db.all("""select source, metric, dimension, dimension_value, sum(value) value, bool_or(is_simulated) simulated
                      from analytics_metrics where date between %s and %s group by 1,2,3,4 order by 1,2""", [start, end])
     simulated = any(r["simulated"] for r in rows if r["source"] != "internal")
-    metrics = {f"{r['source']}.{r['metric']}" + (f"[{r['dimension_value']}]" if r["dimension"] != "total" else ""):
-               (float(r["value"]) if r["value"] is not None else None) for r in rows}
+    return ({f"{r['source']}.{r['metric']}" + (f"[{r['dimension_value']}]" if r["dimension"] != "total" else ""):
+             (float(r["value"]) if r["value"] is not None else None) for r in rows}, simulated)
+
+
+def _production(start, end) -> dict:
+    """What the newsroom produced in the period (from the Studio's own records, never simulated)."""
+    one = lambda q: db.val(q, [start, end]) or 0
+    return {
+        "topics_found": one("select count(*) from topics where created_at::date between %s and %s"),
+        "articles_written": one("select count(*) from articles where created_at::date between %s and %s"),
+        "qc_reviews": one("select count(*) from quality_reviews where created_at::date between %s and %s"),
+        "visuals": one("select count(*) from visual_assets where created_at::date between %s and %s"),
+        "social_drafts": one("select count(*) from social_posts where created_at::date between %s and %s"),
+        "approved": one("select count(*) from approvals where created_at::date between %s and %s and decision = 'approved'"),
+        "rejected": one("select count(*) from approvals where created_at::date between %s and %s and decision = 'rejected'"),
+        "revisions_requested": one("select count(*) from approvals where created_at::date between %s and %s and decision = 'revision_requested'"),
+        "awaiting_approval_now": db.val("select count(*) from articles where state = 'awaiting_approval'") or 0,
+        "by_category": db.all("""select c.name_sr category, count(*) n from articles a join categories c on c.id = a.category_id
+                                 where a.created_at::date between %s and %s group by 1 order by 2 desc""", [start, end]),
+    }
+
+
+def growth_report(kind: str = "daily", *, trigger: str = "workflow", user_id: str | None = None, is_test: bool = False,
+                  execution_id: str | None = None, end: date | None = None) -> dict:
+    end = end or today_local() - timedelta(days=1)
+    days = 1 if kind == "daily" else 7 if kind == "weekly" else 30
+    start = end - timedelta(days=days - 1)
+    metrics, simulated = _metrics(start, end)
+    previous, _ = _metrics(start - timedelta(days=days), start - timedelta(days=1))
+    production = _production(start, end)
     content = db.all("""select a.title, c.name_sr category, p.channel::text, p.mode, p.published_at from publications p
                         join articles a on a.id::text = p.content_key left join categories c on c.id = a.category_id
                         where p.published_at::date between %s and %s""", [start, end])
     costs = db.all("""select agent_key, sum(cost_eur) eur from cost_events where created_at::date between %s and %s and not is_test
                       group by agent_key""", [start, end])
-    task = {"kind": kind, "period": f"{start} – {end}", "metrics": metrics, "published": content, "costs": costs,
-            "data_is_simulated": simulated}
+    task = {"kind": kind, "period": f"{start} – {end}", "metrics": metrics, "previous_period_metrics": previous,
+            "production": production, "published": content, "costs": costs, "data_is_simulated": simulated}
     res = run_agent("growth_analytics", task=task, trigger=trigger, user_id=user_id, is_test=is_test, task_kind="report",
-                    mock_context={"metrics": metrics, "period": task["period"], "simulated": simulated},
+                    mock_context={"metrics": metrics, "previous": previous, "production": production, "published": content,
+                                  "costs": costs, "period": task["period"], "simulated": simulated},
                     workflow_execution_id=execution_id)
     if is_test:
         return {"run_id": res.run_id, "preview": res.output}

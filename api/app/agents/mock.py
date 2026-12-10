@@ -31,10 +31,17 @@ def _trend(ctx: dict) -> dict:
     for i in range(n):
         it = items[i % len(items)] if items else {"title": f"Trend {i+1}", "url": f"https://example.com/trend-{i+1}",
                                                   "published_at": today.isoformat(), "source": "Test izvor"}
-        cat = cats[(i + _h(it["title"])) % len(cats)]
+        from ..services.rss import SAMPLE_SR
+        sample = SAMPLE_SR.get(it["title"].replace("[SIMULACIJA] ", ""))
+        slug_names = {"moda": "Moda", "lepota": "Lepota", "lifestyle": "Lifestyle", "zabava": "Zabava",
+                      "mans-world": "Man's World", "zdravlje": "Zdravlje"}
+        cat = slug_names.get(sample[0]) if sample else None
+        cat = cat if cat in cats else cats[(i + _h(it["title"])) % len(cats)]
+        short = it["title"] if len(it["title"]) <= 70 else it["title"][:70].rsplit(" ", 1)[0]
+        headline = sample[1] if sample else f"{short}: šta to znači za Beograd"
         base = _h(it["title"] + str(i))
         topics.append({
-            "headline": f"{T}{it['title'] if len(it['title']) <= 70 else it['title'][:70].rsplit(' ', 1)[0]} — šta to znači za Beograd",
+            "headline": f"{T}{headline}",
             "category": cat, "section": "",
             "angle": "Lokalni ugao: kako se trend uklapa u beogradski stil i šta je dostupno kod nas.",
             "description": f"Test nominacija zasnovana na izvoru „{it.get('source', 'izvor')}“. Prava analiza stiže kada se uključi AI model.",
@@ -115,7 +122,7 @@ def _writer(ctx: dict) -> dict:
             f"## Cliché zaključak\n\n{p[10]}")
     srcs = [{"url": s.get("url"), "title": s.get("title", ""), "publication": s.get("publication", ""),
              "published_at": s.get("published_at", "")} for s in (ctx.get("sources") or []) if s.get("url")]
-    head = topic if len(topic) <= 90 else topic[:90].rsplit(" ", 1)[0]
+    head = topic if len(topic) <= 110 else topic[:110].rsplit(" ", 1)[0]
     seo = f"{topic[:52]} | Cliché"
     meta = (f"{topic[:70]}: šta trend znači za Beograd, kako ga nositi i šta kažu izvori. Cliché urednički vodič za ovu sezonu i dalje."
             )[:155]
@@ -175,9 +182,9 @@ def _design(ctx: dict) -> dict:
     title = (a.get("headline") or "Cliché").replace(T, "")
     pal = ["ivory", "noir", "champagne", "blush", "sage"][_h(title) % 5]
     body = [p for p in (a.get("body_md") or "").split("\n") if p.startswith("## ")]
-    slides = [{"title": title[:60], "text": a.get("subtitle", "")}] + \
+    slides = [{"title": _cut(title, 60), "text": a.get("subtitle", "")}] + \
              [{"title": b[3:].strip()[:50], "text": ""} for b in body[:4]] + [{"title": "Ceo tekst na cliche.rs", "text": ""}]
-    return {"overlay_title": title[:60], "kicker": (a.get("category") or "CLICHÉ").upper(),
+    return {"overlay_title": _cut(title, 60), "kicker": (a.get("category") or "CLICHÉ").upper(),
             "alt_text": f"Ilustracija uz tekst: {title}", "mood": "elegantno, mirno", "palette": pal,
             "image_prompt": f"Editorial magazine photograph, soft natural light, ivory and champagne tones, theme: {title}",
             "use_ai_image": False, "carousel_slides": slides,
@@ -190,7 +197,7 @@ def _social(ctx: dict) -> dict:
     return {"instagram_feed": {"caption": f"{T}{title}\n\n{a.get('social_angle', '')}\n\nCeo tekst je na linku u biju.",
                                "hashtags": ["cliche", "clichemagazin", "beograd", "lifestyle", (a.get("category") or "trend").lower().replace(" ", "").replace("'", "")]},
             "instagram_carousel": {"caption": f"{T}{title} — u {4} slajda.", "hashtags": ["cliche", "beograd"],
-                                   "slides": [{"title": title[:60], "text": ""}, {"title": "Zašto baš sada", "text": ""},
+                                   "slides": [{"title": _cut(title, 60), "text": ""}, {"title": "Zašto baš sada", "text": ""},
                                               {"title": "Kako da ga usvojite", "text": ""}, {"title": "Ceo tekst na cliche.rs", "text": ""}]},
             "instagram_story": {"frames": [{"title": title[:50], "text": "Novo na Cliché"}, {"title": "Pročitaj više", "text": ""}],
                                 "link_sticker_text": "Pročitaj"},
@@ -198,14 +205,107 @@ def _social(ctx: dict) -> dict:
             "reel_concept": T + "Brzi pregled tri ključna saveta iz teksta, 15 sekundi."}
 
 
+def _pl(n: int, one: str, few: str, many: str) -> str:
+    """Serbian plural: 1 tekst, 2 teksta, 5 tekstova (11-14 take the 'many' form)."""
+    n = int(n)
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} {one}"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} {few}"
+    return f"{n} {many}"
+
+
+def _cut(s: str, n: int) -> str:
+    """Shorten at a word boundary (never mid-word) and drop trailing punctuation."""
+    if ":" in s and s.index(":") <= n:
+        return s[:s.index(":")]
+    if len(s) <= n:
+        return s
+    return s[:n].rsplit(" ", 1)[0].rstrip(":,;—- ")
+
+
 def _growth(ctx: dict) -> dict:
-    m = ctx.get("metrics") or {}
-    return {"summary": f"{T}Izveštaj za period {ctx.get('period', '')}. " +
-                       ("Podaci o poseti su simulirani — pravi brojevi stižu kad se poveže GA4." if ctx.get("simulated") else ""),
-            "highlights": [{"label": k, "value": str(v), "comment": ""} for k, v in list(m.items())[:6]],
-            "recommendations": [{"for_agent": "editor_in_chief", "action": "Zadržati ravnotežu kategorija.",
-                                 "reason": "Test preporuka.", "priority": 3}],
-            "data_gaps": ["GA4", "Search Console", "Meta Insights"] if ctx.get("simulated") else []}
+    """Test-mode Growth & Analytics report: same structure a real model returns, numbers computed from the
+    (simulated) metrics and the Studio's real production records."""
+    m, prev = ctx.get("metrics") or {}, ctx.get("previous") or {}
+    pr = ctx.get("production") or {}
+    sim = ctx.get("simulated")
+    tag = " (simulacija)" if sim else ""
+
+    def v(k):
+        x = m.get(k)
+        return None if x is None else float(x)
+
+    def delta(k):
+        a, b = m.get(k), prev.get(k)
+        if a is None or not b:
+            return ""
+        d = (float(a) - float(b)) / float(b) * 100
+        return f"{'+' if d >= 0 else ''}{d:.0f}% u odnosu na prethodni dan"
+
+    def n(x, d=0):
+        return "n/d" if x is None else f"{x:,.{d}f}".replace(",", ".")
+
+    cats = sorted(((k.split("[", 1)[1].rstrip("]"), val) for k, val in m.items() if k.startswith("ga4.pageviews[") and val),
+                  key=lambda x: -x[1])
+    top, low = (cats[0] if cats else None), (cats[-1] if cats else None)
+    pv, ses = v("ga4.pageviews"), v("ga4.sessions")
+    eng, clicks, pos = v("ga4.avg_engagement_sec"), v("gsc.clicks"), v("gsc.avg_position")
+    ig, ig_eng, fb = v("meta.ig_reach"), v("meta.ig_engaged"), v("meta.fb_reach")
+    er = (ig_eng / ig * 100) if ig and ig_eng is not None else None
+    cost = sum(float(c.get("eur") or 0) for c in ctx.get("costs") or [])
+    published = ctx.get("published") or []
+    web_pub = sum(1 for p in published if p.get("channel") == "website")
+
+    summary = (f"{T}Sajt je imao {n(ses)} sesija i {n(pv)} pregleda{tag}"
+               + (f" ({delta('ga4.sessions')})" if delta("ga4.sessions") else "") + ". "
+               + (f"Najčitanija rubrika bila je {top[0]} sa {n(top[1])} pregleda, a najslabija {low[0]} ({n(low[1])}). " if top else "")
+               + f"Redakcija je pronašla {_pl(pr.get('topics_found', 0), 'temu', 'teme', 'tema')}, napisala "
+               + f"{_pl(pr.get('articles_written', 0), 'tekst', 'teksta', 'tekstova')} i pripremila "
+               + f"{_pl(pr.get('social_drafts', 0), 'objavu', 'objave', 'objava')} za mreže. "
+               + f"Odobreno: {pr.get('approved', 0)}, čeka odluku: {pr.get('awaiting_approval_now', 0)}. "
+               + f"Na sajtu objavljeno: {web_pub}. AI trošak dana: €{cost:.2f}.")
+    highlights = [
+        {"label": "Sesije", "value": n(ses), "comment": delta("ga4.sessions") or tag.strip()},
+        {"label": "Pregledi stranica", "value": n(pv), "comment": delta("ga4.pageviews")},
+        {"label": "Prosečno zadržavanje", "value": f"{n(eng)} s", "comment": "cilj za premium sadržaj je preko 60 s"},
+        {"label": "Najčitanija rubrika", "value": top[0] if top else "n/d", "comment": f"{n(top[1])} pregleda" if top else ""},
+        {"label": "Google klikovi", "value": n(clicks), "comment": f"prosečna pozicija {n(pos, 1)}"},
+        {"label": "Instagram doseg", "value": n(ig), "comment": f"angažman {n(er, 1)}%" if er is not None else ""},
+        {"label": "Facebook doseg", "value": n(fb), "comment": delta("meta.fb_reach")},
+        {"label": "Proizvodnja", "value": _pl(pr.get('articles_written', 0), 'tekst', 'teksta', 'tekstova'),
+         "comment": f"vizuali: {pr.get('visuals', 0)}, objave za mreže: {pr.get('social_drafts', 0)}, QC provere: {pr.get('qc_reviews', 0)}"},
+        {"label": "Odluke vlasnika", "value": f"odobreno: {pr.get('approved', 0)}",
+         "comment": f"vraćeno na doradu: {pr.get('revisions_requested', 0)}, odbijeno: {pr.get('rejected', 0)}"},
+        {"label": "AI trošak", "value": f"€{cost:.2f}", "comment": "test režim ne troši budžet" if sim else ""},
+    ]
+    recs = []
+    if top:
+        recs.append({"for_agent": "editor_in_chief", "priority": 1,
+                     "action": f"Sutra planirati 1 dodatni tekst iz rubrike {top[0]} u jutarnjem terminu.",
+                     "reason": f"Rubrika {top[0]} je donela najviše pregleda ({n(top[1])})."})
+    if low and low != top and low[0] == "Horoskop":
+        recs.append({"for_agent": "horoscope", "priority": 2,
+                     "action": "Dodati praktičan savet dana na početak svakog znaka i objaviti horoskop pre 07:00.",
+                     "reason": f"Horoskop je imao najmanje pregleda ({n(low[1])}); jutarnja objava hvata čitaoce na putu do posla."})
+    elif low and low != top:
+        recs.append({"for_agent": "trend_intelligence", "priority": 2,
+                     "action": f"Proširiti izvore za rubriku {low[0]} i predložiti 2 lokalna ugla (Beograd/Srbija).",
+                     "reason": f"{low[0]} ima najmanje pregleda ({n(low[1])}); možda temama nedostaje lokalni ugao."})
+    if eng is not None and eng < 60:
+        recs.append({"for_agent": "content_writer", "priority": 2,
+                     "action": "Pojačati uvod: konkretna činjenica ili lokalni detalj u prve dve rečenice, podnaslovi na svakih 200 reči.",
+                     "reason": f"Prosečno zadržavanje je {n(eng)} s, ispod cilja od 60 s."})
+    if er is not None:
+        recs.append({"for_agent": "social_media", "priority": 3,
+                     "action": "Za karusele koristiti pitanje u prvom slajdu i poziv na čuvanje objave.",
+                     "reason": f"Angažman na Instagramu je {n(er, 1)}%; sačuvane objave najviše utiču na doseg."})
+    if pr.get("awaiting_approval_now", 0) >= 3:
+        recs.append({"for_agent": "owner", "priority": 1,
+                     "action": f"Pregledati sadržaj koji čeka odobrenje ({pr['awaiting_approval_now']}) pre jutarnjih termina.",
+                     "reason": "Bez odobrenja nema objava; termini od 08:00 i 11:00 ostaju prazni."})
+    return {"summary": summary, "highlights": highlights, "recommendations": recs,
+            "data_gaps": ["GA4", "Search Console", "Meta Insights"] if sim else []}
 
 
 def _from_schema(schema: dict):

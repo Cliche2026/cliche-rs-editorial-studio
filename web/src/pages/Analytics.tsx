@@ -11,6 +11,8 @@ const LABEL: Record<string, string> = { "ga4.sessions": "Sesije", "ga4.users": "
 
 export default function Analytics() {
   const t = useT(); const [days, setDays] = useState(30);
+  const { data: agents } = useQuery({ queryKey: ["agents"], queryFn: () => api("/api/agents") });
+  const who = (k: string) => k === "owner" ? "Vlasnik" : (agents || []).find((a: any) => a.key === k)?.name_sr || k;
   const { data, isLoading } = useQuery({ queryKey: ["analytics", days], queryFn: () => api(`/api/analytics?days=${days}`) });
   if (isLoading) return <Loading />;
   const keys = Array.from(new Set(data.series.map((s: any) => `${s.source}.${s.metric}`))) as string[];
@@ -41,7 +43,7 @@ export default function Analytics() {
       </div>
       <h2 className="text-2xl mb-3">Izveštaji</h2>
       <div className="grid md:grid-cols-2 gap-4">{data.reports.length === 0 ? <Empty /> : data.reports.map((r: any) => <Card key={r.id} title={<span className="text-lg">{r.kind === "daily" ? "Dnevni" : r.kind === "weekly" ? "Nedeljni" : "Mesečni"} · {r.period_start} – {r.period_end}</span>} actions={r.is_test && <TestBadge />}>
-        <p className="text-sm">{r.summary}</p><ul className="text-sm mt-2 space-y-1">{(r.recommendations || []).map((x: any, i: number) => <li key={i}>• <b>{x.for_agent}</b>: {x.action} <span className="text-[var(--color-muted)]">— {x.reason}</span></li>)}</ul>
+        <p className="text-sm">{r.summary}</p><ul className="text-sm mt-2 space-y-1">{(r.recommendations || []).map((x: any, i: number) => <li key={i}>• <b>{who(x.for_agent)}</b>: {x.action} <span className="text-[var(--color-muted)]">— {x.reason}</span></li>)}</ul>
         <div className="text-xs text-[var(--color-muted)] mt-2">{dt(r.created_at)}</div></Card>)}</div>
     </Page>
   );

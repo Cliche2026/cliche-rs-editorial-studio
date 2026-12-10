@@ -53,23 +53,32 @@ def fetch_all() -> list[dict]:
     return [fetch_source(s) for s in db.all("select * from sources where enabled and kind = 'rss' order by trust desc")]
 
 
-SAMPLE = [
-    ("Quiet luxury gives way to 'expressive minimalism' this winter", "moda"),
-    ("The skincare ingredient dermatologists say to watch in 2027", "lepota"),
-    ("Why sober-curious bars are opening in every European capital", "lifestyle"),
-    ("Five films everyone will discuss over the holidays", "zabava"),
-    ("The return of the tailored overcoat for men", "mans-world"),
-    ("Winter sleep routines backed by new research", "zdravlje"),
-    ("Belgrade's new wave of natural wine bars", "lifestyle"),
-    ("Chocolate-brown manicures dominate December", "lepota"),
+SAMPLE = [  # (source headline, category slug, Serbian headline a real Trend agent would propose)
+    ("Quiet luxury gives way to 'expressive minimalism' this winter", "moda",
+     "Posle tihog luksuza stiže ekspresivni minimalizam: kako ga nositi ove zime"),
+    ("The skincare ingredient dermatologists say to watch in 2027", "lepota",
+     "Sastojak koji dermatolozi izdvajaju za 2027. i gde ga naći u Beogradu"),
+    ("Why sober-curious bars are opening in every European capital", "lifestyle",
+     "Barovi bez alkohola osvajaju Evropu: da li je Beograd spreman?"),
+    ("Five films everyone will discuss over the holidays", "zabava",
+     "Pet filmova o kojima će svi pričati za praznike"),
+    ("The return of the tailored overcoat for men", "mans-world",
+     "Krojeni muški kaput se vraća: vodič za kupovinu ove sezone"),
+    ("Winter sleep routines backed by new research", "zdravlje",
+     "Zimska rutina za bolji san: šta kažu nova istraživanja"),
+    ("Belgrade's new wave of natural wine bars", "lifestyle",
+     "Novi talas vinskih barova sa prirodnim vinima u Beogradu"),
+    ("Chocolate-brown manicures dominate December", "lepota",
+     "Čokoladni manikir je boja decembra: nijanse koje nose Beograđanke"),
 ]
+SAMPLE_SR = {t: (cat, sr) for t, cat, sr in SAMPLE}
 
 
 def simulate_items() -> int:
     """Test mode only: adds clearly simulated items when no feed is reachable."""
     src = db.one("select id from sources order by trust desc limit 1")
     n = 0
-    for i, (t, _cat) in enumerate(SAMPLE):
+    for i, (t, _cat, _sr) in enumerate(SAMPLE):
         url = f"https://example.invalid/simulated/{hashlib.md5((t + str(datetime.now().date())).encode()).hexdigest()[:10]}"
         n += db.exec("""insert into source_items(source_id, url, url_hash, title, summary, published_at, is_simulated)
                         values (%s,%s,%s,%s,%s,now(),true) on conflict (url_hash) do nothing""",
