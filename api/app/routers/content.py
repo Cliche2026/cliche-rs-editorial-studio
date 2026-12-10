@@ -1,0 +1,439 @@
+"""Editorial content: overview, topics, plans, calendar, articles, approvals, social posts, publishing jobs, visuals."""
+from datetime import date, datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel
+
+from .. import db
+from ..adapters import notify
+from ..agents import handlers as h
+from ..security import media_url, require
+from ..services import budget, publishing, renderer, storage
+
+router = APIRouter(prefix="/api", tags=["content"])
+
+
+def _assets(rows: list[dict]) -> list[dict]:
+    return [{**r, "url": media_url(r["storage_path"])} for r in rows]
+
+
+def _guard(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except publishing.ApprovalError as e:
+        raise HTTPException(409, str(e))
+    except Exception as e:
+        msg = str(e).split("\n")[0]
+        if "P0001" in repr(getattr(e, "sqlstate", "")) or type(e).__name__ == "RaiseException":
+            raise HTTPException(409, msg)
+        raise
+
+
+# ------------------------------------------------------------------ overview
+@router.get("/overview")
+def overview(user: dict = Depends(require("read"))):
+    today = h.today_local()
+    plan = db.one("select * from editorial_plans where period = 'day' and plan_date = %s order by created_at desc limit 1", [today])
+    tasks = db.all("""select t.id, t.kind, t.status, t.priority, t.due_at, t.agent_key, tp.headline, c.name_sr category, t.article_id,
+                             a.state::text article_state
+                        from tasks t left join topics tp on tp.id = t.topic_id left join categories c on c.id = t.category_id
+                        left join articles a on a.id = t.article_id
+                       where (t.plan_id = %s) or (t.kind like 'horoscope%%' and t.created_at > now() - interval '2 days')
+                       order by t.priority, t.due_at""", [plan["id"] if plan else None])
+    topics = db.all("""select t.id, t.headline, c.name_sr category, t.relevance_score, t.trend_score, t.duplicate_score, t.is_test, t.created_at
+                         from topics t left join categories c on c.id = t.category_id
+                        where t.status = 'nominated' order by t.created_at desc, t.relevance_score desc nulls last limit 8""")
+    waiting = db.all("""select a.id, a.title, a.kind, a.state::text, c.name_sr category, a.updated_at, a.is_test,
+                               (select storage_path from visual_assets v where v.article_id = a.id and v.is_primary and v.active
+                                  order by created_at desc limit 1) image
+                          from articles a left join categories c on c.id = a.category_id
+                         where a.state in ('awaiting_approval', 'needs_human_decision') order by a.updated_at desc limit 12""")
+    for w in waiting:
+        w["image_url"] = media_url(w["image"]) if w["image"] else None
+    scheduled = db.all("""select j.id, j.channel::text, j.mode, j.scheduled_for, j.state::text, coalesce(a.title, s.caption) title
+                            from publication_jobs j left join articles a on a.id = j.article_id and j.content_type = 'article'
+                            left join social_posts s on s.id = j.social_post_id
+                           where j.state in ('pending', 'unknown', 'claimed', 'submitted') order by j.scheduled_for limit 15""")
+    social = db.all("""select s.id, s.channel::text, s.caption, s.state::text, s.asset_ids, a.title
+                         from social_posts s join articles a on a.id = s.article_id
+                        where s.state = 'awaiting_approval' order by s.created_at desc limit 8""")
+    for s in social:
+        p = db.one("select storage_path from visual_assets where id = %s", [s["asset_ids"][0]]) if s["asset_ids"] else None
+        s["image_url"] = media_url(p["storage_path"]) if p else None
+    visuals = _assets(db.all("""select v.id, v.storage_path, v.format, v.origin, a.title from visual_assets v
+                                 left join articles a on a.id = v.article_id where v.active and v.social_post_id is null
+                                 order by v.created_at desc limit 6"""))
+    analytics = db.all("""select source, metric, sum(value) value, bool_or(is_simulated) simulated from analytics_metrics
+                          where date > current_date - 8 and dimension = 'total' and metric in ('sessions','pageviews','clicks','ig_reach','fb_reach')
+                          group by source, metric""")
+    agents = db.all("select key, number, name_sr, name_en, status::text from agents order by number")
+    counts = db.one("""select (select count(*) from articles where state = 'awaiting_approval') awaiting,
+                              (select count(*) from social_posts where state = 'awaiting_approval') social_awaiting,
+                              (select count(*) from publication_jobs where state = 'pending') scheduled,
+                              (select count(*) from publications where published_at > now() - interval '7 days') published_7d,
+                              (select count(*) from articles where state in ('revision', 'needs_human_decision')) revisions,
+                              (select count(*) from publication_jobs where state = 'unknown') unknown_jobs""")
+    report = db.one("select * from reports order by created_at desc limit 1")
+    modes = {r["key"]: r["mode"] for r in db.all("select key, mode::text from integrations")}
+    return {"date": today.isoformat(), "plan": plan, "tasks": tasks, "topics": topics, "waiting": waiting, "scheduled": scheduled,
+            "social": social, "visuals": visuals, "analytics": analytics, "agents": agents, "counts": counts,
+            "budget": budget.status(), "report": report, "modes": modes,
+            "publishing_paused": db.setting("publishing_paused", False)}
+
+
+# ------------------------------------------------------------------ topics & plans
+@router.get("/topics")
+def topics(status: str | None = None, days: int = 7, user: dict = Depends(require("read"))):
+    return db.all("""select t.*, c.name_sr category, s.name_sr section from topics t
+                     left join categories c on c.id = t.category_id left join categories s on s.id = t.section_id
+                     where (%s::text is null or t.status = %s) and t.created_at > now() - make_interval(days => %s)
+                     order by t.created_at desc, t.relevance_score desc nulls last limit 300""", [status, status, days])
+
+
+class TopicDecision(BaseModel):
+    status: str
+    note: str = ""
+    priority: int = 2
+
+
+@router.post("/topics/{tid}/decision")
+def topic_decision(tid: str, body: TopicDecision, user: dict = Depends(require("edit_content"))):
+    if body.status not in ("selected", "rejected", "deferred", "nominated"):
+        raise HTTPException(400)
+    t = db.one("update topics set status = %s, decided_by_kind = 'user', decided_by = %s, decision_note = %s where id = %s returning *",
+               [body.status, user["id"], body.note, tid])
+    task = None
+    if body.status == "selected":
+        task = db.one(
+            """insert into tasks(topic_id, agent_key, kind, category_id, brief, priority, assigned_by, due_at)
+               values (%s, 'content_writer', 'article', %s, %s, %s, 'owner', now()) returning id""",
+            [tid, t["category_id"], Jsonb({"brief": f"Tema koju je izabrao vlasnik: {t['headline']}. Ugao: {t['angle']}. {body.note}",
+                                           "target_words": 1000, "section_id": str(t["section_id"]) if t["section_id"] else None}),
+             body.priority])
+    db.audit("user", str(user["id"]), "topic.decision", "topic", tid, {"status": body.status})
+    return {"ok": True, "task_id": str(task["id"]) if task else None}
+
+
+@router.get("/plans")
+def plans(days: int = 14, user: dict = Depends(require("read"))):
+    ps = db.all("select * from editorial_plans where plan_date > current_date - %s order by plan_date desc, created_at desc", [days])
+    for p in ps:
+        p["tasks"] = db.all("""select t.id, t.kind, t.status, t.priority, t.due_at, tp.headline, c.name_sr category, t.article_id
+                               from tasks t left join topics tp on tp.id = t.topic_id left join categories c on c.id = t.category_id
+                               where t.plan_id = %s order by t.priority""", [p["id"]])
+    return ps
+
+
+@router.get("/calendar")
+def calendar(start: date, end: date, user: dict = Depends(require("read"))):
+    items = db.all("""
+      select 'article' type, a.id, a.title, a.kind, a.state::text status, coalesce(a.scheduled_for, p.published_at, a.created_at) at,
+             c.name_sr category, 'website' channel
+        from articles a left join categories c on c.id = a.category_id
+        left join publications p on p.content_key = a.id::text and p.channel = 'website'
+       where coalesce(a.scheduled_for, p.published_at, a.created_at)::date between %(s)s and %(e)s
+      union all
+      select 'social', s.id, coalesce(nullif(left(s.caption, 80), ''), a.title), a.kind, s.state::text,
+             coalesce(s.scheduled_for, s.created_at), c.name_sr, s.channel::text
+        from social_posts s join articles a on a.id = s.article_id left join categories c on c.id = a.category_id
+       where s.state <> 'rejected' and coalesce(s.scheduled_for, s.created_at)::date between %(s)s and %(e)s
+      union all
+      select 'task', t.id, coalesce(tp.headline, t.kind), t.kind, t.status, t.due_at, c.name_sr, t.agent_key
+        from tasks t left join topics tp on tp.id = t.topic_id left join categories c on c.id = t.category_id
+       where t.status in ('pending', 'in_progress') and t.due_at::date between %(s)s and %(e)s
+      order by at""", {"s": start, "e": end})
+    return items
+
+
+# ------------------------------------------------------------------ articles
+@router.get("/articles")
+def list_articles(state: str | None = None, kind: str | None = None, q: str | None = None, limit: int = 200,
+                  user: dict = Depends(require("read"))):
+    return db.all("""select a.id, a.title, a.kind, a.state::text, a.revision_count, a.scheduled_for, a.created_at, a.updated_at, a.is_test,
+                            c.name_sr category, s.name_sr section, v.version_no,
+                            (select recommendation from quality_reviews q where q.article_version_id = a.current_version_id order by created_at desc limit 1) qc
+                       from articles a left join categories c on c.id = a.category_id left join categories s on s.id = a.section_id
+                       left join article_versions v on v.id = a.current_version_id
+                      where (%(st)s::text is null or a.state::text = any(string_to_array(%(st)s, ',')))
+                        and (%(k)s::text is null or a.kind = %(k)s) and (%(q)s::text is null or a.title ilike '%%' || %(q)s || '%%')
+                      order by a.updated_at desc limit %(l)s""", {"st": state, "k": kind, "q": q, "l": min(limit, 500)})
+
+
+@router.get("/articles/{aid}")
+def get_article(aid: str, user: dict = Depends(require("read"))):
+    a = db.one("""select a.*, a.state::text state, c.name_sr category, s.name_sr section from articles a
+                  left join categories c on c.id = a.category_id left join categories s on s.id = a.section_id where a.id = %s""", [aid])
+    if not a:
+        raise HTTPException(404)
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    versions = db.all("""select v.id, v.version_no, v.author_kind, v.author_agent_key, u.name author_name, v.change_note, v.created_at, v.content_hash
+                         from article_versions v left join app_users u on u.id = v.author_user_id where article_id = %s order by version_no desc""", [aid])
+    reviews = db.all("""select q.*, v.version_no from quality_reviews q join article_versions v on v.id = q.article_version_id
+                        where v.article_id = %s order by q.created_at desc""", [aid])
+    assets = _assets(db.all("select * from visual_assets where article_id = %s and social_post_id is null order by active desc, created_at desc", [aid]))
+    social = db.all("select *, channel::text as channel_t, state::text as state_t from social_posts where article_id = %s and state <> 'rejected' order by created_at", [aid])
+    for s in social:
+        s["assets"] = _assets(db.all("""select a.* from unnest(%s::uuid[]) with ordinality u(id, ord) join visual_assets a on a.id = u.id
+                                        order by u.ord""", [s["asset_ids"]]))
+    approvals = db.all("""select ap.*, u.name approver from approvals ap join app_users u on u.id = ap.approver_id
+                          where ap.article_id = %s order by ap.created_at desc""", [aid])
+    jobs = db.all("select * from publication_jobs where article_id = %s order by created_at desc", [aid])
+    pubs = db.all("select * from publications where content_key = %s or content_key in (select id::text from social_posts where article_id = %s)", [aid, aid])
+    runs = db.all("""select r.id, ag.key, ag.name_sr, r.status, r.provider, r.model, r.actual_cost_eur, r.created_at
+                     from agent_runs r join agents ag on ag.id = r.agent_id
+                     where r.id in (select run_id from article_versions where article_id = %(a)s union select q.run_id from quality_reviews q
+                                    join article_versions v on v.id = q.article_version_id where v.article_id = %(a)s
+                                    union select run_id from visual_assets where article_id = %(a)s union select run_id from social_posts where article_id = %(a)s)
+                     order by r.created_at""", {"a": aid})
+    cost = sum(float(r["actual_cost_eur"] or 0) for r in runs)
+    current_hash = db.val("select article_publish_hash(%s)", [a["current_version_id"]]) if a["current_version_id"] else None
+    topic = db.one("select * from topics where id = %s", [a["topic_id"]]) if a["topic_id"] else None
+    return {"article": a, "version": v, "versions": versions, "reviews": reviews, "assets": assets, "social": social,
+            "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
+            "current_hash": current_hash, "topic": topic}
+
+
+@router.get("/articles/{aid}/versions/{vid}")
+def get_version(aid: str, vid: str, user: dict = Depends(require("read"))):
+    return db.one("select * from article_versions where id = %s and article_id = %s", [vid, aid])
+
+
+class ArticleEdit(BaseModel):
+    headline: str | None = None
+    subtitle: str | None = None
+    intro: str | None = None
+    body_md: str | None = None
+    tags: list[str] | None = None
+    seo_title: str | None = None
+    meta_description: str | None = None
+    slug: str | None = None
+    note: str = ""
+
+
+@router.patch("/articles/{aid}")
+def edit_article(aid: str, body: ArticleEdit, user: dict = Depends(require("edit_content"))):
+    changes = body.model_dump(exclude_none=True, exclude={"note"})
+    return _guard(publishing.edit_article, aid, user, changes, body.note)
+
+
+class ApproveBody(BaseModel):
+    comment: str = ""
+    scheduled_for: datetime | None = None
+    publish_now: bool = False
+
+
+@router.post("/articles/{aid}/approve")
+def approve(aid: str, body: ApproveBody, user: dict = Depends(require("approve"))):
+    when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
+    return _guard(publishing.approve_article, aid, user, body.comment, when)
+
+
+class ScheduleBody(BaseModel):
+    when: datetime
+
+
+@router.post("/articles/{aid}/schedule")
+def schedule(aid: str, body: ScheduleBody, user: dict = Depends(require("schedule"))):
+    return _guard(publishing.schedule_article, aid, user, body.when)
+
+
+@router.post("/articles/{aid}/unschedule")
+def unschedule(aid: str, user: dict = Depends(require("schedule"))):
+    _guard(publishing.unschedule_article, aid, user)
+    return {"ok": True}
+
+
+class CommentBody(BaseModel):
+    comment: str = ""
+
+
+@router.post("/articles/{aid}/reject")
+def reject(aid: str, body: CommentBody, user: dict = Depends(require("approve"))):
+    _guard(publishing.reject_article, aid, user, body.comment)
+    return {"ok": True}
+
+
+@router.post("/articles/{aid}/revision")
+def revision(aid: str, body: CommentBody, user: dict = Depends(require("approve"))):
+    if not body.comment.strip():
+        raise HTTPException(400, "comment_required")
+    _guard(publishing.request_revision, aid, user, body.comment)
+    return {"ok": True}
+
+
+@router.post("/articles/{aid}/regenerate-visuals")
+def regenerate_visuals(aid: str, user: dict = Depends(require("edit_content"))):
+    a = db.one("select state::text from articles where id = %s", [aid])
+    if a["state"] not in ("awaiting_approval", "needs_human_decision"):
+        raise HTTPException(409, "article_not_in_review")
+    db.exec("update articles set state = 'visuals' where id = %s", [aid])
+    try:
+        h.design(aid, trigger="manual", user_id=user["id"])
+        h.prepare_social(aid, trigger="manual", user_id=user["id"])
+    except Exception as e:
+        raise HTTPException(500, str(e)[:300])
+    return {"ok": True}
+
+
+@router.post("/articles/{aid}/assets")
+async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", credit: str = "",
+                       user: dict = Depends(require("edit_content"))):
+    data = await file.read()
+    if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
+        raise HTTPException(400, "bad_image")
+    from PIL import Image
+    import io
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    tpl = db.one("select * from design_templates where key = 'web_featured'")
+    a = db.one("select * from articles where id = %s", [aid])
+    spec = a["design_spec"] or {}
+    png = renderer.render(tpl, {"kicker": spec.get("kicker"), "title": spec.get("overlay_title") or a["title"].replace("[TEST] ", ""),
+                                "palette": spec.get("palette", "ivory")}, _to_png(img))
+    storage.save(f"assets/{aid}/photo.png", _to_png(img))
+    db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [aid])
+    path, hsh = storage.save(f"assets/{aid}/owner-{datetime.now().strftime('%Y%m%d%H%M%S')}.png", png)
+    db.exec("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, origin, license, credit, alt_text,
+               content_hash, is_primary) values (%s,%s,'web_featured',%s,%s,%s,'owner_upload','vlasnik',%s,%s,%s,true)""",
+            [aid, tpl["id"], tpl["width"], tpl["height"], path, credit, alt, hsh])
+    return {"ok": True}
+
+
+def _to_png(img) -> bytes:
+    import io
+    b = io.BytesIO()
+    img.save(b, "PNG")
+    return b.getvalue()
+
+
+# ------------------------------------------------------------------ social
+@router.get("/social")
+def list_social(state: str | None = None, user: dict = Depends(require("read"))):
+    rows = db.all("""select s.*, s.channel::text, s.state::text, a.title article_title from social_posts s join articles a on a.id = s.article_id
+                     where (%s::text is null or s.state::text = %s) and s.state <> 'rejected'
+                     order by coalesce(s.scheduled_for, s.created_at) desc limit 200""", [state, state])
+    for s in rows:
+        s["assets"] = _assets(db.all("""select a.* from unnest(%s::uuid[]) with ordinality u(id, ord) join visual_assets a on a.id = u.id
+                                        order by u.ord""", [s["asset_ids"]]))
+    return rows
+
+
+class SocialApprove(BaseModel):
+    scheduled_for: datetime | None = None
+    publish_now: bool = False
+    comment: str = ""
+
+
+@router.post("/social/{sid}/approve")
+def social_approve(sid: str, body: SocialApprove, user: dict = Depends(require("approve"))):
+    when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
+    return _guard(publishing.approve_social, sid, user, when, body.comment)
+
+
+@router.post("/social/{sid}/schedule")
+def social_schedule(sid: str, body: ScheduleBody, user: dict = Depends(require("schedule"))):
+    return _guard(publishing.schedule_social, sid, user, body.when)
+
+
+@router.post("/social/{sid}/reject")
+def social_reject(sid: str, body: CommentBody, user: dict = Depends(require("approve"))):
+    _guard(publishing.reject_social, sid, user, body.comment)
+    return {"ok": True}
+
+
+class SocialEdit(BaseModel):
+    caption: str | None = None
+    hashtags: list[str] | None = None
+
+
+@router.patch("/social/{sid}")
+def social_edit(sid: str, body: SocialEdit, user: dict = Depends(require("edit_content"))):
+    _guard(publishing.edit_social, sid, user, body.caption, body.hashtags)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ publishing jobs
+@router.get("/publishing/jobs")
+def jobs(user: dict = Depends(require("read"))):
+    return db.all("""select j.*, j.state::text, j.channel::text, coalesce(a.title, s.caption) title, p.external_url
+                     from publication_jobs j left join articles a on a.id = j.article_id
+                     left join social_posts s on s.id = j.social_post_id left join publications p on p.job_id = j.id
+                     order by j.created_at desc limit 200""")
+
+
+@router.post("/publishing/jobs/{jid}/reconcile")
+def reconcile(jid: str, user: dict = Depends(require("publish_control"))):
+    return _guard(publishing.reconcile_job, jid, user)
+
+
+@router.post("/publishing/jobs/{jid}/retry")
+def retry(jid: str, user: dict = Depends(require("publish_control"))):
+    _guard(publishing.retry_job, jid, user)
+    return {"ok": True}
+
+
+@router.post("/publishing/run")
+def run_publishing(user: dict = Depends(require("publish_control"))):
+    return publishing.process_due(worker=f"user:{user['id']}")
+
+
+# ------------------------------------------------------------------ visuals & templates
+@router.get("/visuals")
+def visuals(limit: int = 60, user: dict = Depends(require("read"))):
+    return _assets(db.all("""select v.*, a.title article_title, s.channel::text channel from visual_assets v
+                             left join articles a on a.id = v.article_id left join social_posts s on s.id = v.social_post_id
+                             where v.active order by v.created_at desc limit %s""", [min(limit, 300)]))
+
+
+@router.get("/templates")
+def templates(user: dict = Depends(require("read"))):
+    return db.all("select * from design_templates order by key")
+
+
+class TemplatePatch(BaseModel):
+    layout: dict | None = None
+    engine: str | None = None
+    canva_brand_template_id: str | None = None
+    active: bool | None = None
+    name: str | None = None
+
+
+@router.patch("/templates/{key}")
+def patch_template(key: str, body: TemplatePatch, user: dict = Depends(require("agents"))):
+    t = db.one("select * from design_templates where key = %s", [key])
+    if not t:
+        raise HTTPException(404)
+    db.exec("""update design_templates set layout = coalesce(%s, layout), engine = coalesce(%s, engine),
+               canva_brand_template_id = coalesce(%s, canva_brand_template_id), active = coalesce(%s, active),
+               name = coalesce(%s, name), version = version + 1 where key = %s""",
+            [Jsonb(body.layout) if body.layout is not None else None, body.engine, body.canva_brand_template_id, body.active, body.name, key])
+    return {"ok": True}
+
+
+class Preview(BaseModel):
+    kicker: str = "MODA"
+    title: str = "Tihi luksuz ustupa mesto ekspresivnom minimalizmu"
+    body: str = ""
+    palette: str = "ivory"
+    sign: str | None = None
+
+
+@router.post("/templates/{key}/preview")
+def preview_template(key: str, body: Preview, user: dict = Depends(require("read"))):
+    t = db.one("select * from design_templates where key = %s", [key])
+    if not t:
+        raise HTTPException(404)
+    png = renderer.render(t, body.model_dump())
+    path, _ = storage.save(f"previews/{key}.png", png)
+    return {"url": media_url(path)}
+
+
+@router.get("/notifications")
+def notifications(user: dict = Depends(require("read"))):
+    return db.all("select * from notifications order by created_at desc limit 60")
+
+
+@router.post("/notifications/read")
+def read_notifications(user: dict = Depends(require("read"))):
+    db.exec("update notifications set read_at = now() where read_at is null")
+    return {"ok": True}

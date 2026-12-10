@@ -17,7 +17,7 @@ def test_full_pipeline(owner):
     log = pipeline.tick(rounds=6)
     errors = [x for x in log["tasks"] + log["advance"] if not x["ok"]]
     assert not errors, errors
-    waiting = db.all("select * from articles where state = 'awaiting_approval'")
+    waiting = db.all("select * from articles where state = 'awaiting_approval' and topic_id is not null")
     assert waiting, db.all("select title, state from articles")
     art = waiting[0]
     assets = db.all("select * from visual_assets where article_id = %s and active", [art["id"]])
