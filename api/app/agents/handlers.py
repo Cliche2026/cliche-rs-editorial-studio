@@ -383,7 +383,7 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
             data = canva_ad.autofill_and_export(tpl["canva_brand_template_id"],
                                                 {"TITLE": content.get("title", ""), "KICKER": content.get("kicker", ""),
                                                  "BODY": content.get("body", "")}, content.get("title", "Cliché"), photo,
-                                                tpl["width"], tpl["height"])
+                                                tpl["width"], tpl["height"], agent="designer")
             origin = "canva"
         except Exception as e:  # Canva failure falls back to the internal renderer
             notify.send("Canva nije uspela — korišćen rezervni šablon", str(e)[:300], "warning", "/visuals")

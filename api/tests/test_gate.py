@@ -178,3 +178,15 @@ def test_agent_versions_immutable():
     v = db.one("select id from agent_versions limit 1")
     with pytest.raises(psycopg.errors.RaiseException):
         db.exec("update agent_versions set instructions = 'x' where id = %s", [v["id"]])
+
+
+def test_canva_only_for_designer_agent():
+    """Owner's rule: Canva is wired to the Art Director & Designer agent only."""
+    import pytest as _pt
+    from app.adapters import canva
+    assert canva.ALLOWED_AGENTS == {"designer"}
+    for agent in ("content_writer", "social_media", "editor_in_chief", "horoscope", "commercial", ""):
+        with _pt.raises(canva.CanvaNotAllowed):
+            canva.autofill_and_export("tpl", {"TITLE": "x"}, "x", agent=agent)
+        with _pt.raises(canva.CanvaNotAllowed):
+            canva.upload_asset("x.png", b"x", agent=agent)

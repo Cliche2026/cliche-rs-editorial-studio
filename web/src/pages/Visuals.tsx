@@ -65,7 +65,18 @@ function CanvaInfo() {
   return <Card title="Canva Pro">
     <div className="text-sm space-y-2 max-w-3xl">
       <p>Prema Canva dokumentaciji (provereno 10. 12. 2026), <b>Autofill i brend šabloni su dostupni na Canva Pro</b> nalogu (uz uključenu dvostepenu potvrdu). Tok: napraviš šablon u Canvi sa poljima <code>TITLE</code>, <code>KICKER</code>, <code>BODY</code> i slikom <code>IMAGE</code>, Studio popuni polja, izveze PNG i sačuva ga kao vizual.</p>
+      <p className="rounded-lg bg-[var(--color-ivory-2)] px-3 py-2"><b>Canvu koristi samo agent „Art direktor i dizajner“.</b> Ostali agenti nemaju pristup; to je zaključano u kodu i pokriveno testom.</p>
       <p>Gde Canva nije povezana ili ne uspe, Studio automatski koristi sopstvene Cliché šablone (bez dodatnog troška). Ništa se ne kupuje bez tvog odobrenja.</p>
+      <details className="mt-2"><summary className="cursor-pointer font-medium">Kako povezati (jednom, oko 10 minuta)</summary>
+        <ol className="list-decimal pl-5 mt-2 space-y-1">
+          <li>Na Canva nalogu uključi dvostepenu potvrdu (MFA); Autofill je bez nje nedostupan.</li>
+          <li>Otvori canva.com/developers/apps → Create an app. Kod „Who can use your app?“ izaberi „Anyone on Canva“ (opcija samo za tim traži Enterprise plan). Ne šalji aplikaciju na Canva pregled.</li>
+          <li>Outside Canva → Start integrating → uključi „Canva REST APIs“.</li>
+          <li>Scopes: design:content (read, write), design:meta (read), asset (read, write), brandtemplate:meta (read), brandtemplate:content (read), profile (read).</li>
+          <li>Redirect URLs → URL 1: <code>{location.origin}/api/integrations/canva/callback</code></li>
+          <li>Credentials: Client ID i Generate secret. Oba upiši u serversku .env datoteku (CANVA_CLIENT_ID, CANVA_CLIENT_SECRET), nikad ovde.</li>
+          <li>Klikni „Poveži Canva nalog“ ispod i odobri pristup, pa u kartici Šabloni upiši ID brend šablona za svaki format.</li>
+        </ol></details>
       <p>Status: <b>{c?.mode}</b> · {c?.status} {c?.missing_secrets?.length > 0 && <span className="text-[var(--color-muted)]">(nedostaje: {c.missing_secrets.join(", ")})</span>}</p>
     </div>
     <div className="flex flex-wrap gap-2 mt-4">

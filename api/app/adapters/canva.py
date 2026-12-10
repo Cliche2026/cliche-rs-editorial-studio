@@ -26,7 +26,7 @@ from .base import DefiniteFailure, integration, is_live, secret, set_status, wri
 API = "https://api.canva.com/rest/v1"
 AUTHORIZE = "https://www.canva.com/api/oauth/authorize"
 SCOPES = ["design:content:read", "design:content:write", "design:meta:read", "asset:read", "asset:write",
-          "brandtemplate:meta:read", "brandtemplate:content:read", "folder:read", "folder:write", "profile:read"]
+          "brandtemplate:meta:read", "brandtemplate:content:read", "profile:read"]  # least privilege: no folder access
 _token: dict = {}
 
 
@@ -117,11 +117,27 @@ def capabilities() -> dict:
     return report
 
 
-def template_fields(brand_template_id: str) -> dict:
+# Owner's decision (2026-12-10): only the Art Director & Designer agent may use Canva. Enforced here, so no other
+# agent can reach Canva even through a code change elsewhere. People (owner/admin) use it only via Settings/Visuals.
+ALLOWED_AGENTS = frozenset({"designer"})
+
+
+class CanvaNotAllowed(PermissionError):
+    pass
+
+
+def _require_agent(agent: str) -> None:
+    if agent not in ALLOWED_AGENTS:
+        raise CanvaNotAllowed(f"canva_not_allowed_for_agent:{agent}")
+
+
+def template_fields(brand_template_id: str, *, agent: str) -> dict:
+    _require_agent(agent)
     return _req("GET", f"/brand-templates/{brand_template_id}/dataset").get("dataset", {})
 
 
-def upload_asset(name: str, data: bytes) -> str:
+def upload_asset(name: str, data: bytes, *, agent: str) -> str:
+    _require_agent(agent)
     meta = json.dumps({"name_base64": base64.b64encode(name.encode()).decode()})
     job = _req("POST", "/asset-uploads", content=data,
                headers={"Content-Type": "application/octet-stream", "Asset-Upload-Metadata": meta})["job"]
@@ -130,11 +146,12 @@ def upload_asset(name: str, data: bytes) -> str:
 
 
 def autofill_and_export(brand_template_id: str, fields: dict, title: str, image: bytes | None = None,
-                        width: int | None = None, height: int | None = None) -> bytes:
+                        width: int | None = None, height: int | None = None, *, agent: str) -> bytes:
     """fields: {DATA_FIELD_NAME: text}. If the template has an image field named IMAGE, `image` fills it."""
+    _require_agent(agent)
     data = {k: {"type": "text", "text": v} for k, v in fields.items() if v}
     if image is not None:
-        data["IMAGE"] = {"type": "image", "asset_id": upload_asset(f"{title[:40]}.png", image)}
+        data["IMAGE"] = {"type": "image", "asset_id": upload_asset(f"{title[:40]}.png", image, agent=agent)}
     job = _req("POST", "/autofills", json={"brand_template_id": brand_template_id, "title": title[:250], "data": data})["job"]
     done = _poll(f"/autofills/{job['id']}")
     design_id = done["result"]["design"]["id"]

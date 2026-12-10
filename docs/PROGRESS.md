@@ -27,7 +27,7 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
 | OpenAI (text, images, embeddings) | API key on a Cliché-owned account, spending limit set in OpenAI | prices verified 2026-12-09; first live call needs owner OK |
 | WordPress | dedicated Author user + application password; helper plugin on a **staging copy** first | plugin must not go on live site without explicit OK |
 | Meta (IG + FB) | Meta app, Page + IG Business link, long-lived Page token with publish + insights scopes | |
-| Canva | Developer Portal integration (client id/secret), OAuth connect from Settings; brand templates with autofill fields | Autofill + brand templates are available on Canva Pro per canva.dev (account needs MFA). Programmatic templates are the fallback |
+| Canva | App in canva.com/developers/apps ("Anyone on Canva"; team-only needs Enterprise), Canva REST APIs on, scopes listed in Visuals → Canva, redirect `/api/integrations/canva/callback`, client id/secret in .env, MFA on; brand templates with fields TITLE, KICKER, BODY, IMAGE. **Only the Designer agent may call Canva (owner decision 2026-12-10; enforced in adapter + test).** The Claude chat Canva connector cannot be used by the deployed app | Autofill + brand templates are available on Canva Pro per canva.dev (account needs MFA). Programmatic templates are the fallback |
 | GA4 + Search Console | service account JSON, added to GA4 property and GSC | |
 | Telegram (notifications) | bot token + chat id | optional; dashboard notifications work without it |
 | Hosting | VPS (≈ €7/month) + DNS for studio.cliche.rs and n8n.studio.cliche.rs | Supabase optional instead of bundled Postgres |
