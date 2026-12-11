@@ -1,6 +1,7 @@
 """Regression tests for review findings N03-N07 (publishing outcomes, Story frames, horoscope carousel, rescheduling).
 Meta is replaced by an in-memory fake Graph API: nothing is sent anywhere."""
 import itertools
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -16,7 +17,8 @@ from test_gate import PAST, make_article
 # ------------------------------------------------------------------ fake Instagram Graph API
 class FakeGraph:
     def __init__(self):
-        self.ids = itertools.count(1)        # media ids
+        self.ids = itertools.count(1)        # media ids (prefixed: real Instagram ids are unique across tests too)
+        self.prefix = uuid.uuid4().hex[:6]
         self.cids = itertools.count(1)       # container ids: c1, c2, ... in creation order
         self.containers: dict[str, dict] = {}
         self.media: list[dict] = []          # newest first, like the Graph API
@@ -59,7 +61,7 @@ class FakeGraph:
         if c["status"] == "PUBLISHED":
             raise AssertionError(f"container {cid} published twice")
         c["status"] = "PUBLISHED"
-        mid = f"m{next(self.ids)}"
+        mid = f"m{self.prefix}{next(self.ids)}"
         kind = {"STORIES": "STORY", "CAROUSEL": "CAROUSEL_ALBUM"}.get(c["type"], "IMAGE")
         self.media.insert(0, {"id": mid, "caption": c["caption"], "media_type": kind,
                               "timestamp": (at or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S+0000")})
@@ -67,7 +69,7 @@ class FakeGraph:
         return mid
 
     def other_post(self, caption="Druga, novija objava", kind="IMAGE"):
-        self.media.insert(0, {"id": f"m{next(self.ids)}", "caption": caption, "media_type": kind,
+        self.media.insert(0, {"id": f"m{self.prefix}{next(self.ids)}", "caption": caption, "media_type": kind,
                               "timestamp": (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S+0000")})
 
 
@@ -86,8 +88,9 @@ def graph(monkeypatch):
 
 def social_post(owner, channel, n_assets=1, caption="Novi tekst na Cliché"):
     aid = make_article(f"Meta {channel}")
-    sp = db.one("insert into social_posts(article_id, channel, caption, state) values (%s,%s,%s,'draft') returning id",
-                [aid, channel, caption])
+    # a standalone post (no article link), so the "article first" rule does not hold these channel tests
+    sp = db.one("insert into social_posts(article_id, channel, caption, state) values (null,%s,%s,'draft') returning id",
+                [channel, caption])
     ids = [str(db.one("""insert into visual_assets(article_id, social_post_id, format, storage_path, origin, content_hash)
                          values (%s,%s,'ig_story',%s,'template_render',%s) returning id""",
                       [aid, sp["id"], f"assets/{aid}/frame{i + 1}.png", f"h{i}"])["id"]) for i in range(n_assets)]
@@ -268,6 +271,8 @@ def test_reschedule_refused_once_job_started(owner):
     aid = make_article("N06b")
     sp = db.one("insert into social_posts(article_id, channel, caption, state) values (%s,'facebook','Tekst 2','awaiting_approval') returning id", [aid])
     sid = str(sp["id"])
+    publishing.approve_article(aid, owner, scheduled_for=PAST())     # the article goes first (review 2, finding 7)
+    assert publishing.process_job(str(db.val("select id from publication_jobs where article_id = %s and content_type = 'article'", [aid])))["ok"]
     publishing.approve_social(sid, owner, scheduled_for=PAST())
     job = db.one("select id from publication_jobs where social_post_id = %s", [sid])
     assert publishing.process_job(str(job["id"]))["ok"]
@@ -310,7 +315,9 @@ def test_horoscope_carousel_keeps_all_twelve_signs(owner):
         report = {}
         renderer.render(tpl, content, None, report)
         assert not report.get("overflow"), content["title"]
-    # the publishing payload carries all cards and all signs
+    # the publishing payload carries all cards and all signs (the horoscope article goes to the site first)
+    publishing.approve_article(str(a["id"]), owner, scheduled_for=PAST())
+    assert publishing.process_job(str(db.val("select id from publication_jobs where article_id = %s and content_type = 'article'", [a["id"]])))["ok"]
     publishing.approve_social(str(sp["id"]), owner, scheduled_for=PAST())
     job = db.one("select id from publication_jobs where social_post_id = %s", [sp["id"]])
     gate = db.one("select claim_publication_job(%s) r", [job["id"]])["r"]

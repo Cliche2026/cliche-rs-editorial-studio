@@ -23,6 +23,9 @@ class Settings:
         self.access_token_hours = int(env("STUDIO_TOKEN_HOURS", "12"))
         self.require_owner_2fa = env("STUDIO_REQUIRE_OWNER_2FA", "true").lower() == "true"
         self.http_timeout = float(env("STUDIO_HTTP_TIMEOUT", "60"))
+        # hosts integration URLs (base_url) may point to; set on the server only (.env), never from the dashboard
+        self.allowed_hosts = {h.strip().lower() for h in env(
+            "STUDIO_ALLOWED_HOSTS", "cliche.rs,www.cliche.rs,api.openai.com").split(",") if h.strip()}
 
     def secret(self, name: str) -> str | None:
         """Integration secrets are read only from the environment, by name."""

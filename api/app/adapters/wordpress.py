@@ -15,7 +15,7 @@ import markdown as md
 from .. import db
 from ..config import get_settings
 from ..services import storage
-from .base import DefiniteFailure, PublishResult, UnknownOutcome, integration, is_live, secret
+from .base import DefiniteFailure, PublishResult, UnknownOutcome, check_endpoint, integration, is_live, secret
 
 
 def to_html(body_md: str) -> str:
@@ -28,11 +28,17 @@ def _auth() -> dict:
 
 
 def _base() -> str:
-    return integration("wordpress")["config"].get("base_url", "https://cliche.rs").rstrip("/") + "/wp-json/wp/v2"
+    return check_endpoint(integration("wordpress")["config"].get("base_url", "https://cliche.rs")).rstrip("/") + "/wp-json/wp/v2"
+
+
+class SlugTaken(Exception):
+    """A post with our slug exists on the site but is not ours (no / another Studio key)."""
 
 
 def find_existing(key: str, slug: str) -> dict | None:
-    """Reconciliation lookup: a post with our idempotency key (or, failing that, our slug)."""
+    """Reconciliation lookup: ONLY a post that carries exactly our idempotency key counts as ours.
+    A different post with the same slug (an older article, or one whose key we cannot read) is never claimed:
+    SlugTaken is raised so nothing is marked published that the Studio did not publish (review 2, finding 2)."""
     with httpx.Client(timeout=get_settings().http_timeout, headers=_auth()) as c:
         # 1) by idempotency key (needs the Cliché Studio Helper plugin; WordPress may have changed the slug)
         r = c.get(f"{_base()}/posts", params={"cliche_studio_key": key, "status": "publish,future,draft,pending,private",
@@ -42,15 +48,15 @@ def find_existing(key: str, slug: str) -> dict | None:
         for p in r.json():
             if (p.get("meta") or {}).get("_cliche_studio_key") == key:
                 return p
-        # 2) by slug (fallback when the plugin is missing and meta is not exposed)
+        # 2) the slug: a post there that is not provably ours blocks publishing instead of being taken over
         r = c.get(f"{_base()}/posts", params={"slug": slug, "status": "publish,future,draft,pending,private",
                                               "context": "edit", "_fields": "id,link,slug,status,meta"})
         if r.status_code >= 400:
             raise UnknownOutcome(f"lookup failed {r.status_code}")
         for p in r.json():
-            meta = p.get("meta") or {}
-            if meta.get("_cliche_studio_key") in (None, "", key):
+            if (p.get("meta") or {}).get("_cliche_studio_key") == key:
                 return p
+            raise SlugTaken(f"na sajtu već postoji tekst sa slug-om „{slug}“ (ID {p.get('id')}, {p.get('link')}); promenite slug")
     return None
 
 
@@ -61,7 +67,10 @@ def publish(job: dict, payload: dict) -> PublishResult:
                              {"simulated": True, "would_post": {"title": payload["headline"], "slug": payload["slug"],
                                                                 "categories": [(payload.get("category") or {}).get("wp_category_id")]}})
     cfg = integration("wordpress")["config"]
-    existing = find_existing(job["idempotency_key"], payload["slug"])
+    try:
+        existing = find_existing(job["idempotency_key"], payload["slug"])
+    except SlugTaken as e:
+        raise DefiniteFailure(str(e)) from e
     if existing:
         return PublishResult(str(existing["id"]), existing.get("link"), {"reconciled_existing": True})
     headers = _auth()
@@ -109,7 +118,10 @@ def reconcile(job: dict) -> PublishResult | None:
     """PublishResult = found on the site; DefiniteFailure = confirmed not there (WordPress creates posts synchronously)."""
     if job["mode"] == "simulated":
         raise DefiniteFailure("simulacija: ništa nije poslato na sajt")
-    p = find_existing(job["idempotency_key"], (job.get("payload") or {}).get("slug", ""))
+    try:
+        p = find_existing(job["idempotency_key"], (job.get("payload") or {}).get("slug", ""))
+    except SlugTaken as e:  # someone else's post under our slug: we cannot tell whether ours exists
+        raise UnknownOutcome(f"{e}; ishod se ne može potvrditi") from e
     if not p:
         raise DefiniteFailure("tekst nije pronađen na sajtu")
     return PublishResult(str(p["id"]), p.get("link"), {"reconciled": True})
@@ -120,7 +132,7 @@ def import_archive(pages: int = 5) -> dict:
     i = integration("wp_archive")
     if i["mode"] != "live":
         return _simulate_archive()
-    base = i["config"].get("base_url", "https://cliche.rs").rstrip("/") + "/wp-json/wp/v2"
+    base = check_endpoint(i["config"].get("base_url", "https://cliche.rs")).rstrip("/") + "/wp-json/wp/v2"
     n = 0
     with httpx.Client(timeout=get_settings().http_timeout, headers={"User-Agent": "ClicheEditorialStudio/1.0"}) as c:
         cats = {x["id"]: x["name"] for x in c.get(f"{base}/categories", params={"per_page": 100}).json()}

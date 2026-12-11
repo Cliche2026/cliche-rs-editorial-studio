@@ -68,6 +68,14 @@ def _caption(payload: dict) -> str:
             " ".join("#" + h.lstrip("#") for h in payload.get("hashtags", []))).strip()
 
 
+def _permalink(media_id: str) -> str | None:
+    """Only a nice-to-have after a successful media_publish: any error here is swallowed (review 2, finding 3)."""
+    try:
+        return _call("GET", media_id, fields="permalink").get("permalink")
+    except Exception:
+        return None
+
+
 def _status(container_id: str) -> str | None:
     return _call("GET", container_id, fields="status_code").get("status_code")
 
@@ -140,8 +148,8 @@ def publish(job: dict, payload: dict) -> PublishResult:
     _save_progress(job["id"], progress, cont)
     _wait_ready(cont)
     r = _call("POST", f"{ig}/media_publish", creation_id=cont)
-    info = _call("GET", r["id"], fields="permalink")
-    return PublishResult(r["id"], info.get("permalink"), {"container": cont})
+    # published from here on: nothing after this line may turn the job into a failure (a retry would post twice)
+    return PublishResult(r["id"], _permalink(r["id"]), {"container": cont})
 
 
 def _story_frames(assets: list[dict], progress: dict) -> list[dict]:
@@ -181,8 +189,9 @@ def _publish_story(job: dict, ig: str, assets: list[dict], progress: dict) -> Pu
                 _save_progress(job["id"], progress, f["container"])
             _wait_ready(f["container"])
             r = _call("POST", f"{ig}/media_publish", creation_id=f["container"])
-            info = _call("GET", r["id"], fields="permalink")
-            f.update(media_id=r["id"], permalink=info.get("permalink"))
+            f["media_id"] = r["id"]
+            _save_progress(job["id"], progress)  # recorded before anything else can fail
+            f["permalink"] = _permalink(r["id"])
             _save_progress(job["id"], progress)
         except DefiniteFailure as e:
             raise DefiniteFailure(f"Story delimično objavljen ({done()}/{len(frames)} kadrova): {e}") from e

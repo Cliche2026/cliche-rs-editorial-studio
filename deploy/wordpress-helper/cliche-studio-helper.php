@@ -24,7 +24,8 @@ add_action('init', function () {
 // Lookup by idempotency key: GET /wp-json/wp/v2/posts?cliche_studio_key=...&status=any
 add_filter('rest_post_query', function ($args, $request) {
     $key = $request->get_param('cliche_studio_key');
-    if ($key) {
+    // only logged-in editors (the Studio's own user) may look posts up by the Studio key
+    if ($key && current_user_can('edit_posts')) {
         $args['meta_query'] = [['key' => '_cliche_studio_key', 'value' => sanitize_text_field($key)]];
     }
     return $args;

@@ -526,7 +526,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
 def _ai_image(prompt: str, run_id: str) -> tuple[bytes | None, str | None]:
     prov, simulated = resolve_provider("openai")
     price = budget.price_for("openai", "gpt-image-2")
-    est = 0.0 if simulated else budget.usd_to_eur(float((price or {}).get("per_image_usd") or 0.05))
+    if not simulated and not (price and price.get("per_image_usd")):
+        # same rule as text models: no verified price, no paid call (review 2)
+        notify.send("AI slika nije generisana", "Cena za gpt-image-2 nije uneta u Budžet → Cene modela.", "warning", "/budget")
+        return None, None
+    est = 0.0 if simulated else budget.usd_to_eur(float(price["per_image_usd"]))
     agent = db.one("select * from agents where key = 'designer'")
     try:
         res_id = budget.reserve(agent, est, "visuals", 3, run_id)

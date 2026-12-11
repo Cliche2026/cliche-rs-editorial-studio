@@ -1,5 +1,8 @@
 """Knowledge base, sources, budget & costs, analytics, settings, categories, integrations, audit, n8n service API."""
+import ipaddress
+import uuid
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
@@ -8,7 +11,7 @@ from pydantic import BaseModel
 
 from .. import db
 from ..adapters import canva as canva_ad
-from ..adapters.base import integration, missing_secrets, secret, set_status
+from ..adapters.base import EndpointNotAllowed, check_endpoint, integration, missing_secrets, secret, set_status
 from ..config import get_settings
 from ..security import require, service_auth
 from ..services import actions, budget, kb, rss
@@ -127,6 +130,8 @@ class Source(BaseModel):
 def add_source(body: Source, user: dict = Depends(require("sources"))):
     if not body.url.startswith("https://"):
         raise HTTPException(400, "https_only")
+    if urlsplit(body.url).hostname in ("localhost",) or _private_literal(body.url):
+        raise HTTPException(400, "private_address_not_allowed")
     r = db.one("""insert into sources(name, url, kind, language, region, category_hint, trust, enabled) values (%s,%s,%s,%s,%s,%s,%s,%s)
                   on conflict (url) do nothing returning id""", list(body.model_dump().values()))
     if not r:
@@ -159,8 +164,26 @@ def delete_source(sid: str, user: dict = Depends(require("sources"))):
 
 @router.post("/sources/{sid}/test")
 def test_source(sid: str, user: dict = Depends(require("sources"))):
-    s = db.one("select * from sources where id = %s", [sid])
+    s = db.one("select * from sources where id = %s", [sid]) if _is_uuid(sid) else None
+    if not s:
+        raise HTTPException(404, "source_not_found")
     return rss.fetch_source(s)
+
+
+def _is_uuid(v: str) -> bool:
+    try:
+        uuid.UUID(str(v))
+        return True
+    except ValueError:
+        return False
+
+
+def _private_literal(url: str) -> bool:
+    """IP-literal hosts in the private range are refused at once; names are checked on every fetch."""
+    try:
+        return not ipaddress.ip_address((urlsplit(url).hostname or "").strip("[]")).is_global
+    except ValueError:
+        return False
 
 
 # ------------------------------------------------------------------ budget
@@ -208,7 +231,7 @@ class Price(BaseModel):
 
 
 @router.put("/budget/prices")
-def upsert_price(body: Price, user: dict = Depends(require("agents"))):
+def upsert_price(body: Price, user: dict = Depends(require("budget"))):  # prices decide what the 40 EUR limit sees
     db.exec("""insert into model_prices(provider, model, kind, input_per_m_usd, cached_input_per_m_usd, output_per_m_usd, per_image_usd,
                tier, source_url, verified_at) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,current_date)
                on conflict (provider, model) do update set kind = excluded.kind, input_per_m_usd = excluded.input_per_m_usd,
@@ -319,7 +342,24 @@ def put_integration(key: str, body: IntegrationPatch, user: dict = Depends(requi
     if body.config is not None:
         if user["role"] not in ("owner", "admin"):
             raise HTTPException(403)
+        urls = {k: v for k, v in body.config.items() if k.endswith("url") and k != "site_url"}
+        for k, v in urls.items():
+            try:
+                check_endpoint(str(v))
+            except EndpointNotAllowed as e:
+                raise HTTPException(400, f"endpoint_not_allowed:{k}: {e}")
+        if i["mode"] == "live" and (user["role"] != "owner" or (get_settings().require_owner_2fa and not user["totp_enabled"])):
+            # settings of a live integration are the owner's decision (admin cannot change where keys go or what goes live)
+            raise HTTPException(403, "owner_with_2fa_required_for_live_settings")
         db.exec("update integrations set config = config || %s, updated_at = now() where key = %s", [Jsonb(body.config), key])
+        if i["mode"] == "live":
+            # the owner's live authorisation covered the old settings: re-stamp it, and a new address needs a new go-live
+            if urls:
+                db.exec("update integrations set mode = 'test', live_authorized_by = null, live_authorized_at = null where key = %s", [key])
+            else:
+                db.exec("update integrations set live_authorized_by = %s, live_authorized_at = now() where key = %s", [user["id"], key])
+        db.audit("user", str(user["id"]), "integration.config", "integration", key,
+                 {"keys": sorted(body.config), "was_live": i["mode"] == "live", "endpoint_changed": bool(urls)})
     if body.mode is not None:
         if body.mode not in ("disabled", "test", "live"):
             raise HTTPException(400)
@@ -332,6 +372,10 @@ def put_integration(key: str, body: IntegrationPatch, user: dict = Depends(requi
                 raise HTTPException(400, "missing_secrets:" + ",".join(miss))
             db.exec("update integrations set mode = 'live', live_authorized_by = %s, live_authorized_at = now() where key = %s",
                     [user["id"], key])
+            from ..services import publishing
+            cancelled = publishing.cancel_test_jobs_on_go_live(key, user)
+            db.audit("user", str(user["id"]), "integration.mode", "integration", key, {"mode": "live", "test_jobs_cancelled": cancelled})
+            return {"ok": True, "test_jobs_cancelled": cancelled}
         else:
             if body.mode != "live" and i["mode"] == "live" and user["role"] not in ("owner", "admin"):
                 raise HTTPException(403)

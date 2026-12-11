@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import secrets as pysecrets
+import threading
 import time
 from urllib.parse import urlencode
 
@@ -68,19 +69,28 @@ def _store(tok: dict) -> None:
         write_rotating_secret("CANVA_REFRESH_TOKEN", tok["refresh_token"])
 
 
+_refresh_lock = threading.Lock()
+
+
 def _access() -> str:
     if _token.get("access") and _token["exp"] > time.time():
         return _token["access"]
-    rt = secret("CANVA_REFRESH_TOKEN")
-    if not rt:
-        raise DefiniteFailure("Canva nije povezan (nema refresh tokena)")
-    r = httpx.post(f"{API}/oauth/token", headers={"Authorization": f"Basic {_basic()}"},
-                   data={"grant_type": "refresh_token", "refresh_token": rt}, timeout=30)
-    if r.status_code >= 400:
-        set_status("canva", "error", r.text[:200])
-        raise DefiniteFailure(f"canva refresh {r.status_code}")
-    _store(r.json())
-    return _token["access"]
+    # Canva refresh tokens are single-use: one refresh at a time, across threads (lock) and processes (advisory lock),
+    # and the token is re-read after waiting, because the other refresh already rotated it (review 2, finding 12)
+    with _refresh_lock, db.tx() as c:
+        c.execute("select pg_advisory_xact_lock(777003)")
+        if _token.get("access") and _token["exp"] > time.time():
+            return _token["access"]
+        rt = secret("CANVA_REFRESH_TOKEN")
+        if not rt:
+            raise DefiniteFailure("Canva nije povezan (nema refresh tokena)")
+        r = httpx.post(f"{API}/oauth/token", headers={"Authorization": f"Basic {_basic()}"},
+                       data={"grant_type": "refresh_token", "refresh_token": rt}, timeout=30)
+        if r.status_code >= 400:
+            set_status("canva", "error", r.text[:200])
+            raise DefiniteFailure(f"canva refresh {r.status_code}")
+        _store(r.json())
+        return _token["access"]
 
 
 def _req(method: str, path: str, **kw) -> dict:

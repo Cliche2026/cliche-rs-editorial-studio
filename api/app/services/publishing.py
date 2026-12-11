@@ -17,6 +17,10 @@ class ApprovalError(Exception):
     pass
 
 
+class NotFound(ApprovalError):
+    pass
+
+
 LOCAL_TZ = ZoneInfo("Europe/Belgrade")
 
 
@@ -35,6 +39,8 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
+        if not a:
+            raise NotFound("Tekst ne postoji.")
         if a["state"] != "awaiting_approval":
             raise ApprovalError(f"Tekst nije u stanju za odobrenje (trenutno: {a['state']}).")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
@@ -76,6 +82,35 @@ def schedule_article(article_id: str, user: dict, when: datetime) -> dict:
             c.execute("update articles set scheduled_for = %s where id = %s", [when, article_id])
         db.audit("user", str(user["id"]), "article.scheduled", "article", article_id, {"when": when.isoformat(), "mode": mode}, c)
     return {"job_id": str(j["id"]), "mode": mode, "state": "pending"}
+
+
+def cancel_test_jobs_on_go_live(integration_key: str, user: dict) -> int:
+    """Review 2, finding 8: jobs scheduled while a channel was in test mode stay simulated forever. When the channel
+    goes live they are cancelled (never silently turned live), the content goes back to 'approved' and the owner is
+    told to schedule it again."""
+    channels = ["website"] if integration_key == "wordpress" else \
+        ["instagram_feed", "instagram_carousel", "instagram_story", "facebook"] if integration_key == "meta" else []
+    if not channels:
+        return 0
+    with db.tx() as c:
+        jobs = c.execute("""update publication_jobs set state = 'cancelled',
+                              last_error = 'otkazano: zakazano u test režimu, kanal je prebačen uživo — zakažite ponovo'
+                            where state = 'pending' and mode = 'simulated' and channel::text = any(%s)
+                            returning id, content_type, article_id, social_post_id""", [channels]).fetchall()
+        for j in jobs:
+            if j["content_type"] == "article":
+                c.execute("update articles set state = 'approved', scheduled_for = null where id = %s and state = 'scheduled'",
+                          [j["article_id"]])
+            else:
+                c.execute("update social_posts set state = 'approved', scheduled_for = null where id = %s and state = 'scheduled'",
+                          [j["social_post_id"]])
+        if jobs:
+            db.audit("user", str(user["id"]), "publish.test_jobs_cancelled_on_go_live", "integration", integration_key,
+                     {"jobs": [str(j["id"]) for j in jobs]}, c)
+            c.execute("""insert into notifications(level, title, body, link) values ('warning', %s, %s, '/approvals')""",
+                      [f"Otkazano {len(jobs)} test objava", "Bile su zakazane dok je kanal bio u test režimu. "
+                       "Sadržaj je i dalje odobren; zakažite ga ponovo da bi izašao uživo."])
+    return len(jobs)
 
 
 def unschedule_article(article_id: str, user: dict) -> None:
@@ -156,6 +191,8 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         s = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()
+        if not s:
+            raise NotFound("Objava ne postoji.")
         if s["state"] not in ("awaiting_approval", "draft"):
             raise ApprovalError(f"Objava nije u stanju za odobrenje ({s['state']}).")
         h = c.execute("select social_post_hash(%s) h", [post_id]).fetchone()["h"]

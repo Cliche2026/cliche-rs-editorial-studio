@@ -88,7 +88,11 @@ class OpenAIProvider:
     def __init__(self) -> None:
         self.key = get_settings().secret("OPENAI_API_KEY")
         cfg = db.val("select config from integrations where key = 'openai'") or {}
-        self.base = cfg.get("base_url", "https://api.openai.com/v1")
+        from ..adapters.base import EndpointNotAllowed, check_endpoint
+        try:  # the API key is only ever sent to an allowed host
+            self.base = check_endpoint(cfg.get("base_url", "https://api.openai.com/v1")).rstrip("/")
+        except EndpointNotAllowed as e:
+            raise ProviderError(f"openai: {e}") from e
 
     def _post(self, path: str, body: dict) -> dict:
         try:

@@ -54,7 +54,21 @@ def decode_token(token: str, purpose: str = "access") -> dict:
 
 
 def totp_verify(secret: str, code: str) -> bool:
-    return bool(secret) and pyotp.TOTP(secret).verify(code.strip().replace(" ", ""), valid_window=1)
+    return totp_step(secret, code) is not None
+
+
+def totp_step(secret: str, code: str, now: float | None = None) -> int | None:
+    """The 30-second step a code belongs to (current one +/- 1), or None. Used to refuse a code a second time."""
+    if not secret or not code:
+        return None
+    code = code.strip().replace(" ", "")
+    t = pyotp.TOTP(secret)
+    now = time.time() if now is None else now
+    for off in (0, -1, 1):
+        at = now + off * t.interval
+        if hmac.compare_digest(t.at(at), code):
+            return int(at // t.interval)
+    return None
 
 
 def new_totp_secret() -> str:
@@ -81,6 +95,8 @@ def require(perm: str) -> Callable:
     def dep(user: dict = Depends(current_user)) -> dict:
         if perm not in PERMISSIONS[user["role"]]:
             if perm == "approve" and user["role"] == "editor" and db.setting("editors_can_approve", False):
+                if get_settings().require_owner_2fa and not user["totp_enabled"]:  # approving always needs 2FA
+                    raise HTTPException(403, "editor_2fa_required")
                 return user
             raise HTTPException(403, f"permission_required:{perm}")
         if perm in ("approve", "go_live", "budget") and user["role"] == "owner" \

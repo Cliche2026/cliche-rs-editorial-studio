@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import db
 from ..security import (PERMISSIONS, current_user, hash_password, make_token, new_totp_secret, require, totp_uri,
-                        totp_verify, verify_password)
+                        totp_step, totp_verify, verify_password)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -14,17 +14,57 @@ class Login(BaseModel):
     code: str | None = None
 
 
+# brute-force protection (review 2, finding 6)
+ACCOUNT_MAX, IP_MAX = 10, 30          # failures allowed per window
+WINDOW_MIN, LOCK_MIN = 15, 15
+
+
+def _client_ip(request: Request) -> str:
+    # behind Caddy the real client is the LAST X-Forwarded-For entry (the one Caddy appended); earlier ones are client-set
+    xff = request.headers.get("x-forwarded-for", "")
+    return (xff.split(",")[-1].strip() if xff else "") or (request.client.host if request.client else "unknown")
+
+
+def _locked(keys: list[str]) -> bool:
+    return bool(db.val("select exists(select 1 from login_attempts where key = any(%s) and locked_until > now())", [keys]))
+
+
+def _fail(keys: list[tuple[str, int]]) -> None:
+    for key, limit in keys:
+        db.exec("""insert into login_attempts(key, failures, window_start) values (%s, 1, now())
+                   on conflict (key) do update set
+                     failures = case when login_attempts.window_start < now() - make_interval(mins => %s) then 1
+                                     else login_attempts.failures + 1 end,
+                     window_start = case when login_attempts.window_start < now() - make_interval(mins => %s) then now()
+                                         else login_attempts.window_start end""", [key, WINDOW_MIN, WINDOW_MIN])
+        db.exec("""update login_attempts set locked_until = now() + make_interval(mins => %s), failures = 0, window_start = now()
+                   where key = %s and failures >= %s""", [LOCK_MIN, key, limit])
+
+
 @router.post("/login")
-def login(body: Login):
-    u = db.one("select * from app_users where email = %s and active", [body.email.strip().lower()])
+def login(body: Login, request: Request):
+    email = body.email.strip().lower()
+    acct, ip = f"acct:{email[:120]}", f"ip:{_client_ip(request)}"
+    if _locked([acct, ip]):
+        db.audit("system", None, "auth.locked", "user", None, {"email": email[:80], "ip": ip})
+        raise HTTPException(429, "too_many_attempts")
+    u = db.one("select * from app_users where email = %s and active", [email])
     if not u or not verify_password(body.password, u["password_hash"]):
+        _fail([(acct, ACCOUNT_MAX), (ip, IP_MAX)])
         db.audit("system", None, "auth.failed", "user", None, {"email": body.email[:80]})
         raise HTTPException(401, "invalid_credentials")
     if u["totp_enabled"]:
         if not body.code:
             return {"needs_totp": True}
-        if not totp_verify(u["totp_secret"], body.code):
+        step = totp_step(u["totp_secret"], body.code)
+        # a code is valid once: the step must be newer than the last one used (atomic, so two parallel logins can't share it)
+        if step is None or not db.val("""update app_users set totp_last_step = %s where id = %s
+                                          and (totp_last_step is null or totp_last_step < %s) returning true""",
+                                       [step, u["id"], step]):
+            _fail([(acct, ACCOUNT_MAX), (ip, IP_MAX)])
+            db.audit("system", None, "auth.failed_code", "user", str(u["id"]), {})
             raise HTTPException(401, "invalid_code")
+    db.exec("delete from login_attempts where key = %s", [acct])
     db.exec("update app_users set last_login_at = now() where id = %s", [u["id"]])
     db.audit("user", str(u["id"]), "auth.login")
     return {"token": make_token(u), "user": _public(u)}

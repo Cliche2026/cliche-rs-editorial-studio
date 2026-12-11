@@ -21,6 +21,8 @@ def _assets(rows: list[dict]) -> list[dict]:
 def _guard(fn, *a, **kw):
     try:
         return fn(*a, **kw)
+    except publishing.NotFound as e:
+        raise HTTPException(404, str(e))
     except publishing.ApprovalError as e:
         raise HTTPException(409, str(e))
     except Exception as e:
@@ -142,6 +144,8 @@ def topic_decision(tid: str, body: TopicDecision, user: dict = Depends(require("
         raise HTTPException(400)
     t = db.one("update topics set status = %s, decided_by_kind = 'user', decided_by = %s, decision_note = %s where id = %s returning *",
                [body.status, user["id"], body.note, tid])
+    if not t:
+        raise HTTPException(404, "topic_not_found")
     task = None
     if body.status == "selected":
         task = db.one(
@@ -304,6 +308,8 @@ def revision(aid: str, body: CommentBody, user: dict = Depends(require("approve"
 @router.post("/articles/{aid}/regenerate-visuals")
 def regenerate_visuals(aid: str, user: dict = Depends(require("edit_content"))):
     a = db.one("select state::text from articles where id = %s", [aid])
+    if not a:
+        raise HTTPException(404, "article_not_found")
     if a["state"] not in ("awaiting_approval", "needs_human_decision", "qc_review", "revision", "social_prep"):
         raise HTTPException(409, "article_not_in_review")
     if a["state"] in ("qc_review", "revision"):  # text still being checked: new visual only, the text keeps its place
@@ -321,17 +327,33 @@ def regenerate_visuals(aid: str, user: dict = Depends(require("edit_content"))):
     return {"ok": True}
 
 
+MAX_UPLOAD_PIXELS = 40_000_000
+
+
 @router.post("/articles/{aid}/assets")
 async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", credit: str = "",
                        user: dict = Depends(require("edit_content"))):
     data = await file.read()
     if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
         raise HTTPException(400, "bad_image")
+    a = db.one("select * from articles where id = %s", [aid])
+    if not a:
+        raise HTTPException(404, "article_not_found")
     from PIL import Image
     import io
-    img = Image.open(io.BytesIO(data)).convert("RGB")
+    try:
+        img = Image.open(io.BytesIO(data))
+        w, h_ = img.size  # read from the header, before decoding: a huge image must not fill the VPS memory
+        if w * h_ > MAX_UPLOAD_PIXELS or max(w, h_) > 12_000:
+            raise HTTPException(400, f"image_too_large: {w}x{h_} (najviše {MAX_UPLOAD_PIXELS // 1_000_000} MP)")
+        img = img.convert("RGB")
+    except HTTPException:
+        raise
+    except Image.DecompressionBombError:
+        raise HTTPException(400, "image_too_large")
+    except Exception:
+        raise HTTPException(400, "bad_image")
     tpl = db.one("select * from design_templates where key = 'web_featured'")
-    a = db.one("select * from articles where id = %s", [aid])
     spec = a["design_spec"] or {}
     png = renderer.render(tpl, {"kicker": spec.get("kicker"), "title": spec.get("overlay_title") or a["title"].replace("[TEST] ", ""),
                                 "palette": spec.get("palette", "ivory")}, _to_png(img))

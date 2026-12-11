@@ -39,3 +39,13 @@ def owner():
 def admin():
     from app import db
     return db.one("select * from app_users where email = 'admin@test.rs'")
+
+
+@pytest.fixture(autouse=True)
+def no_network_feeds(monkeypatch):
+    """Tests never fetch real RSS feeds (they made the suite depend on the network)."""
+    from app.services import rss
+
+    def offline(url, max_redirects=5):
+        raise rss.UnsafeUrl("testovi ne preuzimaju prave izvore")
+    monkeypatch.setattr(rss, "_http_get", offline)
