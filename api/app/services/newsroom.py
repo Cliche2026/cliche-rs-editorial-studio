@@ -5,28 +5,31 @@ publications, reports), so holding a meeting costs nothing: no AI call is made f
 from datetime import datetime, timedelta, timezone
 
 from .. import db
+from ..security import media_url
 
 # Illustrated personas (no photos of real people). Avatar fields drive the SVG drawn in the dashboard.
 PERSONAS = [
-    {"key": "editor_in_chief", "name": "Vesna Marković", "first": "Vesna", "gender": "f", "title": "Glavna urednica",
-     "avatar": {"skin": "#E9C4A4", "hair": "#2B2420", "style": "bob", "shirt": "#111111", "acc": "glasses"}},
-    {"key": "trend_intelligence", "name": "Luka Stojanović", "first": "Luka", "gender": "m", "title": "Trendovi i istraživanje",
+    {"key": "editor_in_chief", "name": "Vesna", "first": "Vesna", "gender": "f", "title": "Glavna urednica",
+     "avatar": {"skin": "#F0CFB2", "hair": "#E3C887", "style": "long", "shirt": "#111111", "acc": ""}},
+    {"key": "trend_intelligence", "name": "Luka", "first": "Luka", "gender": "m", "title": "Trendovi i istraživanje",
      "avatar": {"skin": "#D9A982", "hair": "#4A3426", "style": "short", "shirt": "#5D6B7A", "acc": ""}},
-    {"key": "content_writer", "name": "Milica Petrović", "first": "Milica", "gender": "f", "title": "Novinarka",
+    {"key": "content_writer", "name": "Milica", "first": "Milica", "gender": "f", "title": "Novinarka",
      "avatar": {"skin": "#F0CFB2", "hair": "#7A4A2A", "style": "long", "shirt": "#B89B6A", "acc": "earrings"}},
-    {"key": "horoscope", "name": "Zora Nikolić", "first": "Zora", "gender": "f", "title": "Astrolog",
-     "avatar": {"skin": "#E2B48E", "hair": "#1E1A2E", "style": "curly", "shirt": "#4B3C6B", "acc": "earrings"}},
-    {"key": "quality_control", "name": "Dušan Ilić", "first": "Dušan", "gender": "m", "title": "Lektor i SEO",
+    {"key": "horoscope", "name": "Zora", "first": "Zora", "gender": "f", "title": "Astrolog",
+     "avatar": {"skin": "#EBC3A0", "hair": "#3B2516", "style": "long", "shirt": "#5A2E4A", "acc": "earrings"}},
+    {"key": "quality_control", "name": "Dušan", "first": "Dušan", "gender": "m", "title": "Lektor i SEO",
      "avatar": {"skin": "#EBC6A6", "hair": "#8A8178", "style": "side", "shirt": "#3F5A4A", "acc": "glasses"}},
-    {"key": "designer", "name": "Nina Jovanović", "first": "Nina", "gender": "f", "title": "Art direktorka",
+    {"key": "designer", "name": "Nina", "first": "Nina", "gender": "f", "title": "Art direktorka",
      "avatar": {"skin": "#C99470", "hair": "#111111", "style": "bun", "shirt": "#A3473B", "acc": ""}},
-    {"key": "web_publisher", "name": "Marko Pavlović", "first": "Marko", "gender": "m", "title": "Objavljivanje na sajt",
+    {"key": "web_publisher", "name": "Marko", "first": "Marko", "gender": "m", "title": "Objavljivanje na sajt",
      "avatar": {"skin": "#E6BC98", "hair": "#3A2A1E", "style": "beard", "shirt": "#2F3B4C", "acc": ""}},
-    {"key": "social_media", "name": "Teodora Đorđević", "first": "Teodora", "gender": "f", "title": "Društvene mreže",
+    {"key": "social_media", "name": "Teodora", "first": "Teodora", "gender": "f", "title": "Društvene mreže",
      "avatar": {"skin": "#F2D3BA", "hair": "#C9A060", "style": "pony", "shirt": "#D99A8C", "acc": "earrings"}},
-    {"key": "growth_analytics", "name": "Stefan Lazić", "first": "Stefan", "gender": "m", "title": "Analitika i rast",
+    {"key": "growth_analytics", "name": "Stefan", "first": "Stefan", "gender": "m", "title": "Analitika i rast",
      "avatar": {"skin": "#D6A47E", "hair": "#2B2420", "style": "short", "shirt": "#6E5A3C", "acc": "glasses"}},
 ]
+for _p in PERSONAS:  # AI-generated portraits of fictional people (web/public/avatars), SVG drawing is the fallback
+    _p["photo"] = f"/avatars/{_p['key']}.jpg"
 BY_KEY = {p["key"]: p for p in PERSONAS}
 
 # What the owner can ask each person for at the table.
@@ -239,6 +242,7 @@ def meeting(hours: int = 24) -> dict:
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
     agents = {a["key"]: a for a in db.all("select key, status::text status from agents")}
     people = []
+    busy = busy_people(current_meeting())
     for p in PERSONAS:
         a = agents.get(p["key"])
         if not a:
@@ -246,8 +250,9 @@ def meeting(hours: int = 24) -> dict:
         r = _report(p, since)
         if a["status"] != "enabled":
             r["lines"].insert(0, f"Trenutno sam {_g(p, 'isključen', 'isključena') if a['status'] == 'disabled' else 'na pauzi'}.")
-        people.append({**{k: p[k] for k in ("key", "name", "first", "gender", "title", "avatar")},
-                       "status": _status(a, p, r["waiting"]), "lines": r["lines"],
+        people.append({**{k: p[k] for k in ("key", "name", "first", "gender", "title", "avatar", "photo")},
+                       "status": "working" if busy.get(p["key"]) else _status(a, p, r["waiting"]), "lines": r["lines"],
+                       "working_on": busy.get(p["key"], []),
                        "badges": [{"tone": t, "text": x} for t, x in r["badges"]],
                        "assign": ASSIGN.get(p["key"])})
     plan = db.one("""select p.id, p.plan_date, p.summary from editorial_plans p where p.period = 'day'
@@ -273,3 +278,177 @@ def close_directives(ids: list[str], plan_id: str) -> None:
     if ids:
         db.exec("""update owner_requests set status = 'done', done_at = now(), result = %s
                    where id = any(%s::uuid[]) and status = 'open'""", [f"Uključeno u plan {plan_id}", ids])
+
+
+# ======================================================================== the meeting flow
+# Počni sastanak -> Luka presents topics with scores -> owner picks -> team works -> presentation -> owner approves.
+STAGE = {  # article state -> (who is on it, what the owner sees)
+    "planned": ("content_writer", "Piše"), "writing": ("content_writer", "Piše"), "revision": ("content_writer", "Dorađuje"),
+    "qc_review": ("quality_control", "Proverava"), "visuals": ("designer", "Radi vizuale"),
+    "social_prep": ("social_media", "Priprema objave za mreže"),
+    "awaiting_approval": (None, "Spremno za prezentaciju"), "needs_human_decision": (None, "Treba tvoja odluka"),
+    "approved": ("web_publisher", "Odobreno"), "scheduled": ("web_publisher", "Zakazano"), "publishing": ("web_publisher", "Objavljuje"),
+    "published": (None, "Objavljeno"), "rejected": (None, "Odbijeno"), "failed": (None, "Greška"),
+}
+READY = {"awaiting_approval", "needs_human_decision", "approved", "scheduled", "publishing", "published", "rejected", "failed"}
+STEPS = ["Piše", "Proverava", "Radi vizuale", "Priprema objave za mreže", "Spremno"]
+STEP_OF = {"planned": 0, "writing": 0, "revision": 0, "qc_review": 1, "visuals": 2, "social_prep": 3}
+
+
+def candidate_topics(days: int = 4) -> list[dict]:
+    return db.all("""select t.id, t.headline, t.angle, t.description, t.relevance_score, t.trend_score, t.seo_score,
+                            t.social_score, t.local_score, t.originality_score, t.duplicate_score, t.duplicate_of, t.sources,
+                            t.est_cost_eur, t.is_test, t.created_at, c.name_sr category, s.name_sr section
+                       from topics t left join categories c on c.id = t.category_id left join categories s on s.id = t.section_id
+                      where t.status = 'nominated' and t.created_at > now() - make_interval(days => %s)
+                      order by coalesce(t.relevance_score, 0) + coalesce(t.trend_score, 0) desc, t.created_at desc limit 40""",
+                  [days])
+
+
+def _items(m: dict) -> list[dict]:
+    if not m["task_ids"]:
+        return []
+    rows = db.all("""select t.id task_id, t.status task_status, t.last_error, t.brief, tp.headline topic, a.id article_id,
+                            a.title, a.state::text state, c.name_sr category,
+                            (select storage_path from visual_assets v where v.article_id = a.id and v.is_primary and v.active
+                              order by created_at desc limit 1) image_path
+                       from unnest(%s::uuid[]) with ordinality u(id, ord) join tasks t on t.id = u.id
+                       left join topics tp on tp.id = t.topic_id left join articles a on a.id = t.article_id
+                       left join categories c on c.id = coalesce(a.category_id, t.category_id) order by u.ord""", [m["task_ids"]])
+    out = []
+    for r in rows:
+        st = r["state"]
+        if not st:
+            who, label = ("content_writer", "Čeka na red") if r["task_status"] in ("pending", "in_progress") else (None, "Greška")
+            if r["task_status"] == "in_progress":
+                label = "Piše"
+            step = 0 if who else -1
+        else:
+            who, label = STAGE.get(st, (None, st))
+            step = STEP_OF.get(st, 4 if st in READY and st not in ("failed", "rejected") else -1)
+        retry = None
+        if r["article_id"] and st in ("planned", "writing", "revision"):
+            last = db.one("""select id, status, last_error from tasks where article_id = %s and agent_key = 'content_writer'
+                             order by created_at desc limit 1""", [r["article_id"]])
+            if last and last["status"] == "failed":
+                retry, r["last_error"], r["task_status"] = str(last["id"]), last["last_error"], "failed"
+        elif r["task_status"] == "failed":
+            retry = str(r["task_id"])
+        if retry:
+            who, label, step = None, "Zastoj", step
+        title = r["title"] or r["topic"] or (r["brief"] or {}).get("brief", "")[:90]
+        out.append({"task_id": str(r["task_id"]), "article_id": str(r["article_id"]) if r["article_id"] else None,
+                    "title": title, "category": r["category"], "state": st or r["task_status"], "who": who, "label": label,
+                    "step": step, "ready": bool(st in READY) or (not st and r["task_status"] == "cancelled"),
+                    "error": _human_error(r["last_error"]) if r["task_status"] == "failed" else None, "retry_task_id": retry,
+                    "image_url": media_url(r["image_path"]) if r["image_path"] else None})
+    return out
+
+
+def _human_error(e: str | None) -> str | None:
+    if not e:
+        return e
+    if "daily task limit" in e:
+        return "Milica je za danas iskoristila dnevni limit zadataka. Nastavlja sutra, ili povećaj limit na njenoj strani."
+    if "budget" in e.lower():
+        return "Budžet ne dozvoljava još jedan poziv. Pogledaj Budžet i troškove."
+    return e[:200]
+
+
+def writer_capacity() -> dict:
+    a = db.one("select id, daily_task_limit from agents where key = 'content_writer'")
+    from .budget import runs_today
+    used = runs_today(a["id"])
+    return {"limit": a["daily_task_limit"], "used": used, "left": max(0, a["daily_task_limit"] - used)}
+
+
+def current_meeting() -> dict | None:
+    m = db.one("select * from meetings where status in ('topics','working','presentation') order by created_at desc limit 1")
+    if not m:
+        return None
+    items = _items(m)
+    if m["status"] == "working" and items and all(i["ready"] for i in items):
+        db.exec("update meetings set status = 'presentation' where id = %s and status = 'working'", [m["id"]])
+        m["status"] = "presentation"
+    res = {"id": str(m["id"]), "status": m["status"], "created_at": m["created_at"], "assigned_at": m["assigned_at"],
+           "note": m["note"], "items": items, "steps": STEPS}
+    if m["status"] == "topics":
+        res["topics"] = candidate_topics()
+        res["writer"] = writer_capacity()
+        res["fresh_scan"] = bool(db.val("select count(*) from topics where created_at > now() - interval '12 hours'"))
+    return res
+
+
+def start_meeting(user_id: str) -> dict:
+    if not current_meeting():
+        db.exec("insert into meetings(created_by) values (%s)", [user_id])
+    return current_meeting()
+
+
+def assign_topics(meeting_id: str, topic_ids: list[str], own: list[dict], note: str, user_id: str) -> list[str]:
+    from psycopg.types.json import Jsonb
+    m = db.one("select * from meetings where id = %s", [meeting_id])
+    if not m or m["status"] != "topics":
+        raise ValueError("meeting_not_open_for_topics")
+    tasks, picked = [], []
+    with db.tx() as c:
+        for tid in topic_ids:
+            t = c.execute("""update topics set status = 'selected', decided_by_kind = 'user', decided_by = %s,
+                             decision_note = 'Izabrano na sastanku' where id = %s and status = 'nominated' returning *""",
+                          [user_id, tid]).fetchone()
+            if not t:
+                continue
+            picked.append(t["id"])
+            tasks.append(c.execute(
+                """insert into tasks(topic_id, agent_key, kind, category_id, brief, priority, assigned_by, due_at)
+                   values (%s, 'content_writer', 'article', %s, %s, 2, 'owner', now()) returning id""",
+                [t["id"], t["category_id"], Jsonb({"brief": f"Tema izabrana na sastanku: {t['headline']}. Ugao: {t['angle']}. {note}".strip(),
+                                                   "target_words": 1000, "section_id": str(t["section_id"]) if t["section_id"] else None})]
+            ).fetchone()["id"])
+        for o in own:
+            head = (o.get("headline") or "").strip()
+            if len(head) < 5:
+                continue
+            t = c.execute("""insert into topics(headline, category_id, angle, description, status, decided_by_kind, decided_by,
+                                                decision_note) values (%s, %s, %s, 'Tema vlasnika', 'selected', 'user', %s,
+                                                'Tema vlasnika sa sastanka') returning *""",
+                          [head, o.get("category_id") or None, (o.get("note") or "").strip(), user_id]).fetchone()
+            picked.append(t["id"])
+            tasks.append(c.execute(
+                """insert into tasks(topic_id, agent_key, kind, category_id, brief, priority, assigned_by, due_at)
+                   values (%s, 'content_writer', 'article', %s, %s, 1, 'owner', now()) returning id""",
+                [t["id"], t["category_id"], Jsonb({"brief": f"Tema vlasnika: {head}. {o.get('note') or ''} {note}".strip(),
+                                                   "target_words": 1000})]).fetchone()["id"])
+        if not tasks:
+            raise ValueError("no_topics_selected")
+        c.execute("""update meetings set status = 'working', topic_ids = %s, task_ids = %s, note = %s, assigned_at = now()
+                     where id = %s""", [picked, tasks, note, meeting_id])
+    db.audit("user", user_id, "newsroom.meeting_assigned", "meeting", meeting_id, {"tasks": len(tasks)})
+    return [str(t) for t in tasks]
+
+
+def work(meeting_id: str, max_rounds: int = 12) -> None:
+    """Runs production for a meeting right away (the n8n schedule would get there too; claims are atomic)."""
+    from . import pipeline
+    for _ in range(max_rounds):
+        m = db.one("select * from meetings where id = %s", [meeting_id])
+        if not m or m["status"] != "working":
+            return
+        pipeline.tick()
+        if all(i["ready"] for i in _items(m)):
+            db.exec("update meetings set status = 'presentation' where id = %s and status = 'working'", [meeting_id])
+            db.notify("Prezentacija je spremna", "Ekipa je završila. Tekstovi čekaju tvoje odobrenje u Redakciji.", "info", "/redakcija")
+            return
+
+
+def finish_meeting(meeting_id: str, status: str = "done") -> None:
+    db.exec("update meetings set status = %s, finished_at = now() where id = %s and status in ('topics','working','presentation')",
+            [status, meeting_id])
+
+
+def busy_people(m: dict | None) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for i in (m or {}).get("items", []):
+        if i["who"] and not i["ready"]:
+            out.setdefault(i["who"], []).append(i["title"])
+    return out

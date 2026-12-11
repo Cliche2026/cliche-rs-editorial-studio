@@ -1,4 +1,5 @@
 """Redakcija: meeting reports from real records (no AI calls), owner tasks at the table, directives into the plan."""
+import pytest
 from fastapi.testclient import TestClient
 
 from app import db
@@ -8,7 +9,21 @@ from app.services import newsroom
 c = TestClient(app)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _keep_daily_limits():
+    """Agent runs made here must not use up today's limits of the tests that follow."""
+    start = db.val("select now()")
+    yield
+    db.exec("update agent_runs set created_at = created_at - interval '1 day' where created_at >= %s", [start])
+
+
 def login(email):
+    if email == "owner@test.rs":      # other test modules turn 2FA on for the seeded owner; use a second owner here
+        email = "owner.newsroom@test.rs"
+        if not db.one("select 1 from app_users where email = %s", [email]):
+            from app.security import hash_password
+            db.exec("insert into app_users(email, name, password_hash, role) values (%s, 'Vlasnik 2', %s, 'owner')",
+                    [email, hash_password("Lozinka-123")])
     r = c.post("/api/auth/login", json={"email": email, "password": "Lozinka-123"})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['token']}"}
@@ -79,4 +94,4 @@ def test_viewer_and_admin_limits():
 def test_only_designer_persona_is_canva_capable():
     from app.adapters import canva
     assert set(canva.ALLOWED_AGENTS) == {"designer"}
-    assert newsroom.BY_KEY["designer"]["name"] == "Nina Jovanović"
+    assert newsroom.BY_KEY["designer"]["name"] == "Nina"

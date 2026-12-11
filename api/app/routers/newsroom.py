@@ -1,6 +1,6 @@
 """Redakcija: the meeting table (reports from real activity) and tasks the owner gives agents there.
 Approval rules are unchanged: nothing assigned here can publish without the owner's approval."""
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
@@ -97,4 +97,59 @@ def cancel(rid: str, user: dict = Depends(require("edit_content"))):
             raise HTTPException(409, "task_already_started")
     db.exec("update owner_requests set status = 'cancelled', done_at = now() where id = %s", [rid])
     db.audit("user", str(user["id"]), "newsroom.cancel", "owner_request", rid)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ the meeting
+@router.get("/meetings/current")
+def meeting_current(user: dict = Depends(require("read"))):
+    return newsroom.current_meeting()
+
+
+@router.post("/meetings")
+def meeting_start(user: dict = Depends(require("edit_content"))):
+    return newsroom.start_meeting(str(user["id"]))
+
+
+@router.post("/meetings/{mid}/scan")
+def meeting_scan(mid: str, user: dict = Depends(require("agents_run"))):
+    """Luka scans the sources now (one AI call, the same as "Skeniraj izvore")."""
+    _run("trend_scan", user)
+    return newsroom.current_meeting()
+
+
+class OwnTopic(BaseModel):
+    headline: str = Field("", max_length=300)
+    note: str = Field("", max_length=1000)
+    category_id: str | None = None
+
+
+class AssignTopics(BaseModel):
+    topic_ids: list[str] = []
+    own: list[OwnTopic] = []
+    note: str = Field("", max_length=1000)
+    start_now: bool = True
+
+
+@router.post("/meetings/{mid}/assign")
+def meeting_assign(mid: str, body: AssignTopics, bg: BackgroundTasks, user: dict = Depends(require("edit_content"))):
+    try:
+        tasks = newsroom.assign_topics(mid, body.topic_ids, [o.model_dump() for o in body.own], body.note.strip(), str(user["id"]))
+    except ValueError as e:
+        raise HTTPException(409 if "meeting" in str(e) else 400, str(e))
+    if body.start_now and "agents_run" in PERMISSIONS[user["role"]]:
+        bg.add_task(newsroom.work, mid)
+    return {"ok": True, "tasks": tasks}
+
+
+@router.post("/meetings/{mid}/work")
+def meeting_work(mid: str, bg: BackgroundTasks, user: dict = Depends(require("agents_run"))):
+    """Nudge: run production for this meeting now (if something stalled)."""
+    bg.add_task(newsroom.work, mid)
+    return {"ok": True}
+
+
+@router.post("/meetings/{mid}/finish")
+def meeting_finish(mid: str, cancel: bool = False, user: dict = Depends(require("edit_content"))):
+    newsroom.finish_meeting(mid, "cancelled" if cancel else "done")
     return {"ok": True}

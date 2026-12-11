@@ -25,11 +25,12 @@ import Social from "./pages/Social";
 import Analytics from "./pages/Analytics";
 import CalendarPage from "./pages/Calendar";
 import Publishing from "./pages/Publishing";
+import Newsroom from "./pages/Newsroom";
 
 const qc = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: true, staleTime: 15_000, retry: 1 } } });
 
 const NAV: [string, string, string][] = [
-  ["/", "overview", "◎"], ["/approvals", "approvals", "✓"], ["/calendar", "calendar", "▦"], ["/topics", "topics", "✦"],
+  ["/", "overview", "◎"], ["/redakcija", "newsroom", "☕"], ["/approvals", "approvals", "✓"], ["/calendar", "calendar", "▦"], ["/topics", "topics", "✦"],
   ["/pipeline", "pipeline", "≡"], ["/visuals", "visuals", "◧"], ["/social", "social", "◌"], ["/publishing", "publishing", "↗"],
   ["/analytics", "analytics", "◔"], ["/agents", "agents", "◈"], ["/budget", "budget", "€"], ["/kb", "kb", "❏"], ["/settings", "settings", "⚙"],
 ];
@@ -72,6 +73,7 @@ function Shell({ user }: { user: User }) {
         {ov?.publishing_paused && <div className="bg-[#F8E9E6] text-[#8A3328] text-sm px-4 py-2 text-center">{t("pausedBanner")}</div>}
         <Routes>
           <Route path="/" element={<Overview />} />
+          <Route path="/redakcija" element={<Newsroom />} />
           <Route path="/approvals" element={<Approvals />} />
           <Route path="/approvals/:id" element={<ApprovalDetail />} />
           <Route path="/calendar" element={<CalendarPage />} />

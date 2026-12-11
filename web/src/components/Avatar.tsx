@@ -1,3 +1,4 @@
+import { useState } from "react";
 // Illustrated newsroom avatars (drawn in SVG, not photos of real people).
 export type AvatarSpec = { skin: string; hair: string; style: string; shirt: string; acc: string };
 
@@ -46,4 +47,12 @@ export function Avatar({ a, size = 64, className = "" }: { a: AvatarSpec; size?:
       {a.acc === "earrings" && <><circle cx="29" cy="58" r="2.2" fill="#C9A55A" /><circle cx="71" cy="58" r="2.2" fill="#C9A55A" /></>}
     </svg>
   );
+}
+
+// A person's face: the AI-generated portrait when it loads, the drawing otherwise.
+export function Face({ p, size = 64, className = "" }: { p: { avatar: AvatarSpec; photo?: string; name: string }; size?: number; className?: string }) {
+  const [broken, setBroken] = useState(false);
+  if (!p.photo || broken) return <Avatar a={p.avatar} size={size} className={className} />;
+  return <img src={p.photo} alt={p.name} width={size} height={size} loading="lazy" onError={() => setBroken(true)}
+    className={`rounded-full object-cover block bg-[#F3EEE6] ${className}`} style={{ width: size, height: size }} />;
 }
