@@ -147,3 +147,14 @@ def test_all_read_endpoints(own):
     for a in ["analytics_collect", "report_daily", "budget_check", "feedback_weekly", "archive_import", "horoscope_weekly"]:
         r = c.post(f"/api/pipeline/{a}", headers=own)
         assert r.status_code == 200, (a, r.text[:300])
+
+
+def test_activity_endpoint(owner_client=None):
+    from app.routers.content import activity
+    from app import db
+    from app.services import actions
+    actions.run("trend_scan"); actions.run("daily_plan")
+    r = activity(user={"permissions": ["read"]})
+    assert set(r) == {"running", "queue", "recent"}
+    assert any(q["status"] == "pending" for q in r["queue"])
+    assert all("about" in x for x in r["recent"])

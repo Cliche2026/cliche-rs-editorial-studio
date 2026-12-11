@@ -2,7 +2,46 @@ import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { useStateLabel, useT } from "../i18n";
-import { Loading, Page, TestBadge } from "../components/ui";
+import { Card, Loading, Page, StateBadge, TestBadge } from "../components/ui";
+
+const mins = (sec: number) => sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)} min ${sec % 60} s`;
+const hm = (d?: string) => d ? new Date(d).toLocaleTimeString("sr-Latn-RS", { hour: "2-digit", minute: "2-digit" }) : "";
+
+function Activity() {
+  const { data } = useQuery({ queryKey: ["activity"], queryFn: () => api("/api/activity"), refetchInterval: 5_000 });
+  if (!data) return null;
+  return (
+    <div className="grid lg:grid-cols-3 gap-4 mb-6">
+      <Card title="Sada radi">
+        {data.running.length === 0 ? <p className="text-sm text-[var(--color-muted)]">Trenutno nijedan agent ne radi. Agenti rade jedan za drugim.</p> :
+          <div className="space-y-2">{data.running.map((r: any) => (
+            <div key={r.id} className="text-sm flex gap-2 items-start">
+              <span className="inline-block w-2 h-2 mt-1.5 rounded-full bg-[var(--color-ok)] animate-pulse shrink-0" />
+              <div className="min-w-0"><div><b>{String(r.number).padStart(2, "0")} {r.agent}</b> · {mins(r.seconds)}</div>
+                <div className="text-[var(--color-ink-2)] truncate">{r.about || "…"}</div></div>
+            </div>))}</div>}
+      </Card>
+      <Card title={`Na redu (${data.queue.length})`}>
+        {data.queue.length === 0 ? <p className="text-sm text-[var(--color-muted)]">Nema zadataka u redu.</p> :
+          <div className="space-y-2 max-h-56 overflow-auto">{data.queue.map((q: any) => (
+            <div key={q.id} className="text-sm flex gap-2 items-center" title={q.last_error || ""}>
+              <span className="w-10 text-[var(--color-muted)] tabular-nums">{hm(q.due_at)}</span>
+              <span className="flex-1 min-w-0 truncate">{q.headline}</span>
+              <span className="hidden sm:inline text-xs text-[var(--color-muted)]">{q.agent}</span>
+              <StateBadge s={q.status} /></div>))}</div>}
+      </Card>
+      <Card title="Upravo završeno">
+        {data.recent.length === 0 ? <p className="text-sm text-[var(--color-muted)]">Još ništa.</p> :
+          <div className="space-y-2 max-h-56 overflow-auto">{data.recent.map((r: any) => (
+            <div key={r.id} className="text-sm" title={r.error || ""}>
+              <div className="flex gap-2"><span className="w-10 text-[var(--color-muted)] tabular-nums">{hm(r.finished_at)}</span>
+                <span className="flex-1 min-w-0 truncate"><b>{r.agent}</b> {r.about && `· ${r.about}`}</span>
+                <span className={r.status === "failed" ? "text-[var(--color-err)]" : "text-[var(--color-muted)]"}>{r.status === "failed" ? "greška" : "✓"}</span></div>
+              {r.status === "failed" && r.error && <div className="text-xs text-[var(--color-err)] ml-12 truncate">{r.error}</div>}
+            </div>))}</div>}
+      </Card>
+    </div>);
+}
 
 const COLS = ["writing", "qc_review", "revision", "visuals", "social_prep", "awaiting_approval", "needs_human_decision", "approved", "scheduled", "published", "failed"];
 
@@ -11,7 +50,8 @@ export default function Pipeline() {
   const { data, isLoading } = useQuery({ queryKey: ["articles", "all"], queryFn: () => api("/api/articles?limit=300"), refetchInterval: 20_000 });
   if (isLoading) return <Loading />;
   return (
-    <Page kicker="14 stanja, pravila prelaza u bazi" title={t("pipeline")}>
+    <Page kicker="Uživo · osvežava se na 5 sekundi" title={t("pipeline")}>
+      <Activity />
       <div className="scroll-x pb-4"><div className="flex gap-3 min-w-max">
         {COLS.map(c => { const items = data.filter((a: any) => a.state === c); return (
           <div key={c} className="w-64 shrink-0">
