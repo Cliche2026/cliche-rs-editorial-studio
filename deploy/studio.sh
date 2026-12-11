@@ -51,7 +51,14 @@ install)
   say "1/6 Sistem i Docker"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq && apt-get install -y -qq ca-certificates curl git openssl ufw >/dev/null
-  command -v docker >/dev/null || curl -fsSL https://get.docker.com | sh >/dev/null
+  if ! docker compose version >/dev/null 2>&1; then
+    # Docker's official script first; on an Ubuntu release it does not support yet (e.g. 26.04), Ubuntu's own packages
+    curl -fsSL https://get.docker.com | sh >/dev/null 2>&1 \
+      || apt-get install -y -qq docker.io docker-compose-v2 >/dev/null 2>&1 \
+      || apt-get install -y -qq docker.io docker-compose-plugin >/dev/null
+    systemctl enable --now docker >/dev/null 2>&1 || true
+  fi
+  docker compose version >/dev/null 2>&1 || { echo "Docker se nije instalirao. Pošalji mi ovaj ekran."; exit 1; }
   if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab; fi
 
   say "2/6 Zaštitni zid: otvoreni samo SSH, HTTP i HTTPS"
