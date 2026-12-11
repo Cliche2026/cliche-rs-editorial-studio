@@ -46,6 +46,16 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
 4. Brand fonts/logo. Canva brand templates: done 2026-12-11 (8 templates, autofill tested on the carousel).
 5. Refine agent instructions with the owner's feedback.
 
+## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
+Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,
+n8n import + publish of WF00–WF05, timers firing (WF00, WF02 ran on schedule), WF10 full day via n8n (8 signed calls OK), nightly backup OK.
+On the server, as root in Hostinger's browser terminal (this cloud environment cannot SSH out):
+1. `ssh-keygen -t ed25519 -N "" -C cliche-studio-vps -f /root/.ssh/cliche_studio_deploy && cat /root/.ssh/cliche_studio_deploy.pub` → public line added to GitHub as a read-only deploy key.
+2. `git clone -c core.sshCommand="ssh -i /root/.ssh/cliche_studio_deploy -o StrictHostKeyChecking=accept-new" git@github.com:Cliche2026/cliche-rs-editorial-studio.git /opt/cliche-studio && bash /opt/cliche-studio/deploy/studio.sh install studio.cliche.rs`
+3. DNS: A record `studio` → 201.58.227.93 at the cliche.rs DNS provider (not Hostinger).
+Keys later: `bash /opt/cliche-studio/deploy/studio.sh secret CANVA_CLIENT_ID` (typed hidden, stored only in /opt/cliche-studio/.env, mode 600).
+n8n is private (127.0.0.1:5678); reach it with `ssh -L 5678:localhost:5678 root@201.58.227.93` if needed.
+
 ## Demo for the owner
 `python -m app.demo` runs one full editorial day in test mode against a separate database (use `DATABASE_URL=.../studio_demo`):
 trend scan, plan, writing, QC, visuals, social, owner decisions (2 approved, 1 sent back for revision), simulated publishing
