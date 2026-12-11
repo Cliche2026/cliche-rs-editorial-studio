@@ -3,7 +3,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import db
-from app.agents import handlers as h
 from app.main import app
 
 c = TestClient(app)
@@ -13,7 +12,10 @@ c = TestClient(app)
 def _keep_daily_limits():
     """Agent runs made here must not use up today's limits of the tests that follow."""
     start = db.val("select now()")
+    old = db.val("select daily_task_limit from agents where key = 'content_writer'")
+    db.exec("update agents set daily_task_limit = 100 where key = 'content_writer'")   # earlier modules may have used today's
     yield
+    db.exec("update agents set daily_task_limit = %s where key = 'content_writer'", [old])
     db.exec("update agent_runs set created_at = created_at - interval '1 day' where created_at >= %s", [start])
 
 
@@ -31,7 +33,9 @@ def login(email):
 def test_meeting_flow_to_presentation():
     hd = login("owner@test.rs")
     db.exec("update meetings set status = 'cancelled' where status in ('topics','working','presentation')")
-    h.trend_scan(trigger="manual", fetch=False)
+    # a nominated topic with scores, as Luka leaves them (made directly, so later tests' trend scans see no duplicates)
+    db.exec("""insert into topics(headline, angle, relevance_score, trend_score, seo_score, social_score, local_score, status)
+               values ('Novogodišnji stajling za kancelarijsku zabavu', 'Pet kombinacija iz domaćih radnji', 99, 99, 70, 80, 90, 'nominated')""")
     m = c.post("/api/newsroom/meetings", headers=hd).json()
     assert m["status"] == "topics" and m["topics"], m
     t0 = m["topics"][0]
