@@ -45,6 +45,8 @@ def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str,
             r = _safe(f"horoscope:{period}:{day}", h.produce_horoscope, period, day, task_id=tid, execution_id=execution_id)
             if r.get("ok") and r["result"].get("skipped"):
                 db.exec("update tasks set status = 'done' where id = %s", [tid])
+            elif r.get("skipped"):  # a limit, not a failure
+                db.exec("update tasks set status = 'pending', last_error = %s where id = %s", [r["skipped"], tid])
             elif not r.get("ok"):
                 db.exec("""update tasks set attempts = attempts + 1, last_error = %s,
                            status = case when attempts + 1 >= 2 then 'failed' else 'pending' end where id = %s""",

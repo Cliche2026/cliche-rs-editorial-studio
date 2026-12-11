@@ -71,6 +71,18 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
               compare_group: str | None = None, workflow_execution_id: str | None = None) -> RunResult:
     agent = load_agent(agent_key)
     version = load_version(version_id or agent["active_version_id"])
+    # an already paid, successful result for the same job is reused (no new call, no limit used)
+    if idempotency_key:
+        prev = db.one("select id, status, output, actual_cost_eur, provider, model from agent_runs where idempotency_key = %s",
+                      [idempotency_key])
+        if prev and prev["status"] == "succeeded":
+            return RunResult(str(prev["id"]), prev["output"], prev["provider"] == "mock",
+                             float(prev["actual_cost_eur"] or 0), prev["provider"], prev["model"])
+        if prev and prev["status"] == "running" and db.val(
+                "select started_at > now() - interval '15 minutes' from agent_runs where id = %s", [prev["id"]]):
+            raise AgentUnavailable("this job is already running")
+        if prev:  # an earlier failed (or abandoned) attempt keeps its record but frees the key for this retry
+            db.exec("update agent_runs set idempotency_key = idempotency_key || ':' || id::text where id = %s", [prev["id"]])
     if trigger not in ("test", "compare"):
         if agent["status"] != "enabled":
             raise AgentUnavailable(f"agent {agent_key} is {agent['status']}")
@@ -80,13 +92,6 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
             raise AgentUnavailable(f"daily task limit reached ({agent['daily_task_limit']})")
     elif agent["is_commercial"] and agent["status"] == "disabled":
         raise AgentUnavailable("commercial agents stay disabled until the core system is stable")
-
-    if idempotency_key:
-        prev = db.one("select id, status, output, actual_cost_eur, provider, model from agent_runs where idempotency_key = %s",
-                      [idempotency_key])
-        if prev and prev["status"] == "succeeded":
-            return RunResult(str(prev["id"]), prev["output"], prev["provider"] == "mock",
-                             float(prev["actual_cost_eur"] or 0), prev["provider"], prev["model"])
 
     configured_provider = provider_override or version["provider"]
     model = model_override or version["model"]

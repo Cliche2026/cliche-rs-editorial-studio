@@ -16,5 +16,7 @@ def test_reset_content_empties_studio_and_keeps_setup():
     assert db.val("select count(*) from cost_events where is_test") == 0
     assert keep == {t: db.val(f"select count(*) from {t}") for t in keep}
     assert db.val("select count(*) from audit_logs") == audits + 1
-    actions.run("trend_scan")  # works again afterwards
+    assert db.val("select count(*) from pipeline_transitions") > 30  # rules survive the reset
+    actions.run("trend_scan"); actions.run("daily_plan"); actions.run("tick")  # whole pipeline works again afterwards
+    assert db.val("select count(*) from articles where state <> 'writing'") > 0
     assert db.val("select count(*) from topics") > 0

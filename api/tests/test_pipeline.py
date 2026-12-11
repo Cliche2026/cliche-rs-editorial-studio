@@ -60,3 +60,25 @@ def test_tasks_are_claimed_once_and_stale_ones_recovered():
     pipeline.run_tasks(limit=0)
     assert db.val("select status from tasks where id = %s", [t["id"]]) == "pending"
     db.exec("update tasks set status = 'cancelled' where id = %s", [t["id"]])
+
+
+def test_failed_runs_do_not_use_up_daily_limit():
+    from app.services import budget
+    ag = db.one("select id from agents where key = 'horoscope'") or db.one("select id from agents limit 1")
+    v = db.val("select active_version_id from agents where id = %s", [ag["id"]])
+    before = budget.runs_today(ag["id"])
+    for _ in range(5):
+        db.exec("""insert into agent_runs(agent_id, version_id, trigger, status, input) values (%s, %s, 'manual', 'failed', '{}')""",
+                [ag["id"], v])
+    assert budget.runs_today(ag["id"]) == before
+
+
+def test_failed_attempt_frees_idempotency_key_and_success_is_reused():
+    from app.agents.runtime import run_agent
+    ag = db.one("select id, active_version_id from agents where key = 'content_writer'")
+    db.exec("""insert into agent_runs(agent_id, version_id, trigger, status, input, idempotency_key)
+               values (%s, %s, 'manual', 'failed', '{}', 'k-test-1')""", [ag["id"], ag["active_version_id"]])
+    r1 = run_agent("content_writer", task={"brief": {"brief": "x"}}, trigger="manual", idempotency_key="k-test-1",
+                   mock_context={"brief": "x", "topic": None, "category": None, "sources": [], "feedback": []})
+    r2 = run_agent("content_writer", task={"brief": {"brief": "x"}}, trigger="manual", idempotency_key="k-test-1")
+    assert r1.run_id == r2.run_id
