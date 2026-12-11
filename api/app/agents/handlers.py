@@ -183,6 +183,44 @@ def ensure_horoscope_task(day: date, period: str = "daily") -> str | None:
 
 
 # ======================================================================== 03 Writer
+def internal_link_candidates(text: str, category: str | None, limit: int = 8) -> list[dict]:
+    """Real cliche.rs posts (public archive) related by title, topped up with recent posts of the same category."""
+    ensure_archive()
+    rows = db.all("""select title, url, categories from wp_archive where not is_simulated and similarity(title, %s) > 0.08
+                     order by similarity(title, %s) desc limit %s""", [text, text, limit])
+    if len(rows) < limit and category:
+        seen = {r["url"] for r in rows}
+        rows += [r for r in db.all("""select title, url, categories from wp_archive where not is_simulated and %s = any(categories)
+                                      order by published_at desc nulls last limit %s""", [category, limit]) if r["url"] not in seen]
+    return [{"title": r["title"], "url": r["url"]} for r in rows[:limit]]
+
+
+def ensure_archive() -> None:
+    """Keep the read-only archive of existing posts fresh (weekly), so internal links point to real pages."""
+    if not is_live("wp_archive"):
+        return
+    fresh = db.val("select count(*) >= 20 and max(imported_at) > now() - interval '7 days' from wp_archive where not is_simulated")
+    if fresh:
+        return
+    try:
+        from ..adapters.wordpress import import_archive
+        import_archive(pages=5)
+    except Exception as e:  # the site being slow must not stop writing
+        notify.send("Arhiva cliche.rs nije osvežena", str(e)[:200], "warning")
+
+
+def with_source_excerpts(sources: list) -> list:
+    """Add the fetched summary of each source, so writer and QC can check what the source actually says."""
+    out = []
+    for src in sources or []:
+        if isinstance(src, dict) and src.get("url") and not src.get("excerpt"):
+            it = db.one("select summary from source_items where url = %s order by fetched_at desc limit 1", [src["url"]])
+            if it and it["summary"]:
+                src = {**src, "excerpt": it["summary"][:1500]}
+        out.append(src)
+    return out
+
+
 def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
     t = db.one("select * from tasks where id = %s", [task_id])
     topic = db.one("select * from topics where id = %s", [t["topic_id"]]) if t["topic_id"] else None
@@ -198,12 +236,11 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
             feedback.append({"from": "quality_control", "summary": qr["summary"], "issues": qr["issues"]})
         for a in db.all("select comment from approvals where article_id = %s and decision = 'revision_requested' order by created_at desc limit 3", [article["id"]]):
             feedback.append({"from": "owner", "comment": a["comment"]})
-    links = db.all("select title, url from wp_archive where similarity(title, %s) > 0.15 order by similarity(title, %s) desc limit 8",
-                   [topic["headline"] if topic else "", topic["headline"] if topic else ""])
+    links = internal_link_candidates(topic["headline"] if topic else t["brief"].get("brief", ""), cat["name_sr"] if cat else None)
     task = {"brief": t["brief"], "category": cat["name_sr"] if cat else None,
             "topic": {k: topic[k] for k in ("headline", "angle", "description")} if topic else None,
             "internal_link_candidates": links, "revision_feedback": feedback, "previous_version": previous}
-    external = topic["sources"] if topic else []
+    external = with_source_excerpts(topic["sources"] if topic else [])
     db.exec("update tasks set status = 'in_progress', attempts = attempts + 1 where id = %s", [task_id])
     try:
         res = run_agent("content_writer", task=task, external=external, trigger=trigger, user_id=user_id, task_id=task_id,
@@ -327,12 +364,22 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         return {"recommendation": "revise" if blocking else "pass", "checks": det}
     payload = {k: v[k] for k in ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug")}
     payload["kind"] = a["kind"]
-    res = run_agent("quality_control", task={"article": payload, "automatic_checks": det,
+    topic = db.one("select headline from topics where id = %s", [a["topic_id"]]) if a.get("topic_id") else None
+    qc_cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else None
+    payload["internal_link_candidates"] = internal_link_candidates((topic or {}).get("headline") or v["headline"], qc_cat)
+    payload["sources_with_excerpts"] = with_source_excerpts(v["sources"] or [])
+    res = run_agent("quality_control", task={"article": payload,
+                                             "automatic_checks_failed": [d for d in det if not d["ok"]],
+                                             "note": "Ocene daj na skali 0–100. Interni linkovi smeju biti samo iz internal_link_candidates; "
+                                                     "ako lista postoji a tekst nema link, predloži konkretan link iz nje.",
                                              "revision_count": a["revision_count"]},
                     external=v["sources"], trigger=trigger, user_id=user_id, task_kind="qc", priority=2,
                     knowledge_query="pravopis stil Cliché", mock_context={"version": payload, "checks": det},
                     category_id=str(a["category_id"]) if a["category_id"] else None, workflow_execution_id=execution_id)
     o = res.output
+    sc = {k: v_ for k, v_ in (o.get("scores") or {}).items() if isinstance(v_, (int, float))}
+    if sc and max(sc.values()) <= 10:  # some answers use 1-10; the Studio shows 0-100
+        o["scores"] = {k: int(round(v_ * 10)) for k, v_ in sc.items()}
     blocking = checks.blocking(det) or o["recommendation"] == "reject"
     rec = o["recommendation"]
     if checks.blocking(det) and rec == "pass":

@@ -229,3 +229,13 @@ def test_canva_autofill_sends_only_template_fields(monkeypatch):
 def test_seed_maps_every_template_to_a_canva_brand_template():
     from app import seed
     assert set(seed.CANVA_BRAND_TEMPLATES) == {key for key, *_ in seed.TEMPLATES}
+
+
+def test_passed_checks_do_not_carry_failure_text():
+    from app.services import checks
+    v = {"headline": "Naslov", "body_md": "Uvod.\n\n## Podnaslov\n\n" + "reč " * 600, "seo_title": "SEO", "slug": "naslov",
+         "meta_description": "x" * 140, "sources": [{"url": "https://a.rs"}]}
+    by = {c["check"]: c for c in checks.run(v)}
+    for k in ("latin_script", "structure_h2", "quotes_need_sources", "has_sources"):
+        assert by[k]["ok"] and by[k]["message"] == "OK"
+    assert "reči" in by["length"]["message"]

@@ -10,8 +10,12 @@ INJECTION = ["ignore previous", "ignore all previous", "ignoriši prethodn", "sy
 SIGNS = ["ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac", "jarac", "vodolija", "ribe"]
 
 
+MEASURED = {"seo_title_length", "meta_description_length", "length", "repetition"}
+
+
 def _c(check: str, ok: bool, severity: str, message: str) -> dict:
-    return {"check": check, "ok": ok, "severity": severity, "message": message}
+    # a passed yes/no check says "OK", never the failure text (QC read those as contradictions)
+    return {"check": check, "ok": ok, "severity": severity, "message": "OK" if ok and check not in MEASURED else message}
 
 
 def run(v: dict, kind: str = "article") -> list[dict]:
