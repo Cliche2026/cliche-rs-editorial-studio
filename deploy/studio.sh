@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Cliché Editorial Studio: server management. Run from the repository folder as root on the VPS.
+#   bash deploy/studio.sh install            first install: Docker, firewall, secrets, start, n8n workflows, owner account
+#   bash deploy/studio.sh owner              create the owner account or reset its password (typed hidden)
+#   bash deploy/studio.sh secret NAME        enter one integration key, typed hidden (e.g. CANVA_CLIENT_ID)
+#   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
+#   bash deploy/studio.sh update             pull the latest version and restart
+#   bash deploy/studio.sh status | logs | backup
+# Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+ENV="$ROOT/.env"
+DC=(docker compose -f "$ROOT/deploy/docker-compose.yml" --env-file "$ENV")
+
+say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+rand() { openssl rand -hex 32; }
+setenv() {  # setenv KEY VALUE: replace or append, file stays readable only by root
+  local k="$1" v="$2" tmp
+  touch "$ENV"; chmod 600 "$ENV"
+  tmp=$(mktemp)
+  grep -v "^${k}=" "$ENV" > "$tmp" || true
+  printf '%s=%s\n' "$k" "$v" >> "$tmp"
+  cat "$tmp" > "$ENV"; rm -f "$tmp"
+}
+getenv() { grep -E "^$1=" "$ENV" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+
+ALLOWED_SECRETS="OPENAI_API_KEY ANTHROPIC_API_KEY WP_USERNAME WP_APP_PASSWORD META_PAGE_TOKEN CANVA_CLIENT_ID CANVA_CLIENT_SECRET GOOGLE_SERVICE_ACCOUNT_JSON TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID"
+
+wait_api() {
+  for _ in $(seq 1 60); do
+    if "${DC[@]}" exec -T api python -c "import urllib.request;urllib.request.urlopen('http://localhost:8000/api/health')" >/dev/null 2>&1; then return 0; fi
+    sleep 3
+  done
+  echo "Studio se nije pokrenuo. Pošalji izlaz komande: bash deploy/studio.sh logs"; exit 1
+}
+
+import_workflows() {
+  say "Učitavam n8n tokove (dispečer, proizvodnja, objavljivanje, budžet...)"
+  for _ in $(seq 1 40); do "${DC[@]}" exec -T n8n n8n --version >/dev/null 2>&1 && break; sleep 3; done
+  "${DC[@]}" exec -T n8n n8n import:workflow --separate --input=/workflows
+  for id in clicheStudioWF00 clicheStudioWF01 clicheStudioWF02 clicheStudioWF03 clicheStudioWF04 clicheStudioWF05; do
+    "${DC[@]}" exec -T n8n n8n publish:workflow --id="$id" >/dev/null 2>&1 || echo "  (tok $id nije aktiviran)"
+  done
+  "${DC[@]}" restart n8n >/dev/null
+}
+
+case "${1:-}" in
+install)
+  [ "$(id -u)" = 0 ] || { echo "Pokreni kao root."; exit 1; }
+  say "1/6 Sistem i Docker"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq ca-certificates curl git openssl ufw >/dev/null
+  command -v docker >/dev/null || curl -fsSL https://get.docker.com | sh >/dev/null
+  if [ ! -f /swapfile ]; then fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab; fi
+
+  say "2/6 Zaštitni zid: otvoreni samo SSH, HTTP i HTTPS"
+  ufw allow OpenSSH >/dev/null; ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw --force enable >/dev/null
+
+  say "3/6 Tajni ključevi servera (generišu se ovde i ne napuštaju server)"
+  touch "$ENV"; chmod 600 "$ENV"
+  for k in POSTGRES_PASSWORD STUDIO_JWT_SECRET STUDIO_SERVICE_TOKEN STUDIO_MEDIA_SECRET N8N_ENCRYPTION_KEY; do
+    [ -n "$(getenv $k)" ] || setenv "$k" "$(rand)"
+  done
+  dom="${2:-$(getenv STUDIO_DOMAIN)}"; dom="${dom:-studio.cliche.rs}"
+  setenv STUDIO_DOMAIN "$dom"; setenv STUDIO_PUBLIC_URL "https://$dom"
+  setenv STUDIO_ENV production; setenv STUDIO_REQUIRE_OWNER_2FA true; setenv STUDIO_TZ Europe/Belgrade
+  setenv STUDIO_INTERNAL_SCHEDULER false
+  [ -n "$(getenv BACKUP_KEEP_DAYS)" ] || setenv BACKUP_KEEP_DAYS 14
+
+  say "4/6 Pokrećem Studio (prvi put traje 3-6 minuta)"
+  "${DC[@]}" up -d --build
+  wait_api
+  import_workflows
+
+  say "5/6 Nalog vlasnika"
+  "${DC[@]}" exec api python -m app.create_owner
+
+  say "6/6 Provera adrese"
+  ip=$(curl -fsS https://api.ipify.org || hostname -I | awk '{print $1}')
+  dns=$(getent hosts "$dom" | awk '{print $1}' | head -1 || true)
+  if [ "$dns" = "$ip" ]; then
+    echo "Gotovo. Otvori https://$dom (sertifikat se pravi automatski u prvom minutu)."
+  else
+    echo "Studio radi, ali $dom još ne pokazuje na ovaj server ($ip; sada: ${dns:-nema zapisa})."
+    echo "Kada DNS zapis proradi, https://$dom će se sam otvoriti. Ništa ne treba ponovo pokretati."
+  fi
+  echo "Sve je u TEST režimu: nema AI troškova i ništa se ne objavljuje."
+  ;;
+owner)
+  "${DC[@]}" exec api python -m app.create_owner ;;
+secret)
+  name="${2:-}"
+  case " $ALLOWED_SECRETS " in *" $name "*) ;; *) echo "Dozvoljeno: $ALLOWED_SECRETS"; exit 1 ;; esac
+  read -r -s -p "Nalepi vrednost za $name (ne prikazuje se) i pritisni Enter: " val; echo
+  [ -n "$val" ] || { echo "Prazno, ništa nije promenjeno."; exit 1; }
+  setenv "$name" "$val"; unset val
+  "${DC[@]}" up -d api >/dev/null
+  echo "$name je sačuvan na serveru i Studio je ponovo pokrenut. U Studiju: Podešavanja → Integracije → Proveri vezu." ;;
+domain)
+  dom="${2:?primer: bash deploy/studio.sh domain studio.cliche.rs}"
+  setenv STUDIO_DOMAIN "$dom"; setenv STUDIO_PUBLIC_URL "https://$dom"
+  "${DC[@]}" up -d >/dev/null; echo "Adresa je sada https://$dom" ;;
+update)
+  git pull --ff-only
+  "${DC[@]}" up -d --build
+  wait_api; echo "Ažurirano." ;;
+status)
+  "${DC[@]}" ps ;;
+logs)
+  "${DC[@]}" logs --tail=80 api n8n caddy ;;
+backup)
+  "${DC[@]}" exec -T backup sh /backup.sh ;;
+*)
+  sed -n 2,10p "$0" ;;
+esac

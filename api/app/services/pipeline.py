@@ -18,10 +18,15 @@ def _safe(label: str, fn, *a, **kw) -> dict:
         return {"step": label, "ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
 
 
-def run_tasks(limit: int = 6, execution_id: str | None = None) -> list[dict]:
+def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str, ...] | None = None) -> list[dict]:
+    """Pending tasks due within 18 h. With `kinds`, an agent's own run: its pending tasks of those kinds, whatever the due time."""
     out = []
-    tasks = db.all("""select * from tasks where status = 'pending' and (due_at is null or due_at <= now() + interval '18 hours')
-                      order by priority, due_at nulls last limit %s""", [limit])
+    if kinds:
+        tasks = db.all("""select * from tasks where status = 'pending' and kind = any(%s)
+                          order by priority, due_at nulls last limit %s""", [list(kinds), limit])
+    else:
+        tasks = db.all("""select * from tasks where status = 'pending' and (due_at is null or due_at <= now() + interval '18 hours')
+                          order by priority, due_at nulls last limit %s""", [limit])
     for t in tasks:
         tid = str(t["id"])
         if t["kind"] in ("article", "revision"):

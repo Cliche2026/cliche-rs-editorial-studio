@@ -1,1 +1,1 @@
-Put licensed brand fonts (TTF/OTF) in brand/fonts and the logo in brand/. The renderer falls back to DejaVu if fonts are missing.
+Brand fonts in brand/fonts: Cormorant Garamond and Inter (SIL Open Font License, see OFL-*.txt), DejaVu Sans for zodiac symbols (see LICENSE-DejaVu.txt). Add the logo in brand/.

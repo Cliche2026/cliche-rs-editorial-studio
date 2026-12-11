@@ -25,6 +25,7 @@ _SYS_SERIF = ["/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"
 _SYS_SANS = ["/usr/share/fonts/opentype/inter/Inter-Medium.otf",
              "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
 _SYMBOL = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+_WEIGHT = {"serif": 600, "sans": 500}
 
 
 def _find(cands: list[str], sys: list[str]) -> str | None:
@@ -39,8 +40,17 @@ def _find(cands: list[str], sys: list[str]) -> str | None:
 
 def font(kind: str, size: int) -> ImageFont.FreeTypeFont:
     path = _find(_SERIF_CANDIDATES, _SYS_SERIF) if kind == "serif" else \
-        _find(["Inter*.ttf", "Inter*.otf"], _SYS_SANS) if kind == "sans" else _find([], _SYMBOL)
-    return ImageFont.truetype(path, size) if path else ImageFont.load_default(size)
+        _find(["Inter*.ttf", "Inter*.otf"], _SYS_SANS) if kind == "sans" else _find(["DejaVuSans.ttf"], _SYMBOL)
+    if not path:
+        return ImageFont.load_default(size)
+    f = ImageFont.truetype(path, size)
+    try:  # variable brand fonts (Cormorant Garamond, Inter): pick the brand weight
+        axes = f.get_variation_axes()
+        f.set_variation_by_axes([_WEIGHT.get(kind, 400) if a["name"] in (b"Weight", "Weight") else
+                                 min(max(size, a["minimum"]), a["maximum"]) for a in axes])
+    except (OSError, AttributeError):
+        pass
+    return f
 
 
 def _hex(c: str) -> tuple[int, int, int]:

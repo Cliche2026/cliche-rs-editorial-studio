@@ -31,7 +31,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'budget_check';\nconst bucketSeconds = 3600;\nconst now = Date.now();\nconst trig = $('Schedule').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${action}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'budget_check';\nconst step = 'budget_check';\nconst bucketSeconds = 3600;\nconst now = Date.now();\nconst trig = $('Schedule').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
       }
     },
     {
@@ -116,12 +116,8 @@
     "executionOrder": "v1",
     "timezone": "Europe/Belgrade",
     "saveManualExecutions": true,
-    "errorWorkflow": "WF99 Studio error handler"
+    "errorWorkflow": "clicheStudioWF99"
   },
-  "tags": [
-    {
-      "name": "cliche-studio"
-    }
-  ],
-  "pinData": {}
+  "pinData": {},
+  "id": "clicheStudioWF03"
 }

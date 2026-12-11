@@ -37,7 +37,9 @@ def test_full_pipeline(owner):
     publishing.approve_social(str(p["id"]), owner, datetime.now(timezone.utc) - timedelta(seconds=1))
     jid = str(db.val("select id from publication_jobs where social_post_id = %s", [p["id"]]))
     assert publishing.process_job(jid)["ok"]
-    # horoscope produced for tomorrow
+    # horoscope for tomorrow: run the Horoscope agent's own scheduled action (its 14:00 run), independent of the clock
+    from app.services import actions
+    actions.run("horoscope_daily")
     assert db.val("select count(*) from articles where kind = 'horoscope'") >= 1
 
 

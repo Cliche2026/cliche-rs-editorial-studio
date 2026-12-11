@@ -14,6 +14,11 @@ def test_exports_call_real_actions_and_are_signed():
         wf = json.loads(f.read_text())
         assert wf["active"] is False, f.name
         names = {n["name"] for n in wf["nodes"]}
+        assert len(names) == len(wf["nodes"]), f"{f.name}: duplicate node names"
+        assert len({n["id"] for n in wf["nodes"]}) == len(wf["nodes"]), f"{f.name}: duplicate node ids"
+        keys = [n["parameters"]["jsCode"].split("const step = '")[1].split("'")[0]
+                for n in wf["nodes"] if "const step = '" in n["parameters"].get("jsCode", "")]
+        assert len(keys) == len(set(keys)), f"{f.name}: repeated steps would share an idempotency key"
         for n in wf["nodes"]:
             if n["type"] == "n8n-nodes-base.httpRequest":
                 url = n["parameters"]["url"]

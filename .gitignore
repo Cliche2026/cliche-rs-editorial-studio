@@ -5,6 +5,7 @@ node_modules/
 web/dist/
 storage/
 .env
+.localtest-ca.crt
 .env.*
 !.env.example
 .pytest_cache/

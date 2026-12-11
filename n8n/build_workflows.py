@@ -16,6 +16,7 @@ TZ = "Europe/Belgrade"
 SIGN_JS = r"""// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.
 const crypto = require('crypto');
 const action = '%(action)s';
+const step = '%(label)s';
 const bucketSeconds = %(bucket)d;
 const now = Date.now();
 const trig = $('%(trigger)s').first().json;
@@ -24,7 +25,7 @@ const bucket = Math.floor(t / 1000 / bucketSeconds);
 const env = {
   workflow: $workflow.name,
   execution_id: String($execution.id),
-  idempotency_key: `${$workflow.name}:${action}:${bucket}`,
+  idempotency_key: `${$workflow.name}:${step}:${bucket}`,
   payload: {},
 };
 const body = JSON.stringify(env);
@@ -68,15 +69,23 @@ def schedule(rule):
     return node("Schedule", "n8n-nodes-base.scheduleTrigger", 1.2, {"rule": {"interval": [rule]}}, [0, 0])
 
 
+ERROR_WF_ID = "clicheStudioWF99"   # fixed ids (16 chars) so settings.errorWorkflow can point at the handler
+
+
+def wf_id(key: str) -> str:
+    return ("clicheStudio" + key.split("_")[0])[:16].ljust(16, "0")
+
+
 def workflow(name, trigger, steps, bucket, note):
     nodes = [trigger]
     conns = {}
     prev = trigger["name"]
     x = 220
-    for action in steps:
-        sign = node(f"Sign {action}", "n8n-nodes-base.code", 2,
-                    {"jsCode": SIGN_JS % {"action": action, "bucket": bucket, "trigger": trigger["name"]}}, [x, 0])
-        call = http(f"Studio {action}", f"/api/n8n/run/{action}", [x + 220, 0])
+    for i, action in enumerate(steps):
+        label = action if steps.count(action) == 1 else f"{action} {steps[:i + 1].count(action)}"  # unique node names
+        sign = node(f"Sign {label}", "n8n-nodes-base.code", 2,
+                    {"jsCode": SIGN_JS % {"action": action, "label": label, "bucket": bucket, "trigger": trigger["name"]}}, [x, 0])
+        call = http(f"Studio {label}", f"/api/n8n/run/{action}", [x + 220, 0])
         nodes += [sign, call]
         conns[prev] = {"main": [[{"node": sign["name"], "type": "main", "index": 0}]]}
         conns[sign["name"]] = {"main": [[{"node": call["name"], "type": "main", "index": 0}]]}
@@ -85,8 +94,8 @@ def workflow(name, trigger, steps, bucket, note):
     nodes.append(node("Note", "n8n-nodes-base.stickyNote", 1, {"content": note, "width": 420, "height": 160}, [0, -220]))
     return {"name": name, "nodes": nodes, "connections": conns, "active": False,
             "settings": {"executionOrder": "v1", "timezone": TZ, "saveManualExecutions": True,
-                         "errorWorkflow": "WF99 Studio error handler"},
-            "tags": [{"name": "cliche-studio"}], "pinData": {}}
+                         "errorWorkflow": ERROR_WF_ID},
+            "pinData": {}}
 
 
 EVERY = lambda minutes: {"field": "minutes", "minutesInterval": minutes}
@@ -121,10 +130,11 @@ WORKFLOWS["WF99_error_handler"] = {
     "name": "WF99 Studio error handler", "nodes": [err_trigger, err_sign, err_call], "active": False,
     "connections": {"Error Trigger": {"main": [[{"node": "Sign error", "type": "main", "index": 0}]]},
                     "Sign error": {"main": [[{"node": "Studio error", "type": "main", "index": 0}]]}},
-    "settings": {"executionOrder": "v1", "timezone": TZ}, "tags": [{"name": "cliche-studio"}], "pinData": {}}
+    "settings": {"executionOrder": "v1", "timezone": TZ}, "pinData": {}}
 
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     for k, wf in WORKFLOWS.items():
+        wf["id"] = wf_id(k)
         (OUT / f"{k}.json").write_text(json.dumps(wf, indent=2, ensure_ascii=False) + "\n")
     print("wrote", len(WORKFLOWS), "workflows to", OUT)

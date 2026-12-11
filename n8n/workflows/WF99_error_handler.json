@@ -92,10 +92,6 @@
     "executionOrder": "v1",
     "timezone": "Europe/Belgrade"
   },
-  "tags": [
-    {
-      "name": "cliche-studio"
-    }
-  ],
-  "pinData": {}
+  "pinData": {},
+  "id": "clicheStudioWF99"
 }

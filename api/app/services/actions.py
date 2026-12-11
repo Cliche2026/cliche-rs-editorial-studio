@@ -18,7 +18,7 @@ def _horoscope(period: str) -> dict:
     else:
         day = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
     tid = h.ensure_horoscope_task(day, period)
-    return {"task": tid, "run": pipeline.run_tasks(limit=3)}
+    return {"task": tid, "run": pipeline.run_tasks(limit=3, kinds=(f"horoscope_{period}",))}
 
 
 def budget_check(**_) -> dict:
