@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 
 type Dict = Record<string, [string, string]>; // key: [sr, en]
 const D: Dict = {
-  overview: ["Pregled", "Overview"], calendar: ["Kalendar", "Calendar"], topics: ["Teme", "Topics"],
+  overview: ["Pregled", "Overview"], newsroom: ["Redakcija", "Newsroom"], calendar: ["Kalendar", "Calendar"], topics: ["Teme", "Topics"],
   pipeline: ["Tok sadržaja", "Pipeline"], approvals: ["Odobravanje", "Approvals"], visuals: ["Vizuali", "Visual Studio"],
   social: ["Društvene mreže", "Social media"], analytics: ["Analitika", "Analytics"], agents: ["AI agenti", "AI agents"],
   budget: ["Budžet i troškovi", "Budget & costs"], kb: ["Baza znanja", "Knowledge base"], settings: ["Podešavanja", "Settings"],

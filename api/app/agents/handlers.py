@@ -114,9 +114,12 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
     backlog = db.all("select state::text, count(*) n from articles where state not in ('published','rejected') group by state")
     feedback = db.all("""select a.key agent, f.rating, f.comment from agent_feedback f join agents a on a.id = f.agent_id
                          where f.status = 'open' order by f.created_at desc limit 20""")
+    from ..services import newsroom
+    directives = newsroom.open_directives()     # instructions the owner gave the Editor-in-Chief at the newsroom table
     task = {"date": d.isoformat(), "articles_per_day": per_day, "budget_level": level, "category_mix": mix,
             "pipeline_backlog": backlog, "latest_growth_report": report, "owner_feedback": feedback,
-            "publish_slots": db.setting("publish_slots", [])}
+            "publish_slots": db.setting("publish_slots", []),
+            "owner_instructions": [x["text"] for x in directives]}
     res = run_agent("editor_in_chief", task=task, external=topics, trigger=trigger, user_id=user_id, is_test=is_test,
                     task_kind="daily_plan", priority=1, knowledge_query="urednička politika plan kategorije",
                     mock_context={**task, "topics": topics}, workflow_execution_id=execution_id)
@@ -162,6 +165,7 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
                           [ag["id"], ag["active_version_id"], base["instructions"] + "\n\n# Predlog dopune\n" + p["proposal"],
                            p["rationale"], res.run_id])
     ensure_horoscope_task(d + timedelta(days=1))
+    newsroom.close_directives([x["id"] for x in directives], str(plan["id"]))
     return {"run_id": res.run_id, "plan_id": str(plan["id"]), "tasks": tasks, "simulated": res.simulated}
 
 

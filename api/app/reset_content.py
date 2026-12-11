@@ -1,6 +1,6 @@
 """Empty the Studio's editorial content (test/demo runs) before real work starts.
 
-Removes: topics, scanned source items, plans, tasks, articles and versions, QC reviews, visuals, social posts,
+Removes: newsroom meetings and owner requests, topics, scanned source items, plans, tasks, articles and versions, QC reviews, visuals, social posts,
 approvals, publication jobs/records, agent runs and feedback, reports, notifications, workflow-execution logs,
 simulated analytics, test cost entries and budget reservations, and rendered files in storage.
 Keeps: users, settings, categories, agents and their instructions, knowledge base, sources, WordPress archive,
@@ -18,7 +18,7 @@ from . import db
 from .config import get_settings
 
 CONTENT_TABLES = [
-    "publications", "publication_jobs", "approvals", "social_posts", "visual_assets", "quality_reviews",
+    "meetings", "owner_requests", "publications", "publication_jobs", "approvals", "social_posts", "visual_assets", "quality_reviews",
     "article_versions", "articles", "tasks", "editorial_plans", "topics", "source_items", "agent_feedback",
     "instruction_proposals", "reports", "budget_reservations", "cost_events", "agent_runs", "notifications",
     "workflow_executions",

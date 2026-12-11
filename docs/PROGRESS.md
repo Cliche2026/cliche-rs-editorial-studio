@@ -56,6 +56,16 @@ On the server, as root in Hostinger's browser terminal (this cloud environment c
 Keys later: `bash /opt/cliche-studio/deploy/studio.sh secret CANVA_CLIENT_ID` (typed hidden, stored only in /opt/cliche-studio/.env, mode 600).
 n8n is private (127.0.0.1:5678); reach it with `ssh -L 5678:localhost:5678 root@201.58.227.93` if needed.
 
+## Redakcija (newsroom view), branch claude/project-thread-kek09o
+Dashboard page `/redakcija`: the 9 agents as a newsroom team around a table (first names, AI-generated portraits of fictional
+people in `web/public/avatars/`, cropped from the owner's Canva image; SVG drawing as fallback). Meeting flow:
+"Počni sastanak" → Luka's nominated topics with scores → owner ticks topics / adds own → tasks for the Writer → live progress
+(who is on what) → presentation slide per article with Odobri / Traži izmene / Odbij (existing approval gate, unchanged).
+Reports at the table are built from DB records only (no AI calls). Side panel: give a single agent a task (Writer: article;
+Editor-in-Chief: instruction that goes into the next daily plan as `owner_instructions`; others: their run-now action).
+Code: `api/app/services/newsroom.py`, `api/app/routers/newsroom.py`, migration 007 (`owner_requests`, `meetings`),
+`web/src/pages/Newsroom.tsx`, tests `test_newsroom*.py`.
+
 ## Demo for the owner
 `python -m app.demo` runs one full editorial day in test mode against a separate database (use `DATABASE_URL=.../studio_demo`):
 trend scan, plan, writing, QC, visuals, social, owner decisions (2 approved, 1 sent back for revision), simulated publishing
