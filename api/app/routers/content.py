@@ -304,8 +304,14 @@ def revision(aid: str, body: CommentBody, user: dict = Depends(require("approve"
 @router.post("/articles/{aid}/regenerate-visuals")
 def regenerate_visuals(aid: str, user: dict = Depends(require("edit_content"))):
     a = db.one("select state::text from articles where id = %s", [aid])
-    if a["state"] not in ("awaiting_approval", "needs_human_decision"):
+    if a["state"] not in ("awaiting_approval", "needs_human_decision", "qc_review", "revision", "social_prep"):
         raise HTTPException(409, "article_not_in_review")
+    if a["state"] in ("qc_review", "revision"):  # text still being checked: new visual only, the text keeps its place
+        try:
+            h.design(aid, trigger="manual", user_id=user["id"], move_state=False)
+        except Exception as e:
+            raise HTTPException(500, str(e)[:300])
+        return {"ok": True}
     db.exec("update articles set state = 'visuals' where id = %s", [aid])
     try:
         h.design(aid, trigger="manual", user_id=user["id"])

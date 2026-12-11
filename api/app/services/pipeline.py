@@ -41,18 +41,31 @@ def _safe(label: str, fn, *a, **kw) -> dict:
     try:
         return {"step": label, "ok": True, "result": fn(*a, **kw)}
     except (AgentUnavailable, budget.BudgetBlocked) as e:
+        # say it once a day, otherwise a limit looks like the Studio silently stopped
+        title = "Agent čeka: " + str(e)[:80]
+        if not db.val("select exists(select 1 from notifications where title = %s and created_at > date_trunc('day', now()))", [title]):
+            db.notify(title, f"{label}: posao čeka dok se limit ne oslobodi (Podešavanja/Agenti ili sutra).", "warning")
         return {"step": label, "ok": False, "skipped": str(e)}
     except Exception as e:  # recorded; one failure never stops the rest of the tick
         db.notify("Greška u proizvodnji", f"{label}: {str(e)[:300]}", "error")
         return {"step": label, "ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
 
 
+def recover_stale() -> None:
+    """Work left half-done by a run that died (restart, deploy, timeout) never blocks the line."""
+    db.exec("""update tasks set status = 'pending', last_error = coalesce(last_error, 'prekinuto, ponovo u redu')
+               where status = 'in_progress' and updated_at < now() - interval '30 minutes'""")
+    db.exec("""update agent_runs set status = 'failed', error = coalesce(error, 'prekinuto (server restart ili tajmaut)'), finished_at = now()
+               where status = 'running' and started_at < now() - interval '30 minutes'""")
+    db.exec("""update budget_reservations set status = 'released', settled_at = now()
+               where status = 'held' and created_at < now() - interval '30 minutes'""")
+
+
 def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """Pending tasks due within 18 h. With `kinds`, an agent's own run: its pending tasks of those kinds, whatever the due time."""
     out = []
     # a task left "in progress" by a run that died (restart, timeout) goes back to the queue after 30 minutes
-    db.exec("""update tasks set status = 'pending', last_error = coalesce(last_error, 'prekinuto, ponovo u redu')
-               where status = 'in_progress' and updated_at < now() - interval '30 minutes'""")
+    recover_stale()
     if kinds:
         where, params = "status = 'pending' and kind = any(%s)", [list(kinds)]
     else:
@@ -86,6 +99,25 @@ def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str,
     return out
 
 
+MAX_STEP_FAILURES = 3
+
+
+def _counted(article_id: str, step: str, r: dict, escalate: bool = True) -> dict:
+    """A step that keeps failing (not a limit) must not loop forever: after 3 errors the text goes to the owner."""
+    if r.get("ok") or r.get("skipped"):
+        if r.get("ok"):
+            db.exec("update articles set meta = meta #- %s where id = %s", [["step_failures", step], article_id])
+        return r
+    n = db.val("""update articles set meta = jsonb_set(meta, '{step_failures}', coalesce(meta->'step_failures', '{}'::jsonb)
+                      || jsonb_build_object(%s::text, coalesce((meta->'step_failures'->>%s)::int, 0) + 1))
+                  where id = %s returning (meta->'step_failures'->>%s)::int""", [step, step, article_id, step])
+    if escalate and n and n >= MAX_STEP_FAILURES:
+        db.exec("""update articles set state = 'needs_human_decision', meta = meta || jsonb_build_object('stuck_reason', %s::text)
+                   where id = %s and state::text = %s""", [f"Korak „{step}“ nije uspeo {n} puta: {r.get('error', '')[:200]}", article_id, step])
+        db.notify("Tekst traži tvoju odluku", f"Korak „{step}“ nije uspeo {n} puta: {r.get('error', '')[:200]}", "warning")
+    return r
+
+
 def _visual_ready(article_id: str) -> bool:
     return bool(db.val("""select exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
                                          and va.active and va.is_primary)
@@ -103,21 +135,24 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
     for a in db.all("select id, state::text, kind from articles where state in ('qc_review','visuals','social_prep') order by updated_at limit %s", [limit]):
         aid = str(a["id"])
         if a["state"] == "qc_review":
-            out.append(_safe(f"qc:{aid}", h.review, aid, execution_id=execution_id))
+            out.append(_counted(aid, "qc_review", _safe(f"qc:{aid}", h.review, aid, execution_id=execution_id)))
         elif a["state"] == "visuals":
             if _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
                 db.exec("update articles set state = 'social_prep' where id = %s and state = 'visuals'", [aid])
                 out.append({"step": f"design:{aid}", "ok": True, "result": "vizual već napravljen"})
             else:
-                out.append(_safe(f"design:{aid}", h.design, aid, execution_id=execution_id))
+                out.append(_counted(aid, "visuals", _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)))
         elif a["state"] == "social_prep":
-            out.append(_safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id))
+            out.append(_counted(aid, "social_prep", _safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id)))
     # owner's rule: once the first draft exists, the designer works in parallel with QC and revisions
     for a in db.all("""select a.id from articles a where a.kind = 'article' and a.state in ('qc_review', 'revision')
+                        and coalesce((a.meta->'step_failures'->>'parallel_visual')::int, 0) < 3
                         and not exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
                                         and va.active and va.is_primary)
                         order by a.updated_at limit 3"""):
-        out.append(_safe(f"design_parallel:{a['id']}", h.design, str(a["id"]), execution_id=execution_id, move_state=False))
+        out.append(_counted(str(a["id"]), "parallel_visual",
+                            _safe(f"design_parallel:{a['id']}", h.design, str(a["id"]), execution_id=execution_id, move_state=False),
+                            escalate=False))
     for a in db.all("select id from articles where state = 'revision' and kind = 'horoscope' limit 3"):
         out.append(_safe(f"horoscope_revision:{a['id']}", h.revise_horoscope, str(a["id"])))
     return out

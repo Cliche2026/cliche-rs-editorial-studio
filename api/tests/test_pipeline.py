@@ -139,3 +139,61 @@ def test_visual_made_in_parallel_with_qc():
     assert db.val("select state::text from articles where id = %s", [aid]) == "revision"   # state untouched
     assert db.val("select count(*) from visual_assets where article_id = %s and active and is_primary", [aid]) == 1
     assert pipeline._visual_ready(aid)
+
+
+def test_owner_decisions_work_at_every_working_stage(owner):
+    """Reject / revision / edit must not hit a missing transition at any stage a text can be in."""
+    from app.services import publishing as pub
+    stages = ["qc_review", "revision", "visuals", "social_prep", "awaiting_approval", "needs_human_decision"]
+    base = db.one("select id from articles where kind = 'article' and state = 'awaiting_approval' limit 1")
+    assert base
+    for st in stages:
+        for action in ("reject", "revision", "edit"):
+            a = db.one("""insert into articles(kind, title, category_id, topic_id, state, is_test)
+                          select kind, title || ' ' || %s, category_id, topic_id, 'writing', true from articles where id = %s returning id""",
+                       [f"{st}-{action}", base["id"]])
+            v = db.one("select * from article_versions where id = (select current_version_id from articles where id = %s)", [base["id"]])
+            db.exec("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description)
+                       values (%s, 0, 'agent', %s, %s, %s, %s, %s)""",
+                    [a["id"], v["headline"], v["body_md"], v["slug"] + "-" + st + action, v["seo_title"], v["meta_description"]])
+            path = {"qc_review": ["qc_review"], "revision": ["qc_review", "revision"], "visuals": ["qc_review", "visuals"],
+                    "social_prep": ["qc_review", "visuals", "social_prep"], "awaiting_approval": ["qc_review", "awaiting_approval"],
+                    "needs_human_decision": ["qc_review", "needs_human_decision"]}[st]
+            for s_ in path:
+                db.exec("update articles set state = %s where id = %s", [s_, a["id"]])
+            aid = str(a["id"])
+            if action == "reject":
+                pub.reject_article(aid, owner, "ne")
+                assert db.val("select state::text from articles where id = %s", [aid]) == "rejected"
+            elif action == "revision":
+                pub.request_revision(aid, owner, "dopuni")
+                assert db.val("select state::text from articles where id = %s", [aid]) == "revision"
+            else:
+                pub.edit_article(aid, owner, {"intro": "Nov uvod."})
+
+
+def test_stale_work_is_recovered():
+    from app.services import pipeline
+    ag = db.one("select id, active_version_id from agents where key = 'designer'")
+    r = db.one("""insert into agent_runs(agent_id, version_id, trigger, status, input, started_at)
+                  values (%s,%s,'manual','running','{}', now() - interval '2 hours') returning id""", [ag["id"], ag["active_version_id"]])
+    res = db.one("""insert into budget_reservations(agent_key, amount_eur, created_at) values ('designer', 1.0, now() - interval '2 hours')
+                    returning id""")
+    pipeline.recover_stale()
+    assert db.val("select status::text from agent_runs where id = %s", [r["id"]]) == "failed"
+    assert db.val("select status from budget_reservations where id = %s", [res["id"]]) == "released"
+
+
+def test_repeatedly_failing_step_goes_to_owner(monkeypatch):
+    from app.services import pipeline
+    a = db.one("select id from articles where kind = 'article' and state = 'awaiting_approval' limit 1")
+    aid = str(a["id"])
+    db.exec("update articles set state = 'qc_review' where id = %s", [aid])
+    def boom(*x, **k):
+        raise RuntimeError("model did not return JSON")
+    monkeypatch.setattr(pipeline.h, "review", boom)
+    monkeypatch.setattr(pipeline.h, "design", lambda *x, **k: {"ok": True})
+    for _ in range(3):
+        pipeline.advance_articles()
+    assert db.val("select state::text from articles where id = %s", [aid]) == "needs_human_decision"
+    assert "qc_review" in db.val("select meta->>'stuck_reason' from articles where id = %s", [aid])
