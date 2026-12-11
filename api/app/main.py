@@ -16,13 +16,21 @@ from .security import media_sig
 from .services import storage
 
 log = logging.getLogger("studio")
-app = FastAPI(title="Cliché Editorial Studio", version="1.0.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
 s = get_settings()
+# the API description is only for development; production does not publish it (review 2)
+app = FastAPI(title="Cliché Editorial Studio", version="1.0.0",
+              docs_url=None if s.is_production else "/api/docs", redoc_url=None,
+              openapi_url=None if s.is_production else "/api/openapi.json")
 if not s.is_production:
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
 
 for r in (auth.router, auth.users, agents.router, agents.runs_router, content.router, admin.router, admin.n8n, newsroom.router):
     app.include_router(r)
+
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; "
+       "font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; "
+       "frame-ancestors 'none'")
 
 
 @app.middleware("http")
@@ -31,6 +39,9 @@ async def security_headers(request, call_next):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "same-origin"
+    # review 2, finding 1: even if some HTML slipped through, the browser runs only the dashboard's own scripts
+    if not request.url.path.startswith("/api/docs"):
+        resp.headers["Content-Security-Policy"] = CSP
     return resp
 
 
@@ -40,6 +51,10 @@ async def unhandled(request, exc):
     msg = str(exc).split("\n")[0][:300]
     if type(exc).__name__ == "RaiseException":       # a database rule refused the action
         return JSONResponse({"detail": msg}, status_code=409)
+    if type(exc).__name__ in ("InvalidTextRepresentation",):  # malformed id in the URL
+        return JSONResponse({"detail": "not_found"}, status_code=404)
+    if s.is_production:  # internal details stay in the server log (`studio.sh errors`), not in the browser
+        return JSONResponse({"detail": "internal_error"}, status_code=500)
     return JSONResponse({"detail": f"{type(exc).__name__}: {msg}"}, status_code=500)
 
 

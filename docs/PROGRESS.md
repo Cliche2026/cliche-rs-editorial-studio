@@ -19,7 +19,7 @@ The whole system runs end to end in **test mode**: 9 operational agents plus 2 r
 | n8n | 8 workflow exports (dispatcher, production, publishing, budget, feedback, archive, manual full day, error handler), HMAC-signed, idempotent | test_n8n_exports.py; signing JS executed in Node against the API (signed call 200, retry = duplicate, tampered = 401) |
 | Deploy | Dockerfile, docker-compose (Postgres+pgvector, API, n8n, Caddy, nightly backups), .env.example, WordPress helper plugin | compose YAML parsed; **image build not run** (no Docker daemon in dev container) |
 
-Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
+Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-12-12), no network needed (feeds are faked in tests). Dashboard: `cd web && npm test` (markdown sanitizing) and `npm run build`.
 
 ## Simulated, not live (needs credentials + owner OK)
 | Integration | Needed from Cliché | Notes |
@@ -45,6 +45,29 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
 3. Staging WordPress test of the helper plugin and first real publish.
 4. Brand fonts/logo. Canva brand templates: done 2026-12-11 (8 templates, autofill tested on the carousel).
 5. Refine agent instructions with the owner's feedback.
+
+## Code review fixes N01–N07 (2026-12-12, migration 010)
+- N01 dashboard markdown goes through DOMPurify allow-list (`web/src/markdown.ts`); test `web/test/markdown.test.mjs`.
+- N02 each paid call reserves its full maximum (output limit + reasoning headroom); a schema repair call needs its own reservation or stops with a reason; an agent's held reservations count against its cap; incomplete / non-JSON answers are still charged. `tests/test_budget_reservation.py`.
+- N03 reconcile has three answers: confirmed published (bound to the media of that container, never simply the newest), confirmed not published (ERROR/EXPIRED → job failed, controlled retry), undecided (IN_PROGRESS/FINISHED → stays unknown, retry blocked).
+- N04 Stories publish every approved frame in order; each frame is recorded in `publication_jobs.progress`, a resumed job skips published frames; partial = failed with "n/m kadrova".
+- N05 horoscope carousel: cover + 6 cards with 2 signs each (Instagram API max 10); text shortened at a word until it fits.
+- N06 rescheduling a pending social job updates job, post and approval in one transaction; started/finished jobs refuse with a message; a time without zone = Belgrade.
+- N07 unknown outcome keeps content in 'publishing'; confirmed success after unknown always ends 'published' (also for old rows left 'failed').
+- Tests: `tests/test_review_publishing.py` (fake Graph API, no network).
+
+## Second code review fixes (2026-12-12, migrations 011, 012)
+- CSP header on every response; dashboard markdown sanitized (N01).
+- WordPress: only a post with exactly our `_cliche_studio_key` is ours; another post under our slug stops publishing; QC check `slug_unique` against `wp_archive` and other Studio articles. Helper plugin: key lookup only for `edit_posts` users.
+- Instagram: after `media_publish` nothing can turn the job into a failure (permalink is best effort).
+- Integration addresses: https + host in `STUDIO_ALLOWED_HOSTS` (.env), checked when saved and when used; settings of a live integration only by the owner (re-stamps authorisation; a new address sends it back to test).
+- Model prices need the `budget` permission (owner). AI image without a price is not generated.
+- Login: 10 failures per account / 30 per IP in 15 min lock for 15 min (429); a 2FA code works once; editors approving need 2FA.
+- Social posts wait (pending, "čeka da članak bude objavljen") until their article is published on the site in the same mode; payload link = the article's real URL; a new slug updates the post link and asks for new approval.
+- Going live on WordPress/Meta cancels jobs scheduled in test mode (content stays approved, owner notified to reschedule).
+- Scheduler window taken under an advisory lock (no double runs); Canva refresh under a lock (single-use token).
+- Production: no /api/docs, 500 without internal text; unknown ids 404; upload max 40 MP checked from the header; feeds only from public addresses (also after redirects).
+- Open, owner's decision: separate DB roles for API and n8n + `N8N_BLOCK_ENV_ACCESS_IN_NODE=true` (finding 9); auto-update policy (finding 10); n8n signature over path + retry (minor).
 
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,

@@ -18,6 +18,22 @@ def _c(check: str, ok: bool, severity: str, message: str) -> dict:
     return {"check": check, "ok": ok, "severity": severity, "message": "OK" if ok and check not in MEASURED else message}
 
 
+def _slug_taken(slug: str, article_id=None) -> str | None:
+    """URL of an existing cliche.rs post (archive) or another Studio article already published with this slug."""
+    if not slug:
+        return None
+    try:
+        from .. import db
+        return db.val("""select url from wp_archive where slug = %s
+                         union all
+                         select 'Studio članak ' || a.id::text from articles a join article_versions v on v.id = a.current_version_id
+                          where v.slug = %s and a.state in ('published', 'publishing', 'scheduled', 'approved')
+                            and a.id is distinct from %s::uuid
+                         limit 1""", [slug, slug, article_id])
+    except Exception:  # no database (pure unit use): the publish-time check on the site still applies
+        return None
+
+
 def run(v: dict, kind: str = "article") -> list[dict]:
     text_all = " ".join(str(v.get(k) or "") for k in ("headline", "subtitle", "intro", "body_md", "seo_title", "meta_description"))
     body = v.get("body_md") or ""
@@ -32,6 +48,9 @@ def run(v: dict, kind: str = "article") -> list[dict]:
     slug = v.get("slug") or ""
     out.append(_c("slug_format", bool(re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", slug)) and len(slug) <= 90, "medium",
                   "Slug mora biti malim slovima, latinica bez dijakritika, reči spojene crticom."))
+    taken = _slug_taken(slug, v.get("article_id"))
+    out.append(_c("slug_unique", not taken, "high",
+                  f"Slug već postoji na cliche.rs ({taken}); izaberite drugi." if taken else "OK"))
     inj = [p for p in INJECTION if p in low]
     out.append(_c("prompt_injection", not inj, "high", f"Sumnjive instrukcije u tekstu: {', '.join(inj)}" if inj else "OK"))
     cb = [p for p in CLICKBAIT if p in low]

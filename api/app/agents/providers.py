@@ -18,9 +18,14 @@ from ..config import get_settings
 
 
 class ProviderError(Exception):
-    def __init__(self, msg: str, retryable: bool = False):
+    def __init__(self, msg: str, retryable: bool = False, input_tokens: int = 0, output_tokens: int = 0,
+                 billed_unknown: bool = False):
         super().__init__(msg)
         self.retryable = retryable
+        # tokens the provider billed although the answer is unusable (incomplete, not JSON)
+        self.input_tokens, self.output_tokens = input_tokens, output_tokens
+        # the request may have been processed but we never saw usage (network error / timeout)
+        self.billed_unknown = billed_unknown
 
 
 @dataclass
@@ -69,13 +74,25 @@ def _is_reasoning_model(model: str) -> bool:
     return m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
+def max_billable_output(provider: str, model: str, max_tokens: int) -> int:
+    """The most output tokens one call can be billed for: exactly what the adapter sends as its limit.
+    The budget reservation uses this, so it always covers the worst case (review finding N02)."""
+    if provider == "openai" and _is_reasoning_model(model):
+        return max_tokens + REASONING_HEADROOM
+    return max_tokens
+
+
 class OpenAIProvider:
     name = "openai"
 
     def __init__(self) -> None:
         self.key = get_settings().secret("OPENAI_API_KEY")
         cfg = db.val("select config from integrations where key = 'openai'") or {}
-        self.base = cfg.get("base_url", "https://api.openai.com/v1")
+        from ..adapters.base import EndpointNotAllowed, check_endpoint
+        try:  # the API key is only ever sent to an allowed host
+            self.base = check_endpoint(cfg.get("base_url", "https://api.openai.com/v1")).rstrip("/")
+        except EndpointNotAllowed as e:
+            raise ProviderError(f"openai: {e}") from e
 
     def _post(self, path: str, body: dict) -> dict:
         try:
@@ -83,7 +100,7 @@ class OpenAIProvider:
             r = httpx.post(f"{self.base}{path}", json=body, timeout=max(get_settings().http_timeout * 5, 300),
                            headers={"Authorization": f"Bearer {self.key}"})
         except httpx.HTTPError as e:
-            raise ProviderError(f"openai network error: {e}", retryable=True) from e
+            raise ProviderError(f"openai network error: {e}", retryable=True, billed_unknown=True) from e
         if r.status_code >= 400:
             try:  # one readable line for the dashboard banner instead of a raw JSON dump
                 msg = r.json()["error"]["message"]
@@ -97,7 +114,7 @@ class OpenAIProvider:
         reasoning = _is_reasoning_model(model)
         body: dict = {"model": model,
                       # reasoning models count their hidden reasoning in max_output_tokens: leave headroom for it
-                      "max_output_tokens": max_tokens + (REASONING_HEADROOM if reasoning else 0),
+                      "max_output_tokens": max_billable_output("openai", model, max_tokens),
                       "input": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                       "text": {"format": {"type": "json_schema", "name": "studio_output", "schema": schema, "strict": False}}}
         if reasoning:
@@ -113,14 +130,19 @@ class OpenAIProvider:
                 raise
             body.pop(bad)
             data = self._post("/responses", body)
-        if data.get("status") == "incomplete":
+        usage = data.get("usage") or {}
+        in_tok, out_tok = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+        if data.get("status") == "incomplete":  # billed even though unusable: carry the usage to the cost record
             raise ProviderError(f"openai incomplete: {(data.get('incomplete_details') or {}).get('reason', 'unknown')}",
-                                retryable=False)
+                                retryable=False, input_tokens=in_tok, output_tokens=out_tok)
         text = data.get("output_text") or "".join(
             c.get("text", "") for o in data.get("output", []) for c in (o.get("content") or []) if c.get("type") in ("output_text", "text"))
-        usage = data.get("usage", {})
-        return Completion(_extract_json(text), text, usage.get("input_tokens", 0), usage.get("output_tokens", 0),
-                          "openai", model, raw={"id": data.get("id")})
+        try:
+            parsed = _extract_json(text)
+        except (ProviderError, ValueError) as e:
+            raise ProviderError(f"openai: model did not return valid JSON ({e})", input_tokens=in_tok,
+                                output_tokens=out_tok) from e
+        return Completion(parsed, text, in_tok, out_tok, "openai", model, raw={"id": data.get("id")})
 
     def image(self, prompt: str, size: str = "1024x1536", model: str = "gpt-image-2", quality: str = "medium") -> bytes:
         data = self._post("/images/generations", {"model": model, "prompt": prompt, "size": size, "quality": quality, "n": 1})
@@ -149,14 +171,15 @@ class AnthropicProvider:
             r = httpx.post("https://api.anthropic.com/v1/messages", json=body, timeout=get_settings().http_timeout * 3,
                            headers={"x-api-key": self.key or "", "anthropic-version": "2023-06-01"})
         except httpx.HTTPError as e:
-            raise ProviderError(f"anthropic network error: {e}", retryable=True) from e
+            raise ProviderError(f"anthropic network error: {e}", retryable=True, billed_unknown=True) from e
         if r.status_code >= 400:
             raise ProviderError(f"anthropic {r.status_code}: {r.text[:500]}", retryable=r.status_code in (429, 500, 529))
         d = r.json()
         block = next((b for b in d.get("content", []) if b.get("type") == "tool_use"), None)
+        u = d.get("usage") or {}
         if not block:
-            raise ProviderError("anthropic returned no structured output")
-        u = d.get("usage", {})
+            raise ProviderError("anthropic returned no structured output", input_tokens=u.get("input_tokens", 0),
+                                output_tokens=u.get("output_tokens", 0))
         return Completion(block["input"], json.dumps(block["input"], ensure_ascii=False), u.get("input_tokens", 0),
                           u.get("output_tokens", 0), "anthropic", model)
 

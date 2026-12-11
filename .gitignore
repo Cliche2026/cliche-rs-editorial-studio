@@ -9,3 +9,4 @@ storage/
 .env.*
 !.env.example
 .pytest_cache/
+web/tsconfig.tsbuildinfo

@@ -103,12 +103,18 @@ def run(action: str, **kw) -> dict:
 
 def dispatch(now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
-    last_s = db.setting("scheduler_last")
-    last = datetime.fromisoformat(last_s) if last_s else now - timedelta(minutes=5)
-    if now - last > timedelta(hours=2):        # after downtime do not replay a whole day of schedules
-        last = now - timedelta(minutes=10)
-    due = scheduler.due_entries(last, now)
-    db.set_setting("scheduler_last", now.isoformat())
+    # read and move the window in one locked transaction: two overlapping calls (n8n + internal scheduler, or a
+    # retried webhook) can never take the same window and run a paid scan twice (review 2, finding 11)
+    with db.tx() as c:
+        c.execute("select pg_advisory_xact_lock(777002)")
+        last_s = db.setting("scheduler_last", None, c)
+        last = datetime.fromisoformat(last_s) if last_s else now - timedelta(minutes=5)
+        if now - last > timedelta(hours=2):        # after downtime do not replay a whole day of schedules
+            last = now - timedelta(minutes=10)
+        if now <= last:
+            return {"window": [last.isoformat(), now.isoformat()], "ran": []}
+        due = scheduler.due_entries(last, now)
+        db.set_setting("scheduler_last", now.isoformat(), conn=c)
     results = []
     for d in due:
         action = SCHEDULE_TASKS.get((d["agent"], d["task"]))

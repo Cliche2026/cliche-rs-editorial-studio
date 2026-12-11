@@ -21,6 +21,21 @@ class PublishResult:
     response: dict = field(default_factory=dict)
 
 
+class EndpointNotAllowed(Exception):
+    pass
+
+
+def check_endpoint(url: str) -> str:
+    """Integration URLs carry passwords and API keys: https only, host on the server's allow-list
+    (STUDIO_ALLOWED_HOSTS in .env). Review 2, finding 4."""
+    from urllib.parse import urlsplit
+    u = urlsplit(url or "")
+    host = (u.hostname or "").lower()
+    if u.scheme != "https" or not host or u.username or u.password or host not in get_settings().allowed_hosts:
+        raise EndpointNotAllowed(f"adresa {url!r} nije dozvoljena (samo https i hostovi iz STUDIO_ALLOWED_HOSTS na serveru)")
+    return url
+
+
 def integration(key: str) -> dict:
     r = db.one("select * from integrations where key = %s", [key])
     if not r:

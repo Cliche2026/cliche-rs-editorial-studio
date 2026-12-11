@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { marked } from "marked";
+import { renderMarkdown } from "../markdown";
 import { api, patch, post } from "../api";
 import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
@@ -65,7 +65,7 @@ export function ApprovalDetail() {
             <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
             {v.subtitle && <p className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3">{v.subtitle}</p>}
             {v.intro && <p className="mt-5 text-lg font-medium leading-relaxed">{v.intro}</p>}
-            <div className="prose-cliche mt-4" dangerouslySetInnerHTML={{ __html: marked.parse(v.body_md || "", { async: false }) as string }} />
+            <div className="prose-cliche mt-4" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.body_md) }} />
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}</div>}
@@ -147,7 +147,7 @@ export function ApprovalDetail() {
       {editing && <EditModal v={v} id={id!} onClose={() => { setEditing(false); refresh(); }} />}
       <Modal open={!!viewVersion} onClose={() => setViewVersion(null)} title={`Verzija ${viewVersion?.version_no}`} wide>
         {viewVersion && <div><h2 className="text-2xl">{viewVersion.headline}</h2><p className="serif text-lg">{viewVersion.subtitle}</p>
-          <div className="prose-cliche" dangerouslySetInnerHTML={{ __html: marked.parse(viewVersion.body_md || "", { async: false }) as string }} /></div>}
+          <div className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(viewVersion.body_md) }} /></div>}
       </Modal>
     </Page>
   );

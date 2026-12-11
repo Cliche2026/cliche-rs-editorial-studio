@@ -1,6 +1,7 @@
 """Human approval actions and publication job processing.
 The database enforces the rules (approval hash, transitions, gate); this module is the friendly front door."""
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
@@ -16,13 +17,30 @@ class ApprovalError(Exception):
     pass
 
 
+class NotFound(ApprovalError):
+    pass
+
+
+LOCAL_TZ = ZoneInfo("Europe/Belgrade")
+
+
+def _aware(when: datetime | None) -> datetime | None:
+    """A time without a zone is the newsroom's local time (Belgrade), never silently UTC."""
+    if when is not None and when.tzinfo is None:
+        return when.replace(tzinfo=LOCAL_TZ)
+    return when
+
+
 def _mode(channel: str) -> str:
     return "live" if is_live("wordpress" if channel == "website" else "meta") else "simulated"
 
 
 def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None) -> dict:
+    scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
+        if not a:
+            raise NotFound("Tekst ne postoji.")
         if a["state"] != "awaiting_approval":
             raise ApprovalError(f"Tekst nije u stanju za odobrenje (trenutno: {a['state']}).")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
@@ -39,6 +57,7 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
 
 
 def schedule_article(article_id: str, user: dict, when: datetime) -> dict:
+    when = _aware(when)
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
         ap = c.execute("""select * from approvals where article_id = %s and channel = 'website' and valid and decision = 'approved'
@@ -63,6 +82,35 @@ def schedule_article(article_id: str, user: dict, when: datetime) -> dict:
             c.execute("update articles set scheduled_for = %s where id = %s", [when, article_id])
         db.audit("user", str(user["id"]), "article.scheduled", "article", article_id, {"when": when.isoformat(), "mode": mode}, c)
     return {"job_id": str(j["id"]), "mode": mode, "state": "pending"}
+
+
+def cancel_test_jobs_on_go_live(integration_key: str, user: dict) -> int:
+    """Review 2, finding 8: jobs scheduled while a channel was in test mode stay simulated forever. When the channel
+    goes live they are cancelled (never silently turned live), the content goes back to 'approved' and the owner is
+    told to schedule it again."""
+    channels = ["website"] if integration_key == "wordpress" else \
+        ["instagram_feed", "instagram_carousel", "instagram_story", "facebook"] if integration_key == "meta" else []
+    if not channels:
+        return 0
+    with db.tx() as c:
+        jobs = c.execute("""update publication_jobs set state = 'cancelled',
+                              last_error = 'otkazano: zakazano u test režimu, kanal je prebačen uživo — zakažite ponovo'
+                            where state = 'pending' and mode = 'simulated' and channel::text = any(%s)
+                            returning id, content_type, article_id, social_post_id""", [channels]).fetchall()
+        for j in jobs:
+            if j["content_type"] == "article":
+                c.execute("update articles set state = 'approved', scheduled_for = null where id = %s and state = 'scheduled'",
+                          [j["article_id"]])
+            else:
+                c.execute("update social_posts set state = 'approved', scheduled_for = null where id = %s and state = 'scheduled'",
+                          [j["social_post_id"]])
+        if jobs:
+            db.audit("user", str(user["id"]), "publish.test_jobs_cancelled_on_go_live", "integration", integration_key,
+                     {"jobs": [str(j["id"]) for j in jobs]}, c)
+            c.execute("""insert into notifications(level, title, body, link) values ('warning', %s, %s, '/approvals')""",
+                      [f"Otkazano {len(jobs)} test objava", "Bile su zakazane dok je kanal bio u test režimu. "
+                       "Sadržaj je i dalje odobren; zakažite ga ponovo da bi izašao uživo."])
+    return len(jobs)
 
 
 def unschedule_article(article_id: str, user: dict) -> None:
@@ -140,8 +188,11 @@ def edit_article(article_id: str, user: dict, changes: dict, note: str = "") -> 
 
 
 def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = None, comment: str = "") -> dict:
+    scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         s = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()
+        if not s:
+            raise NotFound("Objava ne postoji.")
         if s["state"] not in ("awaiting_approval", "draft"):
             raise ApprovalError(f"Objava nije u stanju za odobrenje ({s['state']}).")
         h = c.execute("select social_post_hash(%s) h", [post_id]).fetchone()["h"]
@@ -157,7 +208,18 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
     return out
 
 
+RESCHEDULE_REFUSED = {
+    "claimed": "Objava je upravo pokrenuta; termin više nije moguće promeniti.",
+    "submitted": "Objava je poslata na kanal; termin više nije moguće promeniti.",
+    "unknown": "Ishod objave se proverava; termin nije moguće promeniti dok se ne potvrdi.",
+    "succeeded": "Objava je već objavljena; termin nije moguće promeniti.",
+    "failed": "Objava nije uspela; pokrenite je ponovo umesto promene termina.",
+    "cancelled": "Ova objava je otkazana; odobrite je ponovo.",
+}
+
+
 def schedule_social(post_id: str, user: dict, when: datetime) -> dict:
+    when = _aware(when)
     with db.tx() as c:
         s = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()
         ap = c.execute("""select * from approvals where social_post_id = %s and valid and decision = 'approved' and social_version_no = %s
@@ -166,9 +228,17 @@ def schedule_social(post_id: str, user: dict, when: datetime) -> dict:
             raise ApprovalError("Nema važećeg odobrenja za ovu verziju objave.")
         mode = _mode(s["channel"])
         key = f"{s['channel']}:{post_id}:{ap['id']}:{mode}"
-        ex = c.execute("select * from publication_jobs where idempotency_key = %s", [key]).fetchone()
+        ex = c.execute("select * from publication_jobs where idempotency_key = %s for update", [key]).fetchone()
         if ex:
-            return {"job_id": str(ex["id"]), "mode": ex["mode"], "state": ex["state"]}
+            # same approval = same job (no duplicates); only a job that has not started may get a new time
+            if ex["state"] != "pending" or s["state"] not in ("approved", "scheduled"):
+                raise ApprovalError(RESCHEDULE_REFUSED.get(str(ex["state"]), "Termin ove objave više nije moguće promeniti."))
+            c.execute("update publication_jobs set scheduled_for = %s where id = %s", [when, ex["id"]])
+            c.execute("update social_posts set state = 'scheduled', scheduled_for = %s where id = %s", [when, post_id])
+            c.execute("update approvals set scheduled_for = %s where id = %s", [when, ap["id"]])
+            db.audit("user", str(user["id"]), "social.rescheduled", "social_post", post_id,
+                     {"from": ex["scheduled_for"].isoformat(), "to": when.isoformat()}, c)
+            return {"job_id": str(ex["id"]), "mode": ex["mode"], "state": "pending", "scheduled_for": when.isoformat()}
         j = c.execute("""insert into publication_jobs(channel, content_type, social_post_id, approval_id, content_key, idempotency_key,
                          mode, scheduled_for, created_by, article_id) values (%s,'social_post',%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                       [s["channel"], post_id, ap["id"], post_id, key, mode, when, user["id"], s["article_id"]]).fetchone()
@@ -236,18 +306,31 @@ def process_due(limit: int = 20, worker: str = "api") -> list[dict]:
 
 
 def reconcile_job(job_id: str, user: dict) -> dict:
-    """For jobs whose outcome is unknown: ask the channel whether the content exists, then record the truth."""
+    """For jobs whose outcome is unknown: ask the channel whether the content exists, then record the truth.
+    Three answers: confirmed published (recorded once), confirmed not published (job 'failed', a controlled retry
+    is possible) or still undecided (job stays 'unknown', retry stays blocked, check again later)."""
     job = db.one("select * from publication_jobs where id = %s", [job_id])
     if job["state"] != "unknown":
         raise ApprovalError("Provera se radi samo za objave sa nepoznatim ishodom.")
-    found = _adapter(job["channel"]).reconcile(job)
+    found = None
+    try:
+        found = _adapter(job["channel"]).reconcile(job)
+    except DefiniteFailure as e:
+        db.exec("select resolve_unknown_publication_job(%s, %s)", [job_id, f"provereno: nije objavljeno — {e}"[:500]])
+        result = {"found": False, "pending": False, "error": str(e)}
+    except UnknownOutcome as e:
+        result = {"found": False, "pending": True, "error": str(e)}
+    else:
+        result = {}
     if found:
         db.exec("select complete_publication_job(%s, %s, %s, %s)", [job_id, found.external_id, found.url, Jsonb(found.response)])
-        result = {"found": True, "url": found.url}
-    else:
-        with db.tx() as c:
-            c.execute("update publication_jobs set state = 'failed', last_error = 'provereno: nije objavljeno' where id = %s", [job_id])
-        result = {"found": False}
+        result = {"found": True, "pending": False, "url": found.url}
+    elif not result:
+        result = {"found": False, "pending": True}
+    if result.get("pending"):
+        db.exec("update publication_jobs set last_error = %s where id = %s and state = 'unknown'",
+                ["provera: kanal još obrađuje objavu; proverite ponovo kasnije" + (f" ({result['error']})" if result.get("error") else ""),
+                 job_id])
     db.audit("user", str(user["id"]), "publish.reconciled", "publication_job", job_id, result)
     return result
 

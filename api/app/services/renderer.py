@@ -100,8 +100,9 @@ def _cover(photo: Image.Image, w: int, h: int) -> Image.Image:
     return photo.crop((left, top, left + w, top + h))
 
 
-def render(template: dict, content: dict, photo: bytes | None = None) -> bytes:
-    """content: kicker, title, body, palette, page, total, sign, label"""
+def render(template: dict, content: dict, photo: bytes | None = None, report: dict | None = None) -> bytes:
+    """content: kicker, title, body, palette, page, total, sign, label. Body paragraphs are split on blank lines.
+    report (optional dict) gets overflow=True when some text did not fit the text area."""
     W, H = template["width"], template["height"]
     L = template.get("layout") or {}
     pal = PALETTES.get(content.get("palette") or "ivory", PALETTES["ivory"])
@@ -125,6 +126,8 @@ def render(template: dict, content: dict, photo: bytes | None = None) -> bytes:
         nonlocal y
         for ln in _wrap(d, text, f, tw):
             if y + f.size > y1:
+                if report is not None:
+                    report["overflow"] = True
                 return
             x = x0 + (tw - d.textlength(ln, font=f)) / 2 if center else x0
             d.text((x, y), ln, font=f, fill=fill)
@@ -142,7 +145,11 @@ def render(template: dict, content: dict, photo: bytes | None = None) -> bytes:
         line(content["title"], font("serif", int(H * L.get("title_size", 0.06))), _hex(pal["fg"]), 1.15)
     if content.get("body"):
         y += int(H * 0.02)
-        line(content["body"], font("sans", int(H * L.get("body_size", 0.032))), _hex(pal["muted"]), 1.45)
+        bf = font("sans", int(H * L.get("body_size", 0.032)))
+        for i, para in enumerate(p for p in content["body"].split("\n\n") if p.strip()):
+            if i:
+                y += int(bf.size * 0.8)
+            line(para, bf, _hex(pal["muted"]), 1.45)
 
     if L.get("logo", True):
         lf = font("serif", int(min(W, H) * 0.035))

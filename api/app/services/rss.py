@@ -1,8 +1,11 @@
 """RSS monitoring for the Trend agent. Stores only headline, short summary, link and date (never full articles)."""
 import hashlib
 import html
+import ipaddress
 import re
+import socket
 from datetime import datetime, timezone
+from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import httpx
@@ -18,10 +21,41 @@ def _clean(s: str, n: int = 400) -> str:
     return re.sub(r"\s+", " ", s).strip()[:n]
 
 
+class UnsafeUrl(Exception):
+    pass
+
+
+def check_public_url(url: str) -> None:
+    """Feeds may only come from public internet hosts: never the server itself or the private network
+    (n8n, the database, the cloud metadata address). Checked for the URL and for every redirect (review 2)."""
+    u = urlsplit(url)
+    if u.scheme not in ("https", "http") or not u.hostname or u.username or u.password:
+        raise UnsafeUrl(f"nedozvoljena adresa: {url}")
+    try:
+        infos = socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        raise UnsafeUrl(f"adresa {u.hostname} ne postoji: {e}") from e
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global or ip.is_multicast:
+            raise UnsafeUrl(f"adresa {u.hostname} vodi u privatnu mrežu ({ip})")
+
+
+def _http_get(url: str, max_redirects: int = 5) -> httpx.Response:
+    for _ in range(max_redirects + 1):
+        check_public_url(url)
+        r = httpx.get(url, timeout=get_settings().http_timeout / 2, follow_redirects=False,
+                      headers={"User-Agent": UA, "Accept": "application/rss+xml, application/xml, text/xml, */*"})
+        if r.is_redirect and r.headers.get("location"):
+            url = urljoin(url, r.headers["location"])
+            continue
+        return r
+    raise UnsafeUrl("previše preusmeravanja")
+
+
 def fetch_source(src: dict) -> dict:
     try:
-        r = httpx.get(src["url"], timeout=get_settings().http_timeout / 2, follow_redirects=True,
-                      headers={"User-Agent": UA, "Accept": "application/rss+xml, application/xml, text/xml, */*"})
+        r = _http_get(src["url"])
         r.raise_for_status()
         feed = feedparser.parse(r.content)
     except Exception as e:  # network or parse error: recorded, never fatal

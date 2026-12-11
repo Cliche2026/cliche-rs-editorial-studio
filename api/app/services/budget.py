@@ -50,6 +50,11 @@ def agent_month_spend(agent_key: str, conn=None) -> float:
                            and created_at >= date_trunc('month', now())""", [agent_key], conn) or 0)
 
 
+def agent_held(agent_key: str, conn=None) -> float:
+    return float(db.val("select coalesce(sum(amount_eur),0) from budget_reservations where agent_key = %s and status = 'held'",
+                        [agent_key], conn) or 0)
+
+
 def runs_today(agent_id: str, conn=None) -> int:
     """Jobs done today: a task counts once however many attempts it took; discarded work does not count."""
     return db.val("""select count(distinct coalesce(task_id, id)) from agent_runs
@@ -73,7 +78,8 @@ def reserve(agent: dict, amount_eur: float, task_kind: str | None, priority: int
         if st["level"] == "critical" and task_kind not in ESSENTIAL_TASKS and priority > 1:
             raise BudgetBlocked("Budžet je na kritičnom nivou: rade se samo horoskop, prioritetne stavke plana i objave")
         cap = float(agent.get("monthly_budget_eur") or 0)
-        if cap > 0 and agent_month_spend(agent["key"], c) + amount_eur > cap:
+        # the agent's own reservations still held count against its cap, so parallel runs cannot overshoot it
+        if cap > 0 and agent_month_spend(agent["key"], c) + agent_held(agent["key"], c) + amount_eur > cap:
             raise BudgetBlocked(f"Agent je dostigao svoj mesečni budžet ({cap:.2f} EUR)")
         r = c.execute("""insert into budget_reservations(run_id, agent_key, amount_eur) values (%s,%s,%s) returning id""",
                       [run_id, agent["key"], amount_eur]).fetchone()
