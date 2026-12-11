@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import db
 from .config import get_settings
-from .routers import admin, agents, auth, content
+from .routers import admin, agents, auth, content, newsroom
 from .security import media_sig
 from .services import storage
 
@@ -21,7 +21,7 @@ s = get_settings()
 if not s.is_production:
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
 
-for r in (auth.router, auth.users, agents.router, agents.runs_router, content.router, admin.router, admin.n8n):
+for r in (auth.router, auth.users, agents.router, agents.runs_router, content.router, admin.router, admin.n8n, newsroom.router):
     app.include_router(r)
 
 
