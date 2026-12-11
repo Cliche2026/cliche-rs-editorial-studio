@@ -2,7 +2,8 @@
 
 Checked 2026-12-10 on canva.dev: Autofill and brand templates are available on Canva Pro, Teams and Enterprise
 (the account needs MFA). Flow used here:
-  brand template (made once in Canva by the owner, with data fields such as TITLE, KICKER, IMAGE)
+  brand template (in the owner's Canva folder "Cliché Studio šabloni"; IDs in seed.CANVA_BRAND_TEMPLATES;
+  data fields KICKER, TITLE, IMAGE and, on text-heavy formats, BODY)
   -> POST /autofills (fills the fields)  -> POST /exports (PNG)  -> download and store as a visual asset.
 Images are uploaded first with POST /asset-uploads. Capabilities are read from GET /users/me/capabilities.
 OAuth uses authorization code + PKCE; refresh tokens rotate on every use, so the newest one is written to the
@@ -149,8 +150,11 @@ def autofill_and_export(brand_template_id: str, fields: dict, title: str, image:
                         width: int | None = None, height: int | None = None, *, agent: str) -> bytes:
     """fields: {DATA_FIELD_NAME: text}. If the template has an image field named IMAGE, `image` fills it."""
     _require_agent(agent)
-    data = {k: {"type": "text", "text": v} for k, v in fields.items() if v}
-    if image is not None:
+    # Send only the fields this template has: Canva rejects unknown data fields (e.g. BODY on a title-only layout).
+    available = template_fields(brand_template_id, agent=agent)
+    data = {k: {"type": "text", "text": v} for k, v in fields.items()
+            if v and (not available or available.get(k, {}).get("type") == "text")}
+    if image is not None and (not available or "IMAGE" in available):
         data["IMAGE"] = {"type": "image", "asset_id": upload_asset(f"{title[:40]}.png", image, agent=agent)}
     job = _req("POST", "/autofills", json={"brand_template_id": brand_template_id, "title": title[:250], "data": data})["job"]
     done = _poll(f"/autofills/{job['id']}")

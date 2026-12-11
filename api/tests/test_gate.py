@@ -190,3 +190,42 @@ def test_canva_only_for_designer_agent():
             canva.autofill_and_export("tpl", {"TITLE": "x"}, "x", agent=agent)
         with _pt.raises(canva.CanvaNotAllowed):
             canva.upload_asset("x.png", b"x", agent=agent)
+
+
+def test_canva_autofill_sends_only_template_fields(monkeypatch):
+    """Canva rejects unknown data fields, so the Designer only sends what the brand template defines."""
+    from app.adapters import canva
+    calls = []
+
+    def fake_req(method, path, **kw):
+        calls.append((method, path, kw))
+        if path.endswith("/dataset"):
+            return {"dataset": {"TITLE": {"type": "text"}, "KICKER": {"type": "text"}}}
+        if path == "/autofills":
+            return {"job": {"id": "a1"}}
+        if path == "/exports":
+            return {"job": {"id": "e1"}}
+        return {}
+
+    def fake_poll(path, key="job", tries=30):
+        return {"result": {"design": {"id": "D1"}}} if "autofills" in path else {"urls": ["https://x/img.png"]}
+
+    class R:
+        content = b"png"
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(canva, "_req", fake_req)
+    monkeypatch.setattr(canva, "_poll", fake_poll)
+    monkeypatch.setattr(canva.httpx, "get", lambda *a, **k: R())
+    out = canva.autofill_and_export("EAHdaKUXIFs", {"TITLE": "Naslov", "KICKER": "MODA", "BODY": "tekst"}, "t",
+                                    image=b"img", agent="designer")
+    assert out == b"png"
+    sent = next(kw["json"]["data"] for m, p, kw in calls if p == "/autofills")
+    assert set(sent) == {"TITLE", "KICKER"}  # no BODY, no IMAGE upload: the template has neither
+    assert not any(p == "/asset-uploads" for _, p, _ in calls)
+
+
+def test_seed_maps_every_template_to_a_canva_brand_template():
+    from app import seed
+    assert set(seed.CANVA_BRAND_TEMPLATES) == {key for key, *_ in seed.TEMPLATES}
