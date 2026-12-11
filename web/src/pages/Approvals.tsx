@@ -78,7 +78,8 @@ export function ApprovalDetail() {
               <dt className="text-[var(--color-muted)]">Ugao za mreže</dt><dd>{v.social_angle}</dd>
               {data.topic && <><dt className="text-[var(--color-muted)]">Tema</dt><dd>{data.topic.headline} — {data.topic.angle}</dd></>}
               {art.meta?.reel_concept && <><dt className="text-[var(--color-muted)]">Ideja za Reel</dt><dd>{art.meta.reel_concept}</dd></>}
-              {art.meta?.stuck_reason && <><dt className="text-[var(--color-err)]">Zašto čeka tebe</dt><dd className="text-[var(--color-err)]">{art.meta.stuck_reason}</dd></>}
+              {art.meta?.stuck_reason && <><dt className="text-[var(--color-err)]">Nije urađeno</dt><dd className="text-[var(--color-err)]">{art.meta.stuck_reason}</dd></>}
+              {art.meta?.qc_warning && <><dt className="text-[var(--color-err)]">Upozorenje kontrole</dt><dd className="text-[var(--color-err)]">{art.meta.qc_warning}</dd></>}
               {art.meta?.qc_note && <><dt className="text-[var(--color-warn)]">Napomena kontrole</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_note}</dd></>}
             </dl>
           </Card>}

@@ -112,9 +112,14 @@ def _counted(article_id: str, step: str, r: dict, escalate: bool = True) -> dict
                       || jsonb_build_object(%s::text, coalesce((meta->'step_failures'->>%s)::int, 0) + 1))
                   where id = %s returning (meta->'step_failures'->>%s)::int""", [step, step, article_id, step])
     if escalate and n and n >= MAX_STEP_FAILURES:
-        db.exec("""update articles set state = 'needs_human_decision', meta = meta || jsonb_build_object('stuck_reason', %s::text)
-                   where id = %s and state::text = %s""", [f"Korak „{step}“ nije uspeo {n} puta: {r.get('error', '')[:200]}", article_id, step])
-        db.notify("Tekst traži tvoju odluku", f"Korak „{step}“ nije uspeo {n} puta: {r.get('error', '')[:200]}", "warning")
+        # owner's rule: no decision mid-way — skip the broken step, finish the package, explain it in the package
+        nxt = {"qc_review": "visuals", "visuals": "social_prep", "social_prep": "awaiting_approval"}[step]
+        what = {"qc_review": "Kontrola kvaliteta", "visuals": "Vizual", "social_prep": "Objave za mreže"}[step]
+        db.exec("""update articles set state = %s, meta = meta || jsonb_build_object('stuck_reason', %s::text)
+                   where id = %s and state::text = %s""",
+                [nxt, f"{what} nije urađen ni posle {n} pokušaja ({r.get('error', '')[:160]}). Paket je završen bez toga.", article_id, step])
+        if nxt == "awaiting_approval":
+            h.notify_when_all_ready()
     return r
 
 

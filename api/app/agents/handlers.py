@@ -183,6 +183,19 @@ def ensure_horoscope_task(day: date, period: str = "daily") -> str | None:
 
 
 # ======================================================================== 03 Writer
+def notify_when_all_ready() -> None:
+    """Owner's rule: one message when every chosen topic is a finished package (text, visuals, social, time), not piece by piece."""
+    busy = db.val("""select (select count(*) from articles where kind = 'article' and state in ('writing','qc_review','revision','visuals','social_prep'))
+                          + (select count(*) from tasks where kind in ('article','revision') and status in ('pending','in_progress')
+                             and (due_at is null or due_at <= now() + interval '18 hours'))""")
+    if busy:
+        return
+    n = db.val("select count(*) from articles where state = 'awaiting_approval'")
+    if n and not db.val("select exists(select 1 from notifications where title = 'Sve je spremno za pregled' and created_at > now() - interval '30 minutes')"):
+        notify.send("Sve je spremno za pregled", f"{n} paket(a): tekst, vizuali, objave za mreže i predlog vremena. Otvori Redakciju ili Odobravanje.",
+                    "info", "/approvals")
+
+
 def internal_link_candidates(text: str, category: str | None, limit: int = 8) -> list[dict]:
     """Real cliche.rs posts (public archive) related by title, topped up with recent posts of the same category."""
     ensure_archive()
@@ -409,10 +422,12 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                            + (o.get("summary") or "")}), article_id])
             nxt = "visuals"
         else:
-            c.execute("update articles set state = 'needs_human_decision' where id = %s", [article_id])
-            nxt = "needs_human_decision"
-    if nxt == "needs_human_decision":
-        notify.send("Tekst traži tvoju odluku", f"„{a['title']}“: kontrola kvaliteta ({rec}).", "warning", f"/approvals/{article_id}")
+            # owner's rule (2026-12-11): no decisions mid-way. Even a "reject" or a blocking check after the revisions
+            # goes on into the full package, with a clear warning; the owner decides once, on the finished package.
+            why = "; ".join(d["message"] for d in det if not d["ok"] and d["severity"] == "high") or (o.get("summary") or "")
+            c.execute("update articles set state = 'visuals', meta = meta || %s where id = %s",
+                      [_j({"qc_warning": f"Kontrola kvaliteta ne preporučuje objavu ({rec}): {why}"}), article_id])
+            nxt = "visuals"
     return {"run_id": res.run_id, "recommendation": rec, "next": nxt}
 
 
@@ -589,8 +604,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
     db.exec("update articles set state = 'awaiting_approval', meta = meta || %s where id = %s",
             [{"reel_concept": o.get("reel_concept", "")}, article_id])
-    notify.send("Novo za odobrenje", f"„{v['headline']}“ i {len(created)} objava za mreže čekaju tvoje odobrenje.", "info",
-                f"/approvals/{article_id}")
+    notify_when_all_ready()
     return {"run_id": res.run_id, "social_posts": created}
 
 

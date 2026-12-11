@@ -195,5 +195,6 @@ def test_repeatedly_failing_step_goes_to_owner(monkeypatch):
     monkeypatch.setattr(pipeline.h, "design", lambda *x, **k: {"ok": True})
     for _ in range(3):
         pipeline.advance_articles()
-    assert db.val("select state::text from articles where id = %s", [aid]) == "needs_human_decision"
-    assert "qc_review" in db.val("select meta->>'stuck_reason' from articles where id = %s", [aid])
+    # no mid-way decision: QC is skipped, the package is finished and says why
+    assert db.val("select state::text from articles where id = %s", [aid]) != "needs_human_decision"
+    assert "Kontrola kvaliteta" in db.val("select meta->>'stuck_reason' from articles where id = %s", [aid])
