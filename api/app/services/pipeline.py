@@ -5,7 +5,36 @@ from datetime import date, timedelta
 from .. import db
 from ..agents import handlers as h
 from ..agents.runtime import AgentUnavailable
+import contextlib
+import contextvars
+
 from . import budget, publishing
+
+_holding = contextvars.ContextVar("production_lock", default=False)
+
+
+@contextlib.contextmanager
+def production_lock():
+    """Only one production run at a time: the dashboard button and n8n's schedule otherwise race on the same articles.
+    Re-entrant within one run. Yields False when another run is busy (the caller then does nothing)."""
+    if _holding.get():
+        yield True
+        return
+    with db.pool().connection() as conn:
+        conn.autocommit = True  # session-level lock without holding a transaction open for the whole run
+        try:
+            got = conn.execute("select pg_try_advisory_lock(777001) as ok").fetchone()["ok"]
+            if not got:
+                yield False
+                return
+            tok = _holding.set(True)
+            try:
+                yield True
+            finally:
+                _holding.reset(tok)
+                conn.execute("select pg_advisory_unlock(777001)")
+        finally:
+            conn.autocommit = False
 
 
 def _safe(label: str, fn, *a, **kw) -> dict:
@@ -58,6 +87,11 @@ def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str,
 
 
 def advance_articles(limit: int = 10, execution_id: str | None = None) -> list[dict]:
+    with production_lock() as ok:
+        return _advance(limit, execution_id) if ok else []
+
+
+def _advance(limit: int, execution_id: str | None) -> list[dict]:
     out = []
     for a in db.all("select id, state::text, kind from articles where state in ('qc_review','visuals','social_prep') order by updated_at limit %s", [limit]):
         aid = str(a["id"])
@@ -74,6 +108,13 @@ def advance_articles(limit: int = 10, execution_id: str | None = None) -> list[d
 
 def tick(rounds: int = 4, execution_id: str | None = None) -> dict:
     """Run pending tasks, then advance articles several steps (QC -> visuals -> social), then due publications."""
+    with production_lock() as ok:
+        if not ok:
+            return {"busy": "proizvodnja već radi"}
+        return _tick(rounds, execution_id)
+
+
+def _tick(rounds: int, execution_id: str | None) -> dict:
     log = {"tasks": run_tasks(execution_id=execution_id), "advance": []}
     for _ in range(rounds):
         step = advance_articles(execution_id=execution_id)

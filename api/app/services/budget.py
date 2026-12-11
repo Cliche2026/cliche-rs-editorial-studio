@@ -51,10 +51,12 @@ def agent_month_spend(agent_key: str, conn=None) -> float:
 
 
 def runs_today(agent_id: str, conn=None) -> int:
-    return db.val("""select count(*) from agent_runs where agent_id = %s and trigger not in ('test','compare')
-                     and created_at >= date_trunc('day', now()) and (status::text = 'running' or (status::text = 'succeeded'
-                       -- work that was thrown away (its task failed afterwards) does not use up the day's limit
-                       and (task_id is null or not exists (select 1 from tasks t where t.id = task_id and t.status in ('failed', 'pending')))))""", [agent_id], conn)
+    """Jobs done today: a task counts once however many attempts it took; discarded work does not count."""
+    return db.val("""select count(distinct coalesce(task_id, id)) from agent_runs
+                     where agent_id = %s and trigger not in ('test','compare') and created_at >= date_trunc('day', now())
+                       and (status::text = 'running' or (status::text = 'succeeded'
+                       and (task_id is null or not exists (select 1 from tasks t where t.id = task_id and t.status in ('failed', 'pending')))))""",
+                  [agent_id], conn)
 
 
 def reserve(agent: dict, amount_eur: float, task_kind: str | None, priority: int, run_id: str | None) -> str | None:

@@ -259,6 +259,14 @@ def _j(x):
 PERIOD_SR = {"daily": "Dnevni", "weekly": "Nedeljni", "monthly": "Mesečni", "yearly": "Godišnji", "love": "Ljubavni"}
 
 
+def _horoscope_body(o: dict, signs: list[dict]) -> str:
+    names = {s["key"]: s["name_sr"] for s in signs}
+    return (o.get("astro_context") or "") + "\n\n" + "\n\n".join(
+        f"## {names[k]}\n\n**Opšte:** {v['general']}\n\n**Ljubav:** {v['love']}\n\n**Posao:** {v['career']}\n\n"
+        f"**Blagostanje:** {v['wellbeing']}\n\n*{v['inspiration']}*" for k, v in o["signs"].items() if k in names) + \
+        f"\n\n---\n\n*{o['disclaimer']}*"
+
+
 def produce_horoscope(period: str, day: date, *, task_id: str | None = None, trigger: str = "workflow",
                       user_id: str | None = None, force: bool = False, is_test: bool = False,
                       execution_id: str | None = None) -> dict:
@@ -281,11 +289,7 @@ def produce_horoscope(period: str, day: date, *, task_id: str | None = None, tri
     if is_test:
         return {"run_id": res.run_id, "preview": res.output}
     o = res.output
-    names = {s["key"]: s["name_sr"] for s in signs}
-    body = (o.get("astro_context") or "") + "\n\n" + "\n\n".join(
-        f"## {names[k]}\n\n**Opšte:** {v['general']}\n\n**Ljubav:** {v['love']}\n\n**Posao:** {v['career']}\n\n"
-        f"**Blagostanje:** {v['wellbeing']}\n\n*{v['inspiration']}*" for k, v in o["signs"].items() if k in names) + \
-        f"\n\n---\n\n*{o['disclaimer']}*"
+    body = _horoscope_body(o, signs)
     cat = db.one("select id from categories where slug = 'horoskop'")
     with db.tx() as c:
         a = c.execute("""insert into articles(kind, title, category_id, task_id, state, is_test)
@@ -364,14 +368,18 @@ def revise_horoscope(article_id: str) -> dict:
     day = date.fromisoformat(a["extra"]["date"])
     res = produce_horoscope(a["extra"]["period"], day, force=True, is_test=True)
     o = res["preview"]
+    signs = db.all("select key, name_sr from zodiac_signs order by ord")
     with db.tx() as c:
-        c.execute("update articles set state = 'writing' where id = %s", [article_id])
+        # only from 'revision': another production run may already have handled this article
+        if not c.execute("update articles set state = 'writing' where id = %s and state = 'revision' returning id", [article_id]).fetchone():
+            return {"article_id": article_id, "skipped": "already handled"}
         cur = c.execute("select * from article_versions where id = %s", [a["current_version_id"]]).fetchone()
         extra = {**cur["extra"], "signs": o["signs"], "disclaimer": o["disclaimer"]}
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, intro, body_md,
                      category_id, tags, seo_title, meta_description, slug, extra, social_angle, change_note)
                      values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Revizija')""",
-                  [article_id, res["run_id"], cur["headline"], cur["intro"], cur["body_md"], cur["category_id"], cur["tags"],
+                  [article_id, res["run_id"], cur["headline"], cur["intro"], _horoscope_body({**o, "astro_context": o.get("astro_context") or cur["extra"].get("astro_context", "")}, signs),
+                   cur["category_id"], cur["tags"],
                    cur["seo_title"], cur["meta_description"], cur["slug"], _j(extra), cur["social_angle"]])
         c.execute("update articles set state = 'qc_review' where id = %s", [article_id])
     return {"article_id": article_id}

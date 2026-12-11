@@ -82,3 +82,27 @@ def test_failed_attempt_frees_idempotency_key_and_success_is_reused():
                    mock_context={"brief": "x", "topic": None, "category": None, "sources": [], "feedback": []})
     r2 = run_agent("content_writer", task={"brief": {"brief": "x"}}, trigger="manual", idempotency_key="k-test-1")
     assert r1.run_id == r2.run_id
+
+
+def test_only_one_production_run_at_a_time():
+    from app.services import pipeline
+    with pipeline.production_lock() as ok:
+        assert ok
+        import threading
+        res = {}
+        th = threading.Thread(target=lambda: res.setdefault("r", pipeline.tick()))
+        th.start(); th.join()
+        assert res["r"] == {"busy": "proizvodnja već radi"}
+        assert isinstance(pipeline.advance_articles(), list)  # re-entrant in the holder
+    assert "busy" not in pipeline.tick(rounds=1)
+
+
+def test_daily_limit_counts_tasks_not_attempts():
+    from app.services import budget
+    ag = db.one("select id, active_version_id from agents where key = 'quality_control'")
+    t = db.one("""insert into tasks(agent_key, kind, brief, status) values ('quality_control','article','{}','done') returning id""")
+    before = budget.runs_today(ag["id"])
+    for _ in range(4):
+        db.exec("""insert into agent_runs(agent_id, version_id, trigger, status, input, task_id) values (%s,%s,'manual','succeeded','{}',%s)""",
+                [ag["id"], ag["active_version_id"], t["id"]])
+    assert budget.runs_today(ag["id"]) == before + 1
