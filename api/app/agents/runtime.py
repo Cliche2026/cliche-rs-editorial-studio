@@ -12,7 +12,7 @@ import jsonschema
 
 from .. import db
 from ..services import budget, kb
-from .providers import Completion, ProviderError, get_provider, resolve_provider
+from .providers import Completion, ProviderError, get_provider, max_billable_output, resolve_provider
 
 
 class AgentUnavailable(Exception):
@@ -109,14 +109,13 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
     run_id = str(run["id"])
 
     price = budget.price_for(configured_provider, model)
-    in_est = (len(system) + len(user)) // 3
-    out_est = int(version["max_output_tokens"] * 0.6)
-    est = 0.0 if simulated else budget.estimate_text_cost(price, in_est, out_est)
+    max_out = max_billable_output(provider_name, model, version["max_output_tokens"])
+    est = 0.0 if simulated else _call_estimate(price, system, user, schema, max_out)
     if not simulated and not price:
         _finish(run_id, "blocked", error=f"Cena za model {model} nije poznata; unesite je u Budžet → Cene modela pre plaćenog poziva.")
         raise budget.BudgetBlocked(f"no verified price for {configured_provider}/{model}")
     try:
-        reservation = budget.reserve(agent, est, task_kind, priority, run_id)
+        reservations = [budget.reserve(agent, est, task_kind, priority, run_id)]
     except budget.BudgetBlocked as e:
         _finish(run_id, "blocked", error=str(e))
         db.notify("Agent zaustavljen budžetom", f"{agent['name_sr']}: {e}", "warning", "/budget")
@@ -125,18 +124,41 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
     provider = get_provider(provider_name)
     t0 = time.time()
     in_tok = out_tok = 0
+    unknown_eur = 0.0  # a call whose usage we never saw (network error / timeout) is charged at its reserved maximum
+    status = "failed"
     try:
-        comp: Completion = provider.complete(system, user, schema, model,
-                                             None if version["settings"].get("omit_temperature") else version["temperature"],
-                                             version["max_output_tokens"], agent_key=agent_key, context=mock_context or task)
+        try:
+            comp: Completion = provider.complete(system, user, schema, model,
+                                                 None if version["settings"].get("omit_temperature") else version["temperature"],
+                                                 version["max_output_tokens"], agent_key=agent_key, context=mock_context or task)
+        except ProviderError as e:
+            in_tok, out_tok = e.input_tokens, e.output_tokens
+            if e.billed_unknown and not simulated:
+                unknown_eur = est
+            raise
         in_tok, out_tok = comp.input_tokens, comp.output_tokens
         output = comp.data
         errors = _validate(output, schema)
         if errors:
             repair_user = user + "\n\nTvoj prethodni odgovor nije prošao validaciju šeme:\n" + "\n".join(errors[:10]) + \
                           "\nPrethodni odgovor:\n" + comp.text[:6000] + "\nVrati ispravljen kompletan JSON."
-            comp2 = provider.complete(system, repair_user, schema, model, version["temperature"], version["max_output_tokens"],
-                                      agent_key=agent_key, context=mock_context or task)
+            # the repair is a second paid call: it needs its own reservation before it may reach the provider
+            repair_est = 0.0 if simulated else _call_estimate(price, system, repair_user, schema, max_out)
+            try:
+                reservations.append(budget.reserve(agent, repair_est, task_kind, priority, run_id))
+            except budget.BudgetBlocked as e:
+                status = "blocked"
+                raise budget.BudgetBlocked(f"Odgovor nije prošao proveru, a za ponovni pokušaj nema budžeta: {e}") from e
+            try:
+                comp2 = provider.complete(system, repair_user, schema, model,
+                                          None if version["settings"].get("omit_temperature") else version["temperature"],
+                                          version["max_output_tokens"], agent_key=agent_key, context=mock_context or task)
+            except ProviderError as e:
+                in_tok += e.input_tokens
+                out_tok += e.output_tokens
+                if e.billed_unknown and not simulated:
+                    unknown_eur += repair_est
+                raise
             in_tok += comp2.input_tokens
             out_tok += comp2.output_tokens
             output = comp2.data
@@ -144,17 +166,26 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
             if errors:
                 raise ProviderError("output failed schema validation twice: " + "; ".join(errors[:5]))
     except Exception as e:
-        cost = 0.0 if simulated else budget.estimate_text_cost(price, in_tok, out_tok)
-        _settle_cost(run_id, agent_key, configured_provider if not simulated else "mock", model, in_tok, out_tok, est, cost, simulated, reservation)
-        _finish(run_id, "failed", error=str(e)[:2000], in_tok=in_tok, out_tok=out_tok, est=est, cost=cost,
+        cost = 0.0 if simulated else round(budget.estimate_text_cost(price, in_tok, out_tok) + unknown_eur, 6)
+        _settle_cost(run_id, agent_key, configured_provider if not simulated else "mock", model, in_tok, out_tok, est, cost, simulated, reservations)
+        _finish(run_id, status, error=str(e)[:2000], in_tok=in_tok, out_tok=out_tok, est=est, cost=cost,
                 ms=int((time.time() - t0) * 1000))
-        db.notify("Greška agenta", f"{agent['name_sr']}: {str(e)[:300]}", "error", f"/agents/{agent_key}")
+        if status == "blocked":
+            db.notify("Agent zaustavljen budžetom", f"{agent['name_sr']}: {e}", "warning", "/budget")
+        else:
+            db.notify("Greška agenta", f"{agent['name_sr']}: {str(e)[:300]}", "error", f"/agents/{agent_key}")
         raise
     cost = 0.0 if simulated else budget.estimate_text_cost(price, in_tok, out_tok)
-    _settle_cost(run_id, agent_key, configured_provider if not simulated else "mock", model, in_tok, out_tok, est, cost, simulated, reservation)
+    _settle_cost(run_id, agent_key, configured_provider if not simulated else "mock", model, in_tok, out_tok, est, cost, simulated, reservations)
     _finish(run_id, "succeeded", output=output, in_tok=in_tok, out_tok=out_tok, est=est, cost=cost,
             ms=int((time.time() - t0) * 1000))
     return RunResult(run_id, output, simulated, cost, provider_name, model)
+
+
+def _call_estimate(price: dict | None, system: str, user: str, schema: dict, max_out: int) -> float:
+    """Worst-case cost of one call: generous input estimate (incl. the schema we send) + the full output limit."""
+    in_est = (len(system) + len(user) + len(json.dumps(schema))) // 3
+    return budget.estimate_text_cost(price, in_est, max_out)
 
 
 def _validate(output: Any, schema: dict) -> list[str]:
@@ -164,12 +195,13 @@ def _validate(output: Any, schema: dict) -> list[str]:
     return [f"{'/'.join(str(p) for p in e.path)}: {e.message}" for e in v.iter_errors(output)]
 
 
-def _settle_cost(run_id, agent_key, provider, model, in_tok, out_tok, est, cost, simulated, reservation) -> None:
+def _settle_cost(run_id, agent_key, provider, model, in_tok, out_tok, est, cost, simulated, reservations) -> None:
     with db.tx() as c:
         budget.record_cost(run_id=run_id, agent_key=agent_key, provider=provider, model=model, kind="llm",
                            units={"input_tokens": in_tok, "output_tokens": out_tok}, est=est, cost=cost,
                            is_test=simulated, conn=c)
-        budget.settle(reservation, c)
+        for r in reservations:
+            budget.settle(r, c)
 
 
 def _finish(run_id: str, status: str, *, output: dict | None = None, error: str | None = None, in_tok: int = 0,

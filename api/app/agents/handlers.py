@@ -545,6 +545,44 @@ def _ai_image(prompt: str, run_id: str) -> tuple[bytes | None, str | None]:
 
 
 # ======================================================================== 08 Social
+IG_CAROUSEL_MAX = 10      # Instagram Graph API: "Carousels are limited to 10 images, videos, or a mix of the two."
+SIGNS_PER_CARD = 2        # 12 signs -> 6 cards + cover = 7 (review finding N05: cards[:10] dropped three signs)
+
+
+def _short(text: str, limit: int) -> str:
+    text = " ".join((text or "").replace("[TEST] ", "").split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+
+
+def horoscope_carousel(v: dict) -> tuple[list[dict], list[tuple[str, dict, None]]]:
+    """Cover + every sign, grouped so the whole horoscope fits one carousel; page numbers match the real count."""
+    signs = list(((v["extra"] or {}).get("signs") or {}).items())
+    names = {r["key"]: r["name_sr"] for r in db.all("select key, name_sr from zodiac_signs")}
+    groups = [signs[i:i + SIGNS_PER_CARD] for i in range(0, len(signs), SIGNS_PER_CARD)]
+    total = 1 + len(groups)
+    if total > IG_CAROUSEL_MAX:
+        raise ValueError(f"horoskop bi imao {total} kartica, Instagram dozvoljava {IG_CAROUSEL_MAX}")
+    headline = v["headline"].replace("[TEST] ", "")
+    slides = [{"title": headline, "text": "", "signs": []}]
+    cards = [("horoscope_ig", {"kicker": "HOROSKOP", "title": headline, "palette": "noir", "page": 1, "total": total}, None)]
+    tpl = db.one("select * from design_templates where key = 'horoscope_ig'")
+    for n, g in enumerate(groups):
+        title = " · ".join(names.get(k, k) for k, _ in g)
+        for limit in range(220, 60, -20):  # shorten each sign's text (at a word, with …) until the card shows all of it
+            body = "\n\n".join(f"{names.get(k, k).upper()}: {_short(s.get('general', ''), limit)}" for k, s in g)
+            report: dict = {}
+            if tpl:
+                renderer.render(tpl, {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir"}, None, report)
+            if not report.get("overflow"):
+                break
+        slides.append({"title": title, "text": body, "signs": [k for k, _ in g]})
+        cards.append(("horoscope_ig", {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir",
+                                       "page": n + 2, "total": total}, None))
+    return slides, cards
+
+
 def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
     a = db.one("select * from articles where id = %s", [article_id])
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
@@ -577,13 +615,9 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         created.append(str(sp["id"]))
 
     if a["kind"] == "horoscope":
-        signs = (v["extra"] or {}).get("signs", {})
-        cards = [("horoscope_ig", {"kicker": "HOROSKOP", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)] + \
-                [("horoscope_ig", {"kicker": k.upper(), "title": db.val("select name_sr from zodiac_signs where key=%s", [k]),
-                                   "body": s.get("general", "").replace("[TEST] ", "")[:220], "sign": k, "palette": "noir",
-                                   "page": i + 2, "total": 13}, None) for i, (k, s) in enumerate(signs.items())]
+        slides, cards = horoscope_carousel(v)
         post("instagram_carousel", o.get("instagram_carousel", {}).get("caption") or o["instagram_feed"]["caption"],
-             o["instagram_feed"].get("hashtags", []), [], cards[:10])
+             o["instagram_feed"].get("hashtags", []), slides, cards)
         post("instagram_story", "", [], o["instagram_story"]["frames"],
              [("horoscope_story", {"kicker": "HOROSKOP", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)])
         post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": "noir"}, None)])

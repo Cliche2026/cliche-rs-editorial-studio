@@ -19,7 +19,7 @@ The whole system runs end to end in **test mode**: 9 operational agents plus 2 r
 | n8n | 8 workflow exports (dispatcher, production, publishing, budget, feedback, archive, manual full day, error handler), HMAC-signed, idempotent | test_n8n_exports.py; signing JS executed in Node against the API (signed call 200, retry = duplicate, tampered = 401) |
 | Deploy | Dockerfile, docker-compose (Postgres+pgvector, API, n8n, Caddy, nightly backups), .env.example, WordPress helper plugin | compose YAML parsed; **image build not run** (no Docker daemon in dev container) |
 
-Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
+Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 85 passed (2026-12-12). Dashboard: `cd web && npm test` (markdown sanitizing) and `npm run build`.
 
 ## Simulated, not live (needs credentials + owner OK)
 | Integration | Needed from Cliché | Notes |
@@ -45,6 +45,16 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 29 passed.
 3. Staging WordPress test of the helper plugin and first real publish.
 4. Brand fonts/logo. Canva brand templates: done 2026-12-11 (8 templates, autofill tested on the carousel).
 5. Refine agent instructions with the owner's feedback.
+
+## Code review fixes N01–N07 (2026-12-12, migration 010)
+- N01 dashboard markdown goes through DOMPurify allow-list (`web/src/markdown.ts`); test `web/test/markdown.test.mjs`.
+- N02 each paid call reserves its full maximum (output limit + reasoning headroom); a schema repair call needs its own reservation or stops with a reason; an agent's held reservations count against its cap; incomplete / non-JSON answers are still charged. `tests/test_budget_reservation.py`.
+- N03 reconcile has three answers: confirmed published (bound to the media of that container, never simply the newest), confirmed not published (ERROR/EXPIRED → job failed, controlled retry), undecided (IN_PROGRESS/FINISHED → stays unknown, retry blocked).
+- N04 Stories publish every approved frame in order; each frame is recorded in `publication_jobs.progress`, a resumed job skips published frames; partial = failed with "n/m kadrova".
+- N05 horoscope carousel: cover + 6 cards with 2 signs each (Instagram API max 10); text shortened at a word until it fits.
+- N06 rescheduling a pending social job updates job, post and approval in one transaction; started/finished jobs refuse with a message; a time without zone = Belgrade.
+- N07 unknown outcome keeps content in 'publishing'; confirmed success after unknown always ends 'published' (also for old rows left 'failed').
+- Tests: `tests/test_review_publishing.py` (fake Graph API, no network).
 
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,

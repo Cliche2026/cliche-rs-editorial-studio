@@ -106,10 +106,13 @@ def publish(job: dict, payload: dict) -> PublishResult:
 
 
 def reconcile(job: dict) -> PublishResult | None:
+    """PublishResult = found on the site; DefiniteFailure = confirmed not there (WordPress creates posts synchronously)."""
     if job["mode"] == "simulated":
-        return None
+        raise DefiniteFailure("simulacija: ništa nije poslato na sajt")
     p = find_existing(job["idempotency_key"], (job.get("payload") or {}).get("slug", ""))
-    return PublishResult(str(p["id"]), p.get("link"), {"reconciled": True}) if p else None
+    if not p:
+        raise DefiniteFailure("tekst nije pronađen na sajtu")
+    return PublishResult(str(p["id"]), p.get("link"), {"reconciled": True})
 
 
 def import_archive(pages: int = 5) -> dict:
