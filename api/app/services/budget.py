@@ -55,7 +55,9 @@ def runs_today(agent_id: str, conn=None) -> int:
     return db.val("""select count(distinct coalesce(task_id, id)) from agent_runs
                      where agent_id = %s and trigger not in ('test','compare') and created_at >= date_trunc('day', now())
                        and (status::text = 'running' or (status::text = 'succeeded'
-                       and (task_id is null or not exists (select 1 from tasks t where t.id = task_id and t.status in ('failed', 'pending')))))""",
+                       and (task_id is null or not exists (select 1 from tasks t where t.id = task_id
+                                                           -- revisions finish work already counted; they never use up the limit
+                                                           and (t.status in ('failed', 'pending') or t.kind = 'revision')))))""",
                   [agent_id], conn)
 
 

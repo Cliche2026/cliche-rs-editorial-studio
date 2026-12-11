@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { api } from "../api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, post } from "../api";
 import { useStateLabel, useT } from "../i18n";
 import { Card, Loading, Page, StateBadge, TestBadge } from "../components/ui";
 
@@ -8,6 +8,7 @@ const mins = (sec: number) => sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)} m
 const hm = (d?: string) => d ? new Date(d).toLocaleTimeString("sr-Latn-RS", { hour: "2-digit", minute: "2-digit" }) : "";
 
 function Activity() {
+  const qc = useQueryClient();
   const { data } = useQuery({ queryKey: ["activity"], queryFn: () => api("/api/activity"), refetchInterval: 5_000 });
   if (!data) return null;
   return (
@@ -28,6 +29,7 @@ function Activity() {
               <span className="w-10 text-[var(--color-muted)] tabular-nums">{hm(q.due_at)}</span>
               <span className="flex-1 min-w-0 truncate">{q.headline}</span>
               <span className="hidden sm:inline text-xs text-[var(--color-muted)]">{q.agent}</span>
+              {q.status === "failed" && <button className="btn btn-ghost btn-sm" onClick={() => post(`/api/tasks/${q.id}/retry`).then(() => qc.invalidateQueries())}>Ponovo</button>}
               <StateBadge s={q.status} /></div>))}</div>}
       </Card>
       <Card title="Upravo završeno">

@@ -86,6 +86,13 @@ def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str,
     return out
 
 
+def _visual_ready(article_id: str) -> bool:
+    return bool(db.val("""select exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
+                                         and va.active and va.is_primary)
+                                and coalesce(a.design_spec->>'made_for_headline', '') = v.headline
+                            from articles a join article_versions v on v.id = a.current_version_id where a.id = %s""", [article_id]))
+
+
 def advance_articles(limit: int = 10, execution_id: str | None = None) -> list[dict]:
     with production_lock() as ok:
         return _advance(limit, execution_id) if ok else []
@@ -98,9 +105,19 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
         if a["state"] == "qc_review":
             out.append(_safe(f"qc:{aid}", h.review, aid, execution_id=execution_id))
         elif a["state"] == "visuals":
-            out.append(_safe(f"design:{aid}", h.design, aid, execution_id=execution_id))
+            if _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
+                db.exec("update articles set state = 'social_prep' where id = %s and state = 'visuals'", [aid])
+                out.append({"step": f"design:{aid}", "ok": True, "result": "vizual već napravljen"})
+            else:
+                out.append(_safe(f"design:{aid}", h.design, aid, execution_id=execution_id))
         elif a["state"] == "social_prep":
             out.append(_safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id))
+    # owner's rule: once the first draft exists, the designer works in parallel with QC and revisions
+    for a in db.all("""select a.id from articles a where a.kind = 'article' and a.state in ('qc_review', 'revision')
+                        and not exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
+                                        and va.active and va.is_primary)
+                        order by a.updated_at limit 3"""):
+        out.append(_safe(f"design_parallel:{a['id']}", h.design, str(a["id"]), execution_id=execution_id, move_state=False))
     for a in db.all("select id from articles where state = 'revision' and kind = 'horoscope' limit 3"):
         out.append(_safe(f"horoscope_revision:{a['id']}", h.revise_horoscope, str(a["id"])))
     return out

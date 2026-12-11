@@ -354,6 +354,13 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                           [a["category_id"], _j({"brief": "Revizija prema primedbama kontrole kvaliteta."}), article_id,
                            a["topic_id"], a["is_test"]])
             nxt = "revision"
+        elif rec == "revise" and not blocking:
+            # revisions used up and nothing blocking: the text moves on to visuals and the owner decides,
+            # with QC's remaining remarks shown at approval
+            c.execute("update articles set state = 'visuals', meta = meta || %s where id = %s",
+                      [_j({"qc_note": "Kontrola kvaliteta posle " + str(a["revision_count"]) + " revizije i dalje ima primedbe: "
+                           + (o.get("summary") or "")}), article_id])
+            nxt = "visuals"
         else:
             c.execute("update articles set state = 'needs_human_decision' where id = %s", [article_id])
             nxt = "needs_human_decision"
@@ -419,7 +426,10 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
                    "Cliché" if origin != "ai_generated" else "Cliché / AI", alt, h, primary, run_id])
 
 
-def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
+def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None,
+           move_state: bool = True) -> dict:
+    """move_state=False: the owner's rule (2026-12-11) — the visual is made from the first draft while QC and revisions
+    run, without waiting for them; the article's pipeline state is left alone."""
     a = db.one("select * from articles where id = %s", [article_id])
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["section_id"] or a["category_id"]]) if (a["section_id"] or a["category_id"]) else None
@@ -441,8 +451,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                "palette": o.get("palette", "ivory")}
     asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
                           primary=True, origin_photo=photo_origin)
-    db.exec("update articles set design_spec = %s, state = 'social_prep' where id = %s",
-            [{**o, "photo_asset": None, "has_photo": photo is not None}, article_id])
+    spec = {**o, "photo_asset": None, "has_photo": photo is not None, "made_for_headline": v["headline"]}
+    if move_state:
+        db.exec("update articles set design_spec = %s, state = 'social_prep' where id = %s", [_j(spec), article_id])
+    else:
+        db.exec("update articles set design_spec = %s where id = %s", [_j(spec), article_id])
     if photo is not None:
         storage.save(f"assets/{article_id}/photo.png", photo)
     return {"run_id": res.run_id, "asset_id": str(asset["id"])}

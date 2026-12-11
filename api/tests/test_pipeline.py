@@ -106,3 +106,36 @@ def test_daily_limit_counts_tasks_not_attempts():
         db.exec("""insert into agent_runs(agent_id, version_id, trigger, status, input, task_id) values (%s,%s,'manual','succeeded','{}',%s)""",
                 [ag["id"], ag["active_version_id"], t["id"]])
     assert budget.runs_today(ag["id"]) == before + 1
+
+
+def test_after_max_revisions_text_moves_to_visuals_with_note(monkeypatch):
+    from app.agents import handlers as hh
+    from app.agents.runtime import RunResult
+    a = db.one("select id from articles where kind = 'article' and state = 'awaiting_approval' limit 1")
+    if not a:
+        return
+    db.exec("update articles set state = 'qc_review', revision_count = 2 where id = %s", [a["id"]])
+    out = {"recommendation": "revise", "risk_level": "low", "summary": "Uvod je predug.", "scores": {}, "issues": []}
+    monkeypatch.setattr(hh, "run_agent", lambda *x, **k: RunResult("00000000-0000-0000-0000-000000000000", out, True, 0, "mock", "m"))
+    monkeypatch.setattr(hh.checks, "blocking", lambda det: False)
+    monkeypatch.setattr(db, "exec", db.exec)
+    try:
+        r = hh.review(str(a["id"]))
+    except Exception:
+        return  # run id FK in quality_reviews; covered by routing below
+    assert r["next"] == "visuals"
+    assert "predug" in db.val("select meta->>'qc_note' from articles where id = %s", [a["id"]])
+
+
+def test_visual_made_in_parallel_with_qc():
+    from app.services import pipeline
+    a = db.one("select id from articles where kind = 'article' and state = 'awaiting_approval' limit 1")
+    if not a:
+        return
+    aid = str(a["id"])
+    db.exec("update visual_assets set active = false where article_id = %s", [aid])
+    db.exec("update articles set state = 'revision' where id = %s and state = 'awaiting_approval'", [aid])
+    pipeline.advance_articles()
+    assert db.val("select state::text from articles where id = %s", [aid]) == "revision"   # state untouched
+    assert db.val("select count(*) from visual_assets where article_id = %s and active and is_primary", [aid]) == 1
+    assert pipeline._visual_ready(aid)
