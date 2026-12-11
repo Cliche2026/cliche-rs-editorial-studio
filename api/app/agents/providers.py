@@ -60,6 +60,15 @@ def _extract_json(text: str) -> dict:
     return json.loads(t[start:end + 1])
 
 
+REASONING_HEADROOM = 8000
+
+
+def _is_reasoning_model(model: str) -> bool:
+    """GPT-5/6 families and o-series are reasoning models: no temperature, they take reasoning.effort."""
+    m = model.lower()
+    return m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+
+
 class OpenAIProvider:
     name = "openai"
 
@@ -75,17 +84,37 @@ class OpenAIProvider:
         except httpx.HTTPError as e:
             raise ProviderError(f"openai network error: {e}", retryable=True) from e
         if r.status_code >= 400:
-            raise ProviderError(f"openai {r.status_code}: {r.text[:500]}", retryable=r.status_code in (429, 500, 502, 503))
+            try:  # one readable line for the dashboard banner instead of a raw JSON dump
+                msg = r.json()["error"]["message"]
+            except Exception:
+                msg = " ".join(r.text.split())
+            raise ProviderError(f"openai {r.status_code}: {msg[:400]}", retryable=r.status_code in (429, 500, 502, 503))
         return r.json()
 
     def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
                  max_tokens: int, **_: Any) -> Completion:
-        body: dict = {"model": model, "max_output_tokens": max_tokens,
+        reasoning = _is_reasoning_model(model)
+        body: dict = {"model": model,
+                      # reasoning models count their hidden reasoning in max_output_tokens: leave headroom for it
+                      "max_output_tokens": max_tokens + (REASONING_HEADROOM if reasoning else 0),
                       "input": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                       "text": {"format": {"type": "json_schema", "name": "studio_output", "schema": schema, "strict": False}}}
-        if temperature is not None:
+        if reasoning:
+            cfg = db.val("select config from integrations where key = 'openai'") or {}
+            body["reasoning"] = {"effort": cfg.get("reasoning_effort", "low")}
+        elif temperature is not None:  # reasoning models reject temperature with a 400
             body["temperature"] = float(temperature)
-        data = self._post("/responses", body)
+        try:
+            data = self._post("/responses", body)
+        except ProviderError as e:  # a model we did not classify: retry once without the rejected parameter
+            bad = next((p for p in ("temperature", "reasoning") if p in body and f"'{p}'" in str(e)), None)
+            if not bad:
+                raise
+            body.pop(bad)
+            data = self._post("/responses", body)
+        if data.get("status") == "incomplete":
+            raise ProviderError(f"openai incomplete: {(data.get('incomplete_details') or {}).get('reason', 'unknown')}",
+                                retryable=False)
         text = data.get("output_text") or "".join(
             c.get("text", "") for o in data.get("output", []) for c in (o.get("content") or []) if c.get("type") in ("output_text", "text"))
         usage = data.get("usage", {})
