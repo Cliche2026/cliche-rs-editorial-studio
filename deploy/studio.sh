@@ -6,6 +6,7 @@
 #   bash deploy/studio.sh google-key FILE    store a Google service-account JSON key from a file (file is shredded)
 #   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
 #   bash deploy/studio.sh update             pull the latest version and restart
+#   bash deploy/studio.sh autoupdate on|off  every 5 min: deploy automatically when a new version is pushed
 #   bash deploy/studio.sh reset-content      empty test articles/topics/visuals/approvals (asks to type OBRIŠI)
 #   bash deploy/studio.sh status | logs | errors | backup
 # Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
@@ -131,6 +132,22 @@ update)
   wait_api; echo "Ažurirano." ;;
 status)
   "${DC[@]}" ps ;;
+update-if-new)
+  # used by the auto-update timer: deploys only when main has a new commit
+  exec 9>/var/lock/cliche-studio-update; flock -n 9 || exit 0
+  git fetch -q origin main
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
+  echo "$(date '+%F %T') nova verzija $(git rev-parse --short origin/main)"
+  bash "$ROOT/deploy/studio.sh" update ;;
+autoupdate)
+  case "${2:-on}" in
+    on)  printf '*/5 * * * * root cd %s && bash deploy/studio.sh update-if-new >> /var/log/cliche-studio-update.log 2>&1\n' "$ROOT" \
+           > /etc/cron.d/cliche-studio-update
+         chmod 644 /etc/cron.d/cliche-studio-update
+         echo "Automatsko ažuriranje je uključeno: server na svakih 5 min proverava ima li nove verzije i sam je postavlja."
+         echo "Isključenje: bash deploy/studio.sh autoupdate off   ·   Dnevnik: tail /var/log/cliche-studio-update.log" ;;
+    off) rm -f /etc/cron.d/cliche-studio-update; echo "Automatsko ažuriranje je isključeno." ;;
+  esac ;;
 errors)
   "${DC[@]}" exec -T api python -c "
 from app import db
@@ -146,5 +163,5 @@ logs)
 backup)
   "${DC[@]}" exec -T backup sh /backup.sh ;;
 *)
-  sed -n 2,12p "$0" ;;
+  sed -n 2,13p "$0" ;;
 esac
