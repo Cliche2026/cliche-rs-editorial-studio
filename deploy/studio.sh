@@ -7,7 +7,7 @@
 #   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
 #   bash deploy/studio.sh update             pull the latest version and restart
 #   bash deploy/studio.sh reset-content      empty test articles/topics/visuals/approvals (asks to type OBRIŠI)
-#   bash deploy/studio.sh status | logs | backup
+#   bash deploy/studio.sh status | logs | errors | backup
 # Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -131,6 +131,14 @@ update)
   wait_api; echo "Ažurirano." ;;
 status)
   "${DC[@]}" ps ;;
+errors)
+  "${DC[@]}" exec -T api python -c "
+from app import db
+for r in db.all(\"select created_at, title, body from notifications where level in ('error','warning') order by created_at desc limit 10\"):
+    print(r['created_at'].strftime('%d.%m %H:%M'), r['title'], '|', r['body'])
+for r in db.all(\"select status, last_error from tasks where last_error is not null order by updated_at desc limit 5\"):
+    print('zadatak', r['status'], '|', r['last_error'])
+" ;;
 reset-content)
   "${DC[@]}" exec api python -m app.reset_content ;;
 logs)

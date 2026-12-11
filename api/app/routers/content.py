@@ -35,7 +35,7 @@ def _guard(fn, *a, **kw):
 def overview(user: dict = Depends(require("read"))):
     today = h.today_local()
     plan = db.one("select * from editorial_plans where period = 'day' and plan_date = %s order by created_at desc limit 1", [today])
-    tasks = db.all("""select t.id, t.kind, t.status, t.priority, t.due_at, t.agent_key, tp.headline, c.name_sr category, t.article_id,
+    tasks = db.all("""select t.id, t.kind, t.status, t.last_error, t.priority, t.due_at, t.agent_key, tp.headline, c.name_sr category, t.article_id,
                              a.state::text article_state
                         from tasks t left join topics tp on tp.id = t.topic_id left join categories c on c.id = t.category_id
                         left join articles a on a.id = t.article_id
@@ -95,6 +95,16 @@ class TopicDecision(BaseModel):
     status: str
     note: str = ""
     priority: int = 2
+
+
+@router.post("/tasks/{task_id}/retry")
+def retry_task(task_id: str, user: dict = Depends(require("agents_run"))):
+    """A failed task goes back to the queue; the next production run (button or n8n) picks it up."""
+    n = db.exec("update tasks set status = 'pending', attempts = 0 where id = %s and status = 'failed'", [task_id])
+    if not n:
+        raise HTTPException(409, "task is not failed")
+    db.audit("user", str(user["id"]), "task.retry", "task", task_id)
+    return {"ok": True}
 
 
 @router.post("/topics/{tid}/decision")

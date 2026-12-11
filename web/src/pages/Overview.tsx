@@ -48,7 +48,10 @@ export default function Overview() {
                   <span className="text-[var(--color-muted)] w-12 tabular-nums">{k.due_at ? new Date(k.due_at).toLocaleTimeString("sr-Latn-RS", { hour: "2-digit", minute: "2-digit" }) : ""}</span>
                   <span className="flex-1 min-w-0 truncate">{k.headline || (k.kind.startsWith("horoscope") ? "Horoskop" : k.kind)}</span>
                   <span className="hidden sm:inline text-xs text-[var(--color-muted)]">{k.category}</span>
-                  {k.article_id ? <Link to={`/approvals/${k.article_id}`}><StateBadge s={k.article_state || k.status} /></Link> : <StateBadge s={k.status} />}
+                  {k.status === "failed" && can(u, "agents_run") && <button className="btn btn-ghost btn-sm" title={k.last_error || ""}
+                    disabled={a.busy} onClick={() => act(`/api/tasks/${k.id}/retry`)}>Pokušaj ponovo</button>}
+                  {k.article_id ? <Link to={`/approvals/${k.article_id}`}><StateBadge s={k.article_state || k.status} /></Link>
+                    : <span title={k.last_error || ""}><StateBadge s={k.status} /></span>}
                 </div>))}
             </div>}
           </Card>

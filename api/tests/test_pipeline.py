@@ -46,3 +46,17 @@ def test_full_pipeline(owner):
 def test_costs_recorded_as_test(owner):
     assert db.val("select count(*) from cost_events where is_test") > 0
     assert db.val("select coalesce(sum(cost_eur),0) from cost_events where not is_test") == 0
+
+
+def test_tasks_are_claimed_once_and_stale_ones_recovered():
+    from app.services import pipeline
+    t = db.one("""insert into tasks(agent_key, kind, brief, priority, due_at) values ('content_writer','article','{"brief":"x"}',1, now())
+                  returning id""")
+    db.exec("update tasks set status = 'in_progress' where id = %s", [t["id"]])
+    assert all(r["step"] != f"writer:{t['id']}" for r in pipeline.run_tasks(limit=1))  # claimed elsewhere: skipped
+    db.exec("alter table tasks disable trigger tasks_touch")
+    db.exec("update tasks set updated_at = now() - interval '1 hour' where id = %s", [t["id"]])
+    db.exec("alter table tasks enable trigger tasks_touch")
+    pipeline.run_tasks(limit=0)
+    assert db.val("select status from tasks where id = %s", [t["id"]]) == "pending"
+    db.exec("update tasks set status = 'cancelled' where id = %s", [t["id"]])

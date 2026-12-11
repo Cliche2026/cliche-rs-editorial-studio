@@ -79,7 +79,8 @@ class OpenAIProvider:
 
     def _post(self, path: str, body: dict) -> dict:
         try:
-            r = httpx.post(f"{self.base}{path}", json=body, timeout=get_settings().http_timeout * 3,
+            # long articles from a reasoning model can take a few minutes
+            r = httpx.post(f"{self.base}{path}", json=body, timeout=max(get_settings().http_timeout * 5, 300),
                            headers={"Authorization": f"Bearer {self.key}"})
         except httpx.HTTPError as e:
             raise ProviderError(f"openai network error: {e}", retryable=True) from e

@@ -21,13 +21,21 @@ def _safe(label: str, fn, *a, **kw) -> dict:
 def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """Pending tasks due within 18 h. With `kinds`, an agent's own run: its pending tasks of those kinds, whatever the due time."""
     out = []
+    # a task left "in progress" by a run that died (restart, timeout) goes back to the queue after 30 minutes
+    db.exec("""update tasks set status = 'pending', last_error = coalesce(last_error, 'prekinuto, ponovo u redu')
+               where status = 'in_progress' and updated_at < now() - interval '30 minutes'""")
     if kinds:
-        tasks = db.all("""select * from tasks where status = 'pending' and kind = any(%s)
-                          order by priority, due_at nulls last limit %s""", [list(kinds), limit])
+        where, params = "status = 'pending' and kind = any(%s)", [list(kinds)]
     else:
-        tasks = db.all("""select * from tasks where status = 'pending' and (due_at is null or due_at <= now() + interval '18 hours')
-                          order by priority, due_at nulls last limit %s""", [limit])
-    for t in tasks:
+        where, params = "status = 'pending' and (due_at is null or due_at <= now() + interval '18 hours')", []
+    for _ in range(limit):
+        # claim one task atomically: the dashboard button and n8n's schedule can run at the same moment,
+        # and each task must be written exactly once
+        t = db.one(f"""update tasks set status = 'in_progress' where id = (
+                          select id from tasks where {where} order by priority, due_at nulls last
+                          for update skip locked limit 1) returning *""", params)
+        if not t:
+            break
         tid = str(t["id"])
         if t["kind"] in ("article", "revision"):
             out.append(_safe(f"writer:{tid}", h.write_article, tid, execution_id=execution_id))
@@ -37,7 +45,13 @@ def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str,
             r = _safe(f"horoscope:{period}:{day}", h.produce_horoscope, period, day, task_id=tid, execution_id=execution_id)
             if r.get("ok") and r["result"].get("skipped"):
                 db.exec("update tasks set status = 'done' where id = %s", [tid])
+            elif not r.get("ok"):
+                db.exec("""update tasks set attempts = attempts + 1, last_error = %s,
+                           status = case when attempts + 1 >= 2 then 'failed' else 'pending' end where id = %s""",
+                        [r.get("error") or r.get("skipped"), tid])
             out.append(r)
+        else:
+            db.exec("update tasks set status = 'pending' where id = %s", [tid])
     return out
 
 
