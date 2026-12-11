@@ -11,7 +11,7 @@ from ..adapters.base import is_live
 from ..services import budget, checks, dedupe, ephemeris, renderer, rss, storage
 from .mock import slugify
 from .providers import get_provider, resolve_provider
-from .runtime import run_agent
+from .runtime import AgentUnavailable, run_agent
 
 TZ = ZoneInfo("Europe/Belgrade")
 
@@ -206,7 +206,13 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                         task_kind="article", priority=t["priority"], knowledge_query=(topic or {}).get("headline", ""),
                         category_id=str(t["category_id"]) if t["category_id"] else None,
                         mock_context={"brief": t["brief"].get("brief", ""), "topic": topic, "category": cat["name_sr"] if cat else None,
-                                      "sources": external, "feedback": feedback}, workflow_execution_id=execution_id)
+                                      "sources": external, "feedback": feedback}, workflow_execution_id=execution_id,
+                        # first draft of a task: if saving failed after a paid call, the retry reuses that text
+                        idempotency_key=None if article else f"writer:{task_id}:draft")
+    except (AgentUnavailable, budget.BudgetBlocked) as e:  # a limit, not a failure: the task waits for the next run
+        db.exec("update tasks set status = 'pending', attempts = greatest(attempts - 1, 0), last_error = %s where id = %s",
+                [str(e)[:500], task_id])
+        raise
     except Exception as e:
         db.exec("update tasks set status = case when attempts >= 2 then 'failed' else 'pending' end, last_error = %s where id = %s",
                 [str(e)[:500], task_id])

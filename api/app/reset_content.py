@@ -21,7 +21,7 @@ CONTENT_TABLES = [
     "publications", "publication_jobs", "approvals", "social_posts", "visual_assets", "quality_reviews",
     "article_versions", "articles", "tasks", "editorial_plans", "topics", "source_items", "agent_feedback",
     "instruction_proposals", "reports", "budget_reservations", "cost_events", "agent_runs", "notifications",
-    "workflow_executions", "pipeline_transitions",
+    "workflow_executions",
 ]
 
 
@@ -30,6 +30,7 @@ def counts() -> dict:
 
 
 def reset() -> dict:
+    assert "pipeline_transitions" not in CONTENT_TABLES  # rules, not content
     before = counts()
     if db.val("select count(*) from publications where mode::text = 'live'"):
         raise SystemExit("Postoje stvarno objavljeni sadržaji; reset je namenjen samo test sadržaju. Ništa nije obrisano.")
