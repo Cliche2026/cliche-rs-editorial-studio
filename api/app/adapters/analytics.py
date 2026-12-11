@@ -26,6 +26,10 @@ def service_account() -> dict:
 
 
 def _google_token(scope: str) -> str:
+    """Service account if one is stored, otherwise the owner's Google sign-in (read-only scopes)."""
+    from . import google_oauth
+    if not secret("GOOGLE_SERVICE_ACCOUNT_JSON") and google_oauth.configured():
+        return google_oauth.access_token()
     sa = service_account()
     now = int(time.time())
     assertion = jwt.encode({"iss": sa["client_email"], "scope": scope, "aud": TOKEN_URL, "iat": now, "exp": now + 3600},
@@ -118,7 +122,7 @@ def check(key: str) -> dict:
                       headers={"Authorization": f"Bearer {tok}"}, timeout=30)
     ok = r.status_code == 200
     set_status(key, "connected" if ok else "error", None if ok else r.text[:200])
-    return {"ok": ok, "service_account": sa.get("client_email"), **({} if ok else {"error": r.text[:300]})}
+    return {"ok": ok, "service_account": sa.get("client_email") or "(Google prijava vlasnika)", **({} if ok else {"error": r.text[:300]})}
 
 
 def collect_meta(day: date) -> dict:

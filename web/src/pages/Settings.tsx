@@ -16,7 +16,7 @@ export default function Settings() {
   if (can(u, "users")) tabs.push(["users", "Korisnici i uloge"]);
   tabs.push(["security", "Bezbednost"]);
   if (can(u, "settings")) tabs.push(["audit", "Dnevnik promena"]);
-  const [tab, setTab] = useState(new URLSearchParams(location.search).get("canva") ? "integrations" : "general");
+  const [tab, setTab] = useState(new URLSearchParams(location.search).get("canva") || new URLSearchParams(location.search).get("google") ? "integrations" : "general");
   return (
     <Page kicker="Studio" title={t("settings")}>
       <Tabs tabs={tabs} active={tab} onChange={setTab} />
@@ -169,6 +169,9 @@ function Integrations() {
                 {i.key === "canva" && tech && <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => {
                   const res: any = await api("/api/integrations/canva/connect"); location.href = res.url;
                 })}>Poveži Canva nalog</button>}
+                {(i.key === "ga4" || i.key === "gsc") && tech && <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => {
+                  const res: any = await api("/api/integrations/google/connect"); location.href = res.url;
+                })}>Poveži Google nalog</button>}
               </div>
             </div>
           </Card>

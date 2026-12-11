@@ -397,6 +397,26 @@ def canva_callback(code: str, state: str):
     return RedirectResponse("/settings?canva=connected")
 
 
+@router.get("/integrations/google/connect")
+def google_connect(user: dict = Depends(require("integrations_view"))):
+    from ..adapters import google_oauth
+    if user["role"] not in ("owner", "admin"):
+        raise HTTPException(403)
+    if not (secret("GOOGLE_OAUTH_CLIENT_ID") and secret("GOOGLE_OAUTH_CLIENT_SECRET")):
+        raise HTTPException(400, "missing_secrets:GOOGLE_OAUTH_CLIENT_ID,GOOGLE_OAUTH_CLIENT_SECRET")
+    db.audit("user", str(user["id"]), "integration.google_connect", "integration", "google", {})
+    return {"url": google_oauth.start_oauth()}
+
+
+@router.get("/integrations/google/callback")
+def google_callback(code: str | None = None, state: str = "", error: str | None = None):
+    from ..adapters import google_oauth
+    if error or not code:
+        return RedirectResponse("/settings?google=denied")
+    google_oauth.finish_oauth(code, state)
+    return RedirectResponse("/settings?google=connected")
+
+
 @router.get("/audit")
 def audit(limit: int = 200, user: dict = Depends(require("settings"))):
     return db.all("select * from audit_logs order by id desc limit %s", [min(limit, 1000)])

@@ -52,6 +52,9 @@ def write_rotating_secret(name: str, value: str) -> None:
 
 
 def missing_secrets(key: str) -> list[str]:
+    if key in ("ga4", "gsc"):  # either a service account or the owner's Google sign-in
+        from .google_oauth import missing
+        return missing()
     return [n for n in integration(key)["secret_names"] if not secret(n)]
 
 
