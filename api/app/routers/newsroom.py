@@ -113,7 +113,7 @@ def meeting_start(user: dict = Depends(require("edit_content"))):
 
 @router.post("/meetings/{mid}/scan")
 def meeting_scan(mid: str, user: dict = Depends(require("agents_run"))):
-    """Luka scans the sources now (one AI call, the same as "Skeniraj izvore")."""
+    """The trend agent scans the sources now (one AI call, the same as "Skeniraj izvore")."""
     _run("trend_scan", user)
     return newsroom.current_meeting()
 

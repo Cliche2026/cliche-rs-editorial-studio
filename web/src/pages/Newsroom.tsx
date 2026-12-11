@@ -87,7 +87,7 @@ export default function Newsroom() {
     <div className="flex items-center gap-2 justify-center mb-2"><Face p={current} size={34} /><span className="kicker !text-[#E2D2B0]">{current.name} · {current.title}</span></div>
     <div className="serif text-lg lg:text-[22px] leading-snug max-w-[90%] mx-auto">{current.lines.join(" ")}</div></>;
   else if (phase === "topics") centre = <>
-    <div className="kicker !text-[#E2D2B0]">Luka predstavlja teme</div>
+    <div className="kicker !text-[#E2D2B0]">{by.trend_intelligence?.name} predstavlja teme</div>
     <div className="serif text-2xl lg:text-3xl">{plural(cur?.topics?.length || 0, "predlog", "predloga", "predloga")}</div>
     <div className="text-[13px] opacity-85 mt-1.5">Štikliraj teme ispod stola i klikni „Podeli zadatke“.</div></>;
   else if (phase === "working") centre = <>
@@ -192,7 +192,7 @@ function TopicPicker({ m, luka, cats, done }: { m: Meeting; luka: Person; cats: 
     done();
   });
   return (
-    <Card title={<span className="flex items-center gap-2"><Face p={luka} size={32} />Luka: predlozi tema</span>} actions={
+    <Card title={<span className="flex items-center gap-2"><Face p={luka} size={32} />{luka.name}: predlozi tema</span>} actions={
       <button className="text-xs underline text-[var(--color-muted)]" onClick={() => x.run(async () => { await post(`/api/newsroom/meetings/${m.id}/finish?cancel=true`); done(); })}>Otkaži sastanak</button>}>
       {!m.fresh_scan && <div className="rounded-lg bg-[var(--color-ivory)] border border-[var(--color-line)] p-3 mb-3 text-sm flex flex-wrap items-center gap-3 justify-between">
         <span>Danas još nisam skenirao izvore{topics.length ? ", ovo su teme od prethodnih dana" : ""}.</span>
