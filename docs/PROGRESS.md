@@ -63,7 +63,7 @@ people in `web/public/avatars/`, cropped from the owner's Canva image; SVG drawi
 (who is on what) → presentation slide per article with Odobri / Traži izmene / Odbij (existing approval gate, unchanged).
 Reports at the table are built from DB records only (no AI calls). Side panel: give a single agent a task (Writer: article;
 Editor-in-Chief: instruction that goes into the next daily plan as `owner_instructions`; others: their run-now action).
-Code: `api/app/services/newsroom.py`, `api/app/routers/newsroom.py`, migration 006 (`owner_requests`, `meetings`),
+Code: `api/app/services/newsroom.py`, `api/app/routers/newsroom.py`, migration 007 (`owner_requests`, `meetings`),
 `web/src/pages/Newsroom.tsx`, tests `test_newsroom*.py`.
 
 ## Demo for the owner
