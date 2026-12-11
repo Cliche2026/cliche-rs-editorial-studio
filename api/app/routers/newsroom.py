@@ -153,3 +153,28 @@ def meeting_work(mid: str, bg: BackgroundTasks, user: dict = Depends(require("ag
 def meeting_finish(mid: str, cancel: bool = False, user: dict = Depends(require("edit_content"))):
     newsroom.finish_meeting(mid, "cancelled" if cancel else "done")
     return {"ok": True}
+
+
+@router.get("/meetings/{mid}/presentation")
+def meeting_presentation(mid: str, user: dict = Depends(require("read"))):
+    try:
+        return newsroom.presentation(mid)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+class PlanEntry(BaseModel):
+    kind: str
+    id: str
+    when: str
+
+
+class ApproveAll(BaseModel):
+    plan: list[PlanEntry]
+
+
+@router.post("/meetings/{mid}/approve-all")
+def meeting_approve_all(mid: str, body: ApproveAll, user: dict = Depends(require("approve"))):
+    if "schedule" not in PERMISSIONS[user["role"]]:
+        raise HTTPException(403, "forbidden")
+    return newsroom.approve_all(mid, [p.model_dump() for p in body.plan], user)

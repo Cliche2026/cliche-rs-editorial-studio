@@ -5,6 +5,7 @@ import { api, post } from "../api";
 import { can, useUser } from "../auth";
 import { AvatarSpec, Face } from "../components/Avatar";
 import { Card, Empty, ErrorBox, Loading, Page, Score, StateBadge, TestBadge, dt, useAsync } from "../components/ui";
+import Deck from "./NewsroomDeck";
 
 type Person = {
   key: string; name: string; first: string; gender: "m" | "f"; title: string; avatar: AvatarSpec; photo?: string;
@@ -49,6 +50,7 @@ export default function Newsroom() {
   const [hours, setHours] = useState(24);
   const [selected, setSelected] = useState<string>("content_writer");
   const [speaking, setSpeaking] = useState<number | null>(null);
+  const [deck, setDeck] = useState(false);
   const timer = useRef<number | null>(null);
   const { data: cur } = useQuery<Meeting | null>({ queryKey: ["meeting"], queryFn: () => api("/api/newsroom/meetings/current"),
     refetchInterval: q => (q.state.data?.status === "working" ? 5_000 : 30_000) });
@@ -96,7 +98,7 @@ export default function Newsroom() {
   else if (phase === "presentation") centre = <>
     <div className="kicker !text-[#E2D2B0]">Prezentacija</div>
     <div className="serif text-2xl lg:text-3xl">Ekipa je spremna</div>
-    <div className="text-[13px] opacity-85 mt-1.5">{plural(cur!.items.length, "tekst čeka", "teksta čekaju", "tekstova čeka")} tvoju odluku, ispod stola.</div></>;
+    <button className="mt-3 rounded-full bg-[#F3EEE6] text-[#3d2f22] px-4 py-1.5 text-sm font-medium" onClick={() => setDeck(true)}>Otvori prezentaciju</button></>;
   else centre = <>
     <div className="kicker !text-[#E2D2B0]">Cliché redakcija</div>
     <div className="serif text-2xl lg:text-3xl">{t.plan_date ? "Plan za danas" : "Spremni za sastanak"}</div>
@@ -143,7 +145,14 @@ export default function Newsroom() {
 
           {phase === "topics" && <TopicPicker m={cur!} luka={by.trend_intelligence} cats={cats || []} done={refresh} />}
           {phase === "working" && <Progress m={cur!} by={by} done={refresh} />}
-          {phase === "presentation" && <Presentation m={cur!} by={by} done={refresh} />}
+          {phase === "presentation" && <Card>
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex -space-x-3">{["trend_intelligence", "designer", "web_publisher", "social_media", "editor_in_chief"].map(k => by[k] && <Face key={k} p={by[k]} size={44} className="ring-2 ring-white" />)}</div>
+              <div className="flex-1 min-w-[220px]"><div className="serif text-2xl leading-tight">Prezentacija je spremna</div>
+                <div className="text-sm text-[var(--color-muted)]">Teme, vizuali, izgled na sajtu i mrežama, plan objava, predlog za sponzorisanje i tvoja odluka.</div></div>
+              <button className="btn btn-primary" onClick={() => setDeck(true)}>Otvori prezentaciju</button>
+            </div></Card>}
+          {deck && cur && <Deck meetingId={cur.id} by={by} onClose={() => setDeck(false)} />}
         </div>
 
         <div className="space-y-5 min-w-0">
@@ -268,78 +277,6 @@ function Progress({ m, by, done }: { m: Meeting; by: Record<string, Person>; don
       <ErrorBox error={x.error} />
       <div className="flex justify-end mt-3"><button className="text-xs underline text-[var(--color-muted)]"
         onClick={() => x.run(async () => { await post(`/api/newsroom/meetings/${m.id}/finish`); done(); })}>Završi sastanak bez prezentacije</button></div>
-    </Card>
-  );
-}
-
-// ---------------------------------------------------------------- 3. presentation for approval
-function Presentation({ m, by, done }: { m: Meeting; by: Record<string, Person>; done: () => void }) {
-  const u = useUser(); const x = useAsync(); const qc = useQueryClient();
-  const items = m.items.filter(i => i.article_id);
-  const [k, setK] = useState(0);
-  const [comment, setComment] = useState("");
-  const [withSocial, setWithSocial] = useState(true);
-  const it = items[Math.min(k, items.length - 1)];
-  const { data: d } = useQuery<any>({ queryKey: ["article", it?.article_id], queryFn: () => api(`/api/articles/${it!.article_id}`), enabled: !!it });
-  const after = () => { setComment(""); qc.invalidateQueries({ queryKey: ["article"] }); done(); if (k < items.length - 1) setK(k + 1); };
-  const approve = () => x.run(async () => {
-    await post(`/api/articles/${it.article_id}/approve`, {});
-    if (withSocial) for (const s of d?.social || []) if (s.state_t === "awaiting_approval") await post(`/api/social/${s.id}/approve`, {}).catch(() => {});
-    after();
-  });
-  const revise = () => x.run(async () => { await post(`/api/articles/${it.article_id}/revision`, { comment }); after(); });
-  const reject = () => x.run(async () => { await post(`/api/articles/${it.article_id}/reject`, { comment }); after(); });
-  const decided = items.filter(i => !["awaiting_approval", "needs_human_decision"].includes(i.state)).length;
-  if (!it) return <Card title="Prezentacija"><Empty>Nijedan tekst nije stigao do kraja.</Empty>
-    <button className="btn btn-primary btn-sm mt-3" onClick={() => x.run(async () => { await post(`/api/newsroom/meetings/${m.id}/finish`); done(); })}>Završi sastanak</button></Card>;
-  const v = d?.version; const img = d?.assets?.find((a: any) => a.is_primary)?.url || d?.assets?.[0]?.url || it.image_url;
-  const qc0 = d?.reviews?.[0];
-  const open = ["awaiting_approval", "needs_human_decision"].includes(d?.article?.state || it.state);
-  return (
-    <Card title={<span className="flex items-center gap-2"><Face p={by.editor_in_chief} size={32} />Prezentacija · {k + 1} od {items.length}</span>} actions={
-      <div className="flex gap-1"><button className="btn btn-ghost btn-sm" disabled={k === 0} onClick={() => setK(k - 1)}>←</button>
-        <button className="btn btn-ghost btn-sm" disabled={k >= items.length - 1} onClick={() => setK(k + 1)}>→</button></div>}>
-      <div className="grid md:grid-cols-[1.1fr_1fr] gap-5">
-        <div className="rounded-xl overflow-hidden bg-[var(--color-ivory-2)] aspect-[4/3] grid place-items-center">{img ? <img src={img} className="w-full h-full object-cover" alt="" />
-          : <span className="text-sm text-[var(--color-muted)] flex items-center gap-2"><Face p={by.designer} size={28} />Nina još nije radila vizual za ovaj tekst</span>}</div>
-        <div className="min-w-0">
-          <div className="kicker">{d?.article?.category || it.category} <StateBadge s={d?.article?.state || it.state} /> <TestBadge on={d?.article?.is_test} /></div>
-          <h3 className="serif text-2xl md:text-3xl leading-tight mt-1">{v?.headline || it.title}</h3>
-          {v?.subtitle && <p className="text-[var(--color-ink-2)] mt-1">{v.subtitle}</p>}
-          {v?.intro && <p className="text-sm text-[var(--color-ink-2)] mt-3 line-clamp-5">{v.intro}</p>}
-          <div className="flex flex-wrap gap-3 mt-3 text-xs text-[var(--color-muted)]">
-            {qc0 && <span className="flex items-center gap-1.5"><Face p={by.quality_control} size={20} />Dušan: {qc0.recommendation === "pass" ? "u redu" : qc0.recommendation === "revise" ? "predlaže doradu" : "ne preporučuje"}</span>}
-            {d && <span>{(v?.body_md || "").split(/\s+/).filter(Boolean).length} reči · trošak €{Number(d.cost_eur || 0).toFixed(3)}</span>}
-            <Link to={`/approvals/${it.article_id}`} className="underline">Ceo tekst i izmene</Link>
-          </div>
-          {qc0?.summary && <p className="text-xs text-[var(--color-ink-2)] mt-2 line-clamp-3">{qc0.summary}</p>}
-        </div>
-      </div>
-      {d?.social?.length > 0 && <div className="mt-5">
-        <div className="label flex items-center gap-1.5"><Face p={by.social_media} size={20} />Teodora: objave za mreže</div>
-        <div className="flex gap-3 overflow-x-auto pb-1">{d.social.map((s: any) => (
-          <div key={s.id} className="w-44 shrink-0 rounded-lg border border-[var(--color-line)] overflow-hidden bg-white">
-            <div className="aspect-square bg-[var(--color-ivory-2)]">{s.assets?.[0]?.url && <img src={s.assets[0].url} className="w-full h-full object-cover" alt="" />}</div>
-            <div className="p-2"><div className="text-[10px] kicker">{s.channel_t.replace("_", " ")}</div><div className="text-[11.5px] line-clamp-3 text-[var(--color-ink-2)]">{s.caption}</div></div>
-          </div>))}</div>
-      </div>}
-      {can(u, "approve") && open ? <div className="mt-5 pt-4 border-t border-[var(--color-line)] space-y-3">
-        <input className="input" value={comment} onChange={e => setComment(e.target.value)} placeholder="Komentar za ekipu (obavezan za izmene)" />
-        <div className="flex flex-wrap items-center gap-2 justify-between">
-          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={withSocial} onChange={e => setWithSocial(e.target.checked)} />Odobri i objave za mreže</label>
-          <div className="flex flex-wrap gap-2">
-            <button className="btn btn-danger btn-sm" disabled={x.busy} onClick={reject}>Odbij</button>
-            <button className="btn btn-ghost btn-sm" disabled={x.busy || !comment.trim()} onClick={revise}>Traži izmene</button>
-            <button className="btn btn-primary btn-sm" disabled={x.busy} onClick={approve}>Odobri</button>
-          </div>
-        </div>
-        <p className="text-xs text-[var(--color-muted)]">Odobreno ide Marku. Vreme objave biraš u Kalendaru ili u punom pregledu teksta.</p>
-      </div> : <div className="mt-5 pt-4 border-t border-[var(--color-line)] text-sm text-[var(--color-muted)]">Odluka je doneta za ovaj tekst.</div>}
-      <ErrorBox error={x.error} />
-      <div className="flex items-center justify-between mt-4 text-sm">
-        <span className="text-[var(--color-muted)]">Odlučeno: {decided} od {items.length}</span>
-        <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => { await post(`/api/newsroom/meetings/${m.id}/finish`); done(); })}>Završi sastanak</button>
-      </div>
     </Card>
   );
 }
