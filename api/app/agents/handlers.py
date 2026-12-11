@@ -193,7 +193,7 @@ def notify_when_all_ready() -> None:
     n = db.val("select count(*) from articles where state = 'awaiting_approval'")
     if n and not db.val("select exists(select 1 from notifications where title = 'Sve je spremno za pregled' and created_at > now() - interval '30 minutes')"):
         notify.send("Sve je spremno za pregled", f"{n} paket(a): tekst, vizuali, objave za mreže i predlog vremena. Otvori Redakciju ili Odobravanje.",
-                    "info", "/approvals")
+                    "info", "/redakcija" if db.val("select exists(select 1 from meetings where status in ('working','presentation'))") else "/approvals")
 
 
 def internal_link_candidates(text: str, category: str | None, limit: int = 8) -> list[dict]:

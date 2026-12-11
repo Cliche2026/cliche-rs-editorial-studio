@@ -495,7 +495,7 @@ def presentation(meeting_id: str) -> dict:
     times = iter(_slots_from(now, db.setting("publish_slots", ["08:00", "11:00", "14:00", "18:00", "21:00"]), taken, len(items)))
     articles, plan, promo = [], [], []
     for i in items:
-        a = db.one("""select a.id, a.title, a.state::text state, a.is_test, a.scheduled_for, a.topic_id, c.name_sr category
+        a = db.one("""select a.id, a.title, a.state::text state, a.is_test, a.scheduled_for, a.topic_id, a.meta, c.name_sr category
                       from articles a left join categories c on c.id = a.category_id where a.id = %s""", [i["article_id"]])
         v = db.one("""select headline, subtitle, intro, body_md, tags, seo_title, meta_description, slug
                       from article_versions where id = (select current_version_id from articles where id = %s)""", [a["id"]]) or {}
@@ -532,7 +532,9 @@ def presentation(meeting_id: str) -> dict:
                               "why": f"Ocena za mreže {t['social_score'] or '—'}, trend {t['trend_score'] or '—'}.",
                               "audience": AUDIENCE.get(a["category"] or "", "žene 20–45, Srbija"),
                               "budget": "10–20 € tokom 3 dana" if score >= 75 else "5–10 € tokom 2 dana"})
+        meta = a["meta"] or {}
         articles.append({"id": str(a["id"]), "state": a["state"], "is_test": a["is_test"], "category": a["category"],
+                         "warnings": [{"kind": k, "text": meta[k]} for k in ("qc_warning", "stuck_reason", "qc_note") if meta.get(k)],
                          "version": v, "topic": t, "qc": q, "web_assets": web, "social": social,
                          "proposed_time": when.isoformat()})
     promo = sorted(promo, key=lambda p: -p["score"])[:2]
