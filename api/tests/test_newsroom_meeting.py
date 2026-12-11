@@ -57,10 +57,12 @@ def test_meeting_flow_to_presentation():
         assert db.val("select count(*) from approvals where article_id = %s and decision = 'approved'", [i["article_id"]]) == 0
     # the presentation: topics, visuals, site, social, plan, sponsoring proposal (no AI call, nothing paid)
     runs = db.val("select count(*) from agent_runs")
+    db.exec("""update articles set meta = meta || '{"qc_note": "Naslov je i dalje dug."}' where id = %s""", [cur["items"][0]["article_id"]])
     p = c.get(f"/api/newsroom/meetings/{m['id']}/presentation", headers=hd)
     assert p.status_code == 200, p.text
     p = p.json()
-    assert len(p["articles"]) == 2 and p["plan"] and "samo predlog" in p["sponsoring_note"]
+    assert len(p["articles"]) == 2 and p["plan"]
+    assert {"kind": "qc_note", "text": "Naslov je i dalje dug."} in p["articles"][0]["warnings"] and "samo predlog" in p["sponsoring_note"]
     assert db.val("select count(*) from agent_runs") == runs
     whens = [x["when"] for x in p["plan"] if x["kind"] == "article"]
     assert len(set(whens)) == len(whens)              # one article per slot

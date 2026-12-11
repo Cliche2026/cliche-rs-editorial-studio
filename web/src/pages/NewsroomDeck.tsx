@@ -34,6 +34,13 @@ function Md({ text }: { text: string }) {
   return <>{blocks}</>;
 }
 
+const WARN: Record<string, string> = { qc_warning: "Dušan ne preporučuje objavu", stuck_reason: "Korak je preskočen", qc_note: "Primedbe posle dorada" };
+function Warnings({ w }: { w?: { kind: string; text: string }[] }) {
+  if (!w?.length) return null;
+  return <div className="space-y-1.5 my-3">{w.map(x => <div key={x.kind} className={`rounded-lg border px-3 py-2 text-sm ${x.kind === "qc_note" ? "border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E]" : "border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328]"}`}>
+    <b>{WARN[x.kind] || x.kind}:</b> {x.text}</div>)}</div>;
+}
+
 function Speaker({ p, text }: { p: P; text: string }) {
   return <div className="flex items-center gap-3 mb-5"><Face p={p} size={44} /><div><div className="text-sm font-semibold">{p.name} <span className="text-[var(--color-muted)] font-normal">· {p.title}</span></div>
     <div className="text-[var(--color-ink-2)] text-[15px]">{text}</div></div></div>;
@@ -88,7 +95,7 @@ export default function Deck({ meetingId, by, onClose }: { meetingId: string; by
         <figcaption className="p-2 text-[11px] leading-tight"><b>{v.label}</b><br /><span className="text-[var(--color-muted)] line-clamp-1">{v.title}</span></figcaption></figure>)}</div>
       {!allVisuals.length && <p className="text-[var(--color-muted)]">Nema vizuala: tekstovi nisu stigli do mene.</p>}</>; break;
     case "site": { const img = a.web_assets[0]?.url; body = <>
-      <Speaker p={by.web_publisher} text="Ovako će tekst izgledati na cliche.rs." />{picker}
+      <Speaker p={by.web_publisher} text="Ovako će tekst izgledati na cliche.rs." />{picker}<Warnings w={a.warnings} />
       <div className="rounded-2xl border border-[var(--color-line)] bg-white overflow-hidden shadow-sm">
         <div className="flex items-center gap-2 px-4 py-2 bg-[var(--color-ivory-2)] border-b border-[var(--color-line)] text-xs text-[var(--color-muted)]">
           <span className="w-2.5 h-2.5 rounded-full bg-[#E2C3BD]" /><span className="w-2.5 h-2.5 rounded-full bg-[#EBD3A0]" /><span className="w-2.5 h-2.5 rounded-full bg-[#C8DCC9]" />
@@ -136,6 +143,7 @@ export default function Deck({ meetingId, by, onClose }: { meetingId: string; by
               {" · "}<Link to={`/approvals/${ar.id}`} className="underline" onClick={onClose}>ceo tekst</Link></div></div>
           <StateBadge s={ar.state} />
         </div>
+        <Warnings w={ar.warnings} />
         {open && can(u, "approve") && <div className="flex flex-wrap gap-2 mt-3">
           <input className="input flex-1 min-w-[200px]" placeholder="Komentar (obavezan za izmene)" value={comment[ar.id] || ""} onChange={e => setComment({ ...comment, [ar.id]: e.target.value })} />
           <button className="btn btn-danger btn-sm" disabled={x.busy} onClick={() => x.run(async () => { await post(`/api/articles/${ar.id}/reject`, { comment: comment[ar.id] || "" }); await refresh(); })}>Odbij</button>
