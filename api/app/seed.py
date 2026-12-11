@@ -170,6 +170,20 @@ TEMPLATES = [
     ("sponsored_ig", "Sponzorisani sadržaj — Instagram", "sponsored_ig", 1080, 1350),
 ]
 
+# Canva brand templates made in the owner's Canva account (folder "Cliché Studio šabloni") on 2026-12-11.
+# Data fields: KICKER, TITLE, IMAGE on all; BODY also on ig_carousel, ig_story, horoscope_ig, horoscope_story.
+# Used only when the Canva integration is live; otherwise the internal renderer draws the same layouts.
+CANVA_BRAND_TEMPLATES = {
+    "web_featured": "EAHdaKUXIFs",
+    "ig_post": "EAHdaF3NKSc",
+    "ig_carousel": "EAHdaKa18EI",
+    "ig_story": "EAHdaG8V_2c",
+    "fb_post": "EAHdaEJZ_FM",
+    "horoscope_ig": "EAHdaCLjqec",
+    "horoscope_story": "EAHdaJsprfc",
+    "sponsored_ig": "EAHdaDyHlpQ",
+}
+
 # Prices verified on developers.openai.com/api/docs/pricing on 2026-12-09 (USD per 1M tokens).
 PRICES = [
     ("openai", "gpt-6-luna", "text", 0.10, 0.01, 0.50, None, "cheap"),
@@ -225,9 +239,17 @@ def seed(owner_email: str | None = None, owner_password: str | None = None, owne
             c.execute("""insert into zodiac_signs values (%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict (key) do nothing""",
                       [key, o, sr, en, rng, el, mod, ruler, Jsonb(traits)])
         for key, name, fmt, w, h in TEMPLATES:
-            c.execute("""insert into design_templates(key, name, format, width, height, layout)
-                         values (%s,%s,%s,%s,%s,%s) on conflict (key) do nothing""",
-                      [key, name, fmt, w, h, Jsonb(_layout(key if key in ("horoscope_ig", "sponsored_ig") else fmt))])
+            canva_id = CANVA_BRAND_TEMPLATES.get(key)
+            c.execute("""insert into design_templates(key, name, format, width, height, layout, engine, canva_brand_template_id)
+                         values (%s,%s,%s,%s,%s,%s,%s,%s)
+                         on conflict (key) do update set
+                           canva_brand_template_id = coalesce(design_templates.canva_brand_template_id,
+                                                              excluded.canva_brand_template_id),
+                           engine = case when design_templates.canva_brand_template_id is null
+                                         and excluded.canva_brand_template_id is not null
+                                         then 'canva' else design_templates.engine end""",
+                      [key, name, fmt, w, h, Jsonb(_layout(key if key in ("horoscope_ig", "sponsored_ig") else fmt)),
+                       "canva" if canva_id else "internal", canva_id])
         for prov, model, kind, i_, ci, o_, per_img, tier in PRICES:
             c.execute("""insert into model_prices(provider, model, kind, input_per_m_usd, cached_input_per_m_usd,
                          output_per_m_usd, per_image_usd, tier, verified_at, source_url)
