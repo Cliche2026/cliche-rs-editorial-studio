@@ -55,6 +55,26 @@ def test_meeting_flow_to_presentation():
     assert states <= {"awaiting_approval", "needs_human_decision", "failed"}, states
     for i in cur["items"]:
         assert db.val("select count(*) from approvals where article_id = %s and decision = 'approved'", [i["article_id"]]) == 0
+    # the presentation: topics, visuals, site, social, plan, sponsoring proposal (no AI call, nothing paid)
+    runs = db.val("select count(*) from agent_runs")
+    p = c.get(f"/api/newsroom/meetings/{m['id']}/presentation", headers=hd)
+    assert p.status_code == 200, p.text
+    p = p.json()
+    assert len(p["articles"]) == 2 and p["plan"] and "samo predlog" in p["sponsoring_note"]
+    assert db.val("select count(*) from agent_runs") == runs
+    whens = [x["when"] for x in p["plan"] if x["kind"] == "article"]
+    assert len(set(whens)) == len(whens)              # one article per slot
+    ed = login("editor@test.rs")
+    assert c.post(f"/api/newsroom/meetings/{m['id']}/approve-all", headers=ed, json={"plan": []}).status_code == 403
+    r = c.post(f"/api/newsroom/meetings/{m['id']}/approve-all", headers=hd,
+               json={"plan": [{"kind": x["kind"], "id": x["id"], "when": x["when"]} for x in p["plan"]]})
+    assert r.status_code == 200 and not r.json()["errors"], r.text
+    for a in p["articles"]:
+        st = db.val("select state::text from articles where id = %s", [a["id"]])
+        assert st in ("scheduled", "needs_human_decision", "failed"), st     # only what awaited approval is scheduled
+    ids = [a["id"] for a in p["articles"]]
+    assert db.val("""select count(*) from publications where content_key = any(%s)
+                     or content_key in (select id::text from social_posts where article_id::text = any(%s))""", [ids, ids]) == 0
     assert c.post(f"/api/newsroom/meetings/{m['id']}/finish", headers=hd).status_code == 200
     assert c.get("/api/newsroom/meetings/current", headers=hd).json() is None
 

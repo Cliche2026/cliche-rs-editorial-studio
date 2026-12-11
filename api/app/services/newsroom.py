@@ -452,3 +452,116 @@ def busy_people(m: dict | None) -> dict[str, list[str]]:
         if i["who"] and not i["ready"]:
             out.setdefault(i["who"], []).append(i["title"])
     return out
+
+
+# ======================================================================== the presentation
+# One window, in order: topics, visuals, on the site, on social, publishing plan, sponsoring proposal, decision.
+# Everything comes from what the team already made: no AI call. Sponsoring is only a proposal: nothing is paid or started.
+CHANNEL_OFFSET_MIN = {"website": 0, "facebook": 15, "instagram_feed": 60, "instagram_carousel": 60, "instagram_story": 180}
+AUDIENCE = {
+    "Lepota": "žene 20–45, Srbija, interesovanja: nega kože, šminka, kozmetika",
+    "Moda": "žene 20–40, Beograd i Novi Sad, interesovanja: moda, šoping, modni brendovi",
+    "Zdravlje": "žene i muškarci 25–50, Srbija, interesovanja: zdrav život, fitnes, ishrana",
+    "Zabava": "18–40, Srbija, interesovanja: poznati, film, muzika",
+    "Lifestyle": "žene 22–45, gradovi u Srbiji, interesovanja: putovanja, dom, restorani",
+}
+
+
+def _slots_from(now_local: datetime, slots: list[str], taken: set[datetime], n: int) -> list[datetime]:
+    out, day = [], now_local.date()
+    while len(out) < n:
+        for s in slots or ["11:00"]:
+            hh, mm = (int(x) for x in s.split(":"))
+            t = datetime(day.year, day.month, day.day, hh, mm, tzinfo=now_local.tzinfo)
+            if t > now_local + timedelta(hours=1) and t not in taken:
+                out.append(t)
+                taken.add(t)
+                if len(out) == n:
+                    break
+        day += timedelta(days=1)
+    return out
+
+
+def presentation(meeting_id: str) -> dict:
+    from zoneinfo import ZoneInfo
+    m = db.one("select * from meetings where id = %s", [meeting_id])
+    if not m:
+        raise ValueError("meeting_not_found")
+    items = [i for i in _items(m) if i["article_id"]]
+    tz = ZoneInfo("Europe/Belgrade")
+    now = datetime.now(tz)
+    taken = {r["t"].astimezone(tz) for r in db.all(
+        "select scheduled_for t from articles where scheduled_for > now() and state in ('scheduled','approved')") if r["t"]}
+    times = iter(_slots_from(now, db.setting("publish_slots", ["08:00", "11:00", "14:00", "18:00", "21:00"]), taken, len(items)))
+    articles, plan, promo = [], [], []
+    for i in items:
+        a = db.one("""select a.id, a.title, a.state::text state, a.is_test, a.scheduled_for, a.topic_id, c.name_sr category
+                      from articles a left join categories c on c.id = a.category_id where a.id = %s""", [i["article_id"]])
+        v = db.one("""select headline, subtitle, intro, body_md, tags, seo_title, meta_description, slug
+                      from article_versions where id = (select current_version_id from articles where id = %s)""", [a["id"]]) or {}
+        t = db.one("""select headline, angle, relevance_score, trend_score, seo_score, social_score, local_score, originality_score,
+                             description from topics where id = %s""", [a["topic_id"]]) if a["topic_id"] else None
+        q = db.one("""select q.recommendation, q.summary, q.scores, q.risk_level from quality_reviews q
+                      join articles a on a.current_version_id = q.article_version_id where a.id = %s
+                      order by q.created_at desc limit 1""", [a["id"]])
+        web = [{**x, "url": media_url(x["storage_path"])} for x in db.all(
+            """select id, format, origin, alt_text, storage_path, is_primary from visual_assets
+               where article_id = %s and social_post_id is null and active order by is_primary desc, created_at desc""", [a["id"]])]
+        social = []
+        for s in db.all("""select id, channel::text channel, caption, hashtags, slides, asset_ids, state::text state, scheduled_for
+                           from social_posts where article_id = %s and state <> 'rejected' order by created_at""", [a["id"]]):
+            s["assets"] = [{**x, "url": media_url(x["storage_path"])} for x in db.all(
+                """select v.id, v.format, v.storage_path from unnest(%s::uuid[]) with ordinality u(id, ord)
+                   join visual_assets v on v.id = u.id order by u.ord""", [s["asset_ids"]])]
+            s.pop("asset_ids", None)
+            social.append(s)
+        when = a["scheduled_for"].astimezone(tz) if a["scheduled_for"] else next(times)
+        plan.append({"kind": "article", "id": str(a["id"]), "article_id": str(a["id"]), "channel": "website", "title": v.get("headline") or a["title"],
+                     "when": when.isoformat(), "state": a["state"]})
+        for s in social:
+            st = s["scheduled_for"].astimezone(tz) if s["scheduled_for"] else when + timedelta(minutes=CHANNEL_OFFSET_MIN.get(s["channel"], 60))
+            plan.append({"kind": "social", "id": str(s["id"]), "article_id": str(a["id"]), "channel": s["channel"], "title": v.get("headline") or a["title"],
+                         "when": st.isoformat(), "state": s["state"]})
+        if t:
+            score = (t["social_score"] or 0) * 0.6 + (t["trend_score"] or 0) * 0.4
+            post = next((s for s in social if s["channel"] in ("instagram_carousel", "instagram_feed")), None)
+            if post:
+                promo.append({"article_id": str(a["id"]), "post_id": str(post["id"]), "channel": post["channel"],
+                              "title": v.get("headline") or a["title"], "score": round(score),
+                              "image_url": post["assets"][0]["url"] if post["assets"] else None,
+                              "why": f"Ocena za mreže {t['social_score'] or '—'}, trend {t['trend_score'] or '—'}.",
+                              "audience": AUDIENCE.get(a["category"] or "", "žene 20–45, Srbija"),
+                              "budget": "10–20 € tokom 3 dana" if score >= 75 else "5–10 € tokom 2 dana"})
+        articles.append({"id": str(a["id"]), "state": a["state"], "is_test": a["is_test"], "category": a["category"],
+                         "version": v, "topic": t, "qc": q, "web_assets": web, "social": social,
+                         "proposed_time": when.isoformat()})
+    promo = sorted(promo, key=lambda p: -p["score"])[:2]
+    return {"meeting_id": str(m["id"]), "status": m["status"], "articles": articles,
+            "plan": sorted(plan, key=lambda p: p["when"]), "sponsoring": promo,
+            "sponsoring_note": "Ovo je samo predlog. Ništa se ne plaća i nijedna reklama se ne pokreće iz Studija."}
+
+
+def approve_all(meeting_id: str, plan: list[dict], user: dict) -> dict:
+    """Owner's "Odobri sve i zakaži po planu": every article and post still awaiting approval is approved and
+    scheduled at the time shown in the plan (the owner may have changed it). Goes through the normal approval gate."""
+    from . import publishing
+    done, errors = [], []
+    pres = {p["id"]: p for p in presentation(meeting_id)["plan"]}
+    for p in sorted(plan, key=lambda x: 0 if x.get("kind") == "article" else 1):
+        if p.get("id") not in pres:
+            continue
+        when = datetime.fromisoformat(p["when"])
+        try:
+            if p["kind"] == "article":
+                st = db.val("select state::text from articles where id = %s", [p["id"]])
+                if st == "awaiting_approval":
+                    publishing.approve_article(p["id"], user, "Odobreno na sastanku", when)
+                    done.append(p["id"])
+            else:
+                st = db.val("select state::text from social_posts where id = %s", [p["id"]])
+                if st in ("awaiting_approval", "draft"):
+                    publishing.approve_social(p["id"], user, when, "Odobreno na sastanku")
+                    done.append(p["id"])
+        except Exception as e:
+            errors.append({"id": p["id"], "error": str(e)[:200]})
+    return {"approved": len(done), "errors": errors}

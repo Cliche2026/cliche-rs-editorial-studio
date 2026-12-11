@@ -65,6 +65,11 @@ Reports at the table are built from DB records only (no AI calls). Side panel: g
 Editor-in-Chief: instruction that goes into the next daily plan as `owner_instructions`; others: their run-now action).
 Code: `api/app/services/newsroom.py`, `api/app/routers/newsroom.py`, migration 007 (`owner_requests`, `meetings`),
 `web/src/pages/Newsroom.tsx`, tests `test_newsroom*.py`.
+Presentation (`web/src/pages/NewsroomDeck.tsx`, `GET /api/newsroom/meetings/{id}/presentation`): full-screen, 7 slides: topics with
+scores, all visuals, article as it will look on cliche.rs, Instagram/Facebook phone previews, publishing plan (editable times from
+`publish_slots`; FB +15 min, IG +1 h, story +3 h), sponsoring proposal (top posts by social+trend score, audience and rough amount;
+proposal only, nothing paid or started), decision per article or "Odobri sve i zakaži po planu" (`POST .../approve-all`, normal
+approval gate, needs approve + schedule permissions).
 
 ## Demo for the owner
 `python -m app.demo` runs one full editorial day in test mode against a separate database (use `DATABASE_URL=.../studio_demo`):
