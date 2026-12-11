@@ -44,6 +44,7 @@ export function ApprovalDetail() {
   const act = (path: string, body: any = {}) => a.run(async () => { await post(path, body); refresh(); });
   const canApprove = can(u, "approve");
   const inReview = ["awaiting_approval", "needs_human_decision"].includes(art.state);
+  const working = ["writing", "qc_review", "revision", "visuals", "social_prep"].includes(art.state);
   const primary = data.assets.find((x: any) => x.active && x.is_primary) || data.assets.find((x: any) => x.active);
   const review = data.reviews[0];
   const extra = v?.extra || {};
@@ -51,6 +52,9 @@ export function ApprovalDetail() {
     <Page kicker={`${art.section || art.category || ""} · v${v?.version_no}`} title={(v?.headline || art.title)}
       actions={<><Link to="/approvals" className="btn btn-ghost btn-sm">← {t("approvals")}</Link><StateBadge s={art.state} /><TestBadge on={art.is_test} /></>}>
       <ErrorBox error={a.error} />
+      {working && <div className="card p-3 mb-4 text-sm border-[var(--color-warn)]">
+        <b>Paket je još u izradi</b> (trenutno: <StateBadge s={art.state} />). Tekst, vizuali i objave za mreže stižu zajedno na pregled
+        kad sve bude gotovo; tada dobijaš obaveštenje „Sve je spremno za pregled“.</div>}
       <div className="grid lg:grid-cols-[1fr_340px] gap-6">
         <div className="min-w-0">
           <Tabs active={tab} onChange={setTab} tabs={[["preview", t("preview")], ["social", `${t("social")} (${data.social.length})`], ["seo", "SEO i izvori"],
@@ -123,7 +127,7 @@ export function ApprovalDetail() {
             <button className="btn btn-primary w-full justify-center" onClick={() => act(`/api/articles/${id}/schedule`, { when: new Date(when).toISOString() })}>{t("schedule")}</button></Card>}
           {canApprove && art.state === "scheduled" && <Card title="Zakazano"><p className="text-sm mb-3">{dt(art.scheduled_for)}</p>
             <button className="btn btn-ghost w-full justify-center" onClick={() => act(`/api/articles/${id}/unschedule`)}>Otkaži termin</button></Card>}
-          {can(u, "edit_content") && !["published", "publishing"].includes(art.state) && <Card title="Uređivanje">
+          {can(u, "edit_content") && !working && !["published", "publishing"].includes(art.state) && <Card title="Uređivanje">
             <div className="grid gap-2">
               <button className="btn btn-ghost justify-center" onClick={() => setEditing(true)}>{t("edit")} tekst</button>
               {inReview && <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/regenerate-visuals`)}>Nove vizuale</button>}
