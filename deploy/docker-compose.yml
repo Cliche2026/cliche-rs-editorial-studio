@@ -22,7 +22,8 @@ services:
     environment:
       DATABASE_URL: postgresql://studio:${POSTGRES_PASSWORD}@db:5432/studio
       STUDIO_ENV: production
-    volumes: [storage:/data/storage]
+    # secrets: OAuth refresh tokens (Canva, Google) that rotate; must survive rebuilds, not in backups of storage
+    volumes: [storage:/data/storage, secrets:/data/secrets]
     depends_on: { db: { condition: service_healthy } }
 
   n8n:
@@ -69,4 +70,4 @@ services:
     entrypoint: ["sh", "-c", "while true; do sh /backup.sh; sleep 86400; done"]
     depends_on: { db: { condition: service_healthy } }
 
-volumes: { db: {}, storage: {}, n8n: {}, caddy: {}, backups: {} }
+volumes: { db: {}, storage: {}, secrets: {}, n8n: {}, caddy: {}, backups: {} }

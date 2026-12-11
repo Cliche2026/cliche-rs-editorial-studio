@@ -17,7 +17,7 @@ COPY db/ db/
 COPY agents/ agents/
 COPY brand/ brand/
 COPY --from=web /web/dist web/dist
-RUN useradd -r -u 10001 studio && mkdir -p /data/storage && chown -R studio /data
+RUN useradd -r -u 10001 studio && mkdir -p /data/storage /data/secrets && chmod 700 /data/secrets && chown -R studio /data
 USER studio
 WORKDIR /app/api
 EXPOSE 8000

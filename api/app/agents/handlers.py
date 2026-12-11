@@ -296,7 +296,7 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                    slugify(o.get("slug") or o["headline"]), _j(verified_sources), _j(o.get("internal_links", [])),
                    o.get("visual_brief", ""), o.get("social_angle", ""), o.get("revision_notes", "") or "Nacrt"])
         c.execute("update articles set state = 'qc_review' where id = %s", [article["id"]])
-        c.execute("update tasks set status = 'done' where id = %s", [task_id])
+        c.execute("update tasks set status = 'done', last_error = null where id = %s", [task_id])
     return {"run_id": res.run_id, "article_id": str(article["id"]), "simulated": res.simulated}
 
 

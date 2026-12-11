@@ -153,7 +153,7 @@ errors)
 from app import db
 for r in db.all(\"select created_at, title, body from notifications where level in ('error','warning') order by created_at desc limit 10\"):
     print(r['created_at'].strftime('%d.%m %H:%M'), r['title'], '|', r['body'])
-for r in db.all(\"select status, last_error from tasks where last_error is not null order by updated_at desc limit 5\"):
+for r in db.all(\"select status, last_error from tasks where last_error is not null and status <> 'done' order by updated_at desc limit 5\"):
     print('zadatak', r['status'], '|', r['last_error'])
 " ;;
 reset-content)
