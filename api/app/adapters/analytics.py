@@ -1,6 +1,7 @@
 """Read-only analytics: GA4 Data API, Search Console, Meta Insights, plus internal Studio metrics.
 Without credentials each source writes clearly flagged simulated rows (is_simulated = true), which the dashboard
 labels "SIMULACIJA"; a missing value is stored as NULL and shown as unavailable, never as zero."""
+import base64
 import hashlib
 import json
 import time
@@ -16,8 +17,16 @@ from .base import integration, is_live, secret, set_status
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 
+def service_account() -> dict:
+    """The key is stored on the server as base64 (one line, written by `studio.sh google-key`) or as raw JSON."""
+    raw = (secret("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
+    if raw and not raw.startswith("{"):
+        raw = base64.b64decode(raw).decode()
+    return json.loads(raw or "{}")
+
+
 def _google_token(scope: str) -> str:
-    sa = json.loads(secret("GOOGLE_SERVICE_ACCOUNT_JSON") or "{}")
+    sa = service_account()
     now = int(time.time())
     assertion = jwt.encode({"iss": sa["client_email"], "scope": scope, "aud": TOKEN_URL, "iat": now, "exp": now + 3600},
                            sa["private_key"], algorithm="RS256")
@@ -90,6 +99,26 @@ def collect_gsc(day: date) -> dict:
         _store("gsc", "clicks", day, x["clicks"], "query", x["keys"][0])
     set_status("gsc", "connected")
     return {"simulated": False, "rows": len(rows)}
+
+
+def check(key: str) -> dict:
+    """Free read-only access check for GA4 / Search Console (no data is stored)."""
+    sa = service_account()
+    if key == "ga4":
+        pid = integration("ga4")["config"].get("property_id")
+        if not pid:
+            return {"ok": False, "error": "U podešavanjima upiši property_id (samo broj, npr. 123456789)."}
+        tok = _google_token("https://www.googleapis.com/auth/analytics.readonly")
+        r = httpx.get(f"https://analyticsdata.googleapis.com/v1beta/properties/{pid}/metadata",
+                      headers={"Authorization": f"Bearer {tok}"}, timeout=30)
+    else:
+        site = integration("gsc")["config"].get("site_url")
+        tok = _google_token("https://www.googleapis.com/auth/webmasters.readonly")
+        r = httpx.get(f"https://www.googleapis.com/webmasters/v3/sites/{quote(site, safe='')}",
+                      headers={"Authorization": f"Bearer {tok}"}, timeout=30)
+    ok = r.status_code == 200
+    set_status(key, "connected" if ok else "error", None if ok else r.text[:200])
+    return {"ok": ok, "service_account": sa.get("client_email"), **({} if ok else {"error": r.text[:300]})}
 
 
 def collect_meta(day: date) -> dict:

@@ -3,6 +3,7 @@
 #   bash deploy/studio.sh install            first install: Docker, firewall, secrets, start, n8n workflows, owner account
 #   bash deploy/studio.sh owner              create the owner account or reset its password (typed hidden)
 #   bash deploy/studio.sh secret NAME        enter one integration key, typed hidden (e.g. CANVA_CLIENT_ID)
+#   bash deploy/studio.sh google-key         paste the Google service-account JSON key (multi-line, hidden)
 #   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
 #   bash deploy/studio.sh update             pull the latest version and restart
 #   bash deploy/studio.sh status | logs | backup
@@ -104,6 +105,20 @@ secret)
   setenv "$name" "$val"; unset val
   "${DC[@]}" up -d api >/dev/null
   echo "$name je sačuvan na serveru i Studio je ponovo pokrenut. U Studiju: Podešavanja → Integracije → Proveri vezu." ;;
+google-key)
+  # Google service-account JSON is multi-line: read the paste until it is complete JSON, store it as one base64 line.
+  echo "Nalepi ceo sadržaj JSON ključa (od { do }). Ne prikazuje se; završava se sam kad je ključ ceo."
+  buf=""
+  while IFS= read -r -s line; do
+    buf+="$line"$'\n'
+    if printf '%s' "$buf" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["private_key"] and d["client_email"]' 2>/dev/null; then ok=1; break; fi
+  done
+  [ "${ok:-}" = 1 ] || { echo "Ključ nije ceo ili nije ispravan JSON. Ništa nije promenjeno, pokušaj ponovo."; exit 1; }
+  email=$(printf '%s' "$buf" | python3 -c 'import json,sys; print(json.load(sys.stdin)["client_email"])')
+  setenv GOOGLE_SERVICE_ACCOUNT_JSON "$(printf '%s' "$buf" | base64 -w0)"; unset buf line
+  "${DC[@]}" up -d api >/dev/null
+  echo "Ključ je sačuvan na serveru. Servisni nalog: $email"
+  echo "Ovu adresu dodaj kao Viewer u GA4 i kao korisnika u Search Console." ;;
 domain)
   dom="${2:?primer: bash deploy/studio.sh domain studio.cliche.rs}"
   setenv STUDIO_DOMAIN "$dom"; setenv STUDIO_PUBLIC_URL "https://$dom"
@@ -119,5 +134,5 @@ logs)
 backup)
   "${DC[@]}" exec -T backup sh /backup.sh ;;
 *)
-  sed -n 2,10p "$0" ;;
+  sed -n 2,11p "$0" ;;
 esac

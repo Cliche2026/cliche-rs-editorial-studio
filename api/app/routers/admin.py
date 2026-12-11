@@ -370,6 +370,9 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             return {"ok": ok, "me": r.json()}
         if key == "canva":
             return canva_ad.capabilities()
+        if key in ("ga4", "gsc"):
+            from ..adapters import analytics
+            return analytics.check(key)
         if key == "wp_archive":
             from ..adapters.wordpress import import_archive
             return import_archive(pages=1)
