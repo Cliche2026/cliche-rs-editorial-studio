@@ -6,6 +6,7 @@
 #   bash deploy/studio.sh google-key FILE    store a Google service-account JSON key from a file (file is shredded)
 #   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
 #   bash deploy/studio.sh update             pull the latest version and restart
+#   bash deploy/studio.sh reset-content      empty test articles/topics/visuals/approvals (asks to type OBRIŠI)
 #   bash deploy/studio.sh status | logs | backup
 # Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
 set -euo pipefail
@@ -130,10 +131,12 @@ update)
   wait_api; echo "Ažurirano." ;;
 status)
   "${DC[@]}" ps ;;
+reset-content)
+  "${DC[@]}" exec api python -m app.reset_content ;;
 logs)
   "${DC[@]}" logs --tail=80 api n8n caddy ;;
 backup)
   "${DC[@]}" exec -T backup sh /backup.sh ;;
 *)
-  sed -n 2,11p "$0" ;;
+  sed -n 2,12p "$0" ;;
 esac

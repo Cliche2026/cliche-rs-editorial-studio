@@ -86,7 +86,7 @@ INTEGRATIONS = [
     ("gsc", "Google Search Console (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"site_url": "sc-domain:cliche.rs"}),
     ("wp_archive", "cliche.rs arhiva (javni REST, čitanje)", False, [], {"base_url": "https://cliche.rs", "per_page": 100}),
     ("telegram", "Telegram obaveštenja", False, ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"], {}),
-    ("n8n", "n8n orkestracija", False, ["N8N_WEBHOOK_SECRET", "STUDIO_SERVICE_TOKEN"], {}),
+    ("n8n", "n8n orkestracija", False, ["STUDIO_SERVICE_TOKEN"], {}),
 ]
 
 SETTINGS = {

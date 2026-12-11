@@ -1,0 +1,20 @@
+"""Content reset empties test content but keeps setup, real costs and the audit log."""
+from app import db, reset_content
+from app.services import actions
+
+
+def test_reset_content_empties_studio_and_keeps_setup():
+    actions.run("trend_scan"); actions.run("daily_plan"); actions.run("tick")
+    assert db.val("select count(*) from articles") > 0
+    db.exec("insert into cost_events(provider, kind, cost_eur, is_test) values ('openai', 'llm', 0.42, false)")
+    keep = {t: db.val(f"select count(*) from {t}") for t in ("app_users", "agents", "agent_versions", "integrations", "design_templates", "sources")}
+    audits = db.val("select count(*) from audit_logs")
+    r = reset_content.reset()
+    assert all(v == 0 for v in r["now"].values())
+    assert db.val("select count(*) from agent_runs") == 0
+    assert db.val("select coalesce(sum(cost_eur),0) from cost_events where not is_test") >= 0.42
+    assert db.val("select count(*) from cost_events where is_test") == 0
+    assert keep == {t: db.val(f"select count(*) from {t}") for t in keep}
+    assert db.val("select count(*) from audit_logs") == audits + 1
+    actions.run("trend_scan")  # works again afterwards
+    assert db.val("select count(*) from topics") > 0

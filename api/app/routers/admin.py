@@ -370,6 +370,12 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             return {"ok": ok, "me": r.json()}
         if key == "canva":
             return canva_ad.capabilities()
+        if key == "n8n":
+            last = db.one("""select count(*) n, max(started_at) last_at, count(*) filter (where status::text = 'failed') failed
+                             from workflow_executions where started_at > now() - interval '24 hours'""")
+            ok = last["n"] > 0
+            set_status(key, "connected" if ok else "error", None if ok else "no n8n calls in the last 24h")
+            return {"ok": ok, "calls_24h": last["n"], "failed_24h": last["failed"], "last_call": last["last_at"]}
         if key in ("ga4", "gsc"):
             from ..adapters import analytics
             return analytics.check(key)
