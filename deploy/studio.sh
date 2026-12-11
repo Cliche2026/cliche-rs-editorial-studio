@@ -3,7 +3,7 @@
 #   bash deploy/studio.sh install            first install: Docker, firewall, secrets, start, n8n workflows, owner account
 #   bash deploy/studio.sh owner              create the owner account or reset its password (typed hidden)
 #   bash deploy/studio.sh secret NAME        enter one integration key, typed hidden (e.g. CANVA_CLIENT_ID)
-#   bash deploy/studio.sh google-key         paste the Google service-account JSON key (multi-line, hidden)
+#   bash deploy/studio.sh google-key FILE    store a Google service-account JSON key from a file (file is shredded)
 #   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
 #   bash deploy/studio.sh update             pull the latest version and restart
 #   bash deploy/studio.sh status | logs | backup
@@ -106,25 +106,26 @@ secret)
   "${DC[@]}" up -d api >/dev/null
   echo "$name je sačuvan na serveru i Studio je ponovo pokrenut. U Studiju: Podešavanja → Integracije → Proveri vezu." ;;
 google-key)
-  # Google service-account JSON is multi-line: read the paste until it is complete JSON, store it as one base64 line.
-  echo "Nalepi ceo sadržaj JSON ključa (od { do }). Ne prikazuje se; završava se sam kad je ključ ceo."
-  buf=""
-  while IFS= read -r -s line; do
-    buf+="$line"$'\n'
-    if printf '%s' "$buf" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["private_key"] and d["client_email"]' 2>/dev/null; then ok=1; break; fi
-  done
-  [ "${ok:-}" = 1 ] || { echo "Ključ nije ceo ili nije ispravan JSON. Ništa nije promenjeno, pokušaj ponovo."; exit 1; }
-  email=$(printf '%s' "$buf" | python3 -c 'import json,sys; print(json.load(sys.stdin)["client_email"])')
-  setenv GOOGLE_SERVICE_ACCOUNT_JSON "$(printf '%s' "$buf" | base64 -w0)"; unset buf line
+  # Safe entry: save the key to a file first (cat always exists, so a paste can never spill into the shell),
+  # then: bash deploy/studio.sh google-key /root/gk.json   -> validated, stored as one base64 line, file shredded.
+  f="${2:?primer: bash deploy/studio.sh google-key /root/gk.json}"
+  [ -s "$f" ] || { echo "Fajl $f ne postoji ili je prazan."; exit 1; }
+  if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["private_key"] and d["client_email"]' "$f" 2>/dev/null; then
+    echo "Fajl nije ispravan JSON ključ (možda paste nije ceo). Obriši ga: shred -u $f  pa ponovi."; exit 1
+  fi
+  email=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_email"])' "$f")
+  setenv GOOGLE_SERVICE_ACCOUNT_JSON "$(base64 -w0 < "$f")"
+  shred -u "$f" 2>/dev/null || rm -f "$f"
   "${DC[@]}" up -d api >/dev/null
-  echo "Ključ je sačuvan na serveru. Servisni nalog: $email"
-  echo "Ovu adresu dodaj kao Viewer u GA4 i kao korisnika u Search Console." ;;
+  echo "Ključ je sačuvan na serveru, a privremeni fajl je obrisan. Servisni nalog: $email" ;;
 domain)
   dom="${2:?primer: bash deploy/studio.sh domain studio.cliche.rs}"
   setenv STUDIO_DOMAIN "$dom"; setenv STUDIO_PUBLIC_URL "https://$dom"
   "${DC[@]}" up -d >/dev/null; echo "Adresa je sada https://$dom" ;;
 update)
-  git pull --ff-only
+  git fetch -q origin main
+  git reset -q --hard origin/main   # .env and data are not tracked by git, so nothing of the server's is lost
+  echo "Verzija: $(git log --oneline -1)"
   "${DC[@]}" up -d --build
   wait_api; echo "Ažurirano." ;;
 status)
