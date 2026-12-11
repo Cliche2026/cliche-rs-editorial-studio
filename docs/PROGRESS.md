@@ -59,7 +59,7 @@ n8n is private (127.0.0.1:5678); reach it with `ssh -L 5678:localhost:5678 root@
 ## Redakcija (newsroom view), branch claude/project-thread-kek09o
 Dashboard page `/redakcija`: the 9 agents as a newsroom team around a table (first names, AI-generated portraits of fictional
 people in `web/public/avatars/`, cropped from the owner's Canva image; SVG drawing as fallback). Meeting flow:
-"Počni sastanak" → Luka's nominated topics with scores → owner ticks topics / adds own → tasks for the Writer → live progress
+"Počni sastanak" → the trend agent's nominated topics with scores → owner ticks topics / adds own → tasks for the Writer → live progress
 (who is on what) → presentation slide per article with Odobri / Traži izmene / Odbij (existing approval gate, unchanged).
 Reports at the table are built from DB records only (no AI calls). Side panel: give a single agent a task (Writer: article;
 Editor-in-Chief: instruction that goes into the next daily plan as `owner_instructions`; others: their run-now action).

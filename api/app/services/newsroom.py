@@ -11,7 +11,7 @@ from ..security import media_url
 PERSONAS = [
     {"key": "editor_in_chief", "name": "Vesna", "first": "Vesna", "gender": "f", "title": "Glavna urednica",
      "avatar": {"skin": "#F0CFB2", "hair": "#E3C887", "style": "long", "shirt": "#111111", "acc": ""}},
-    {"key": "trend_intelligence", "name": "Luka", "first": "Luka", "gender": "m", "title": "Trendovi i istraživanje",
+    {"key": "trend_intelligence", "name": "Nikola", "first": "Nikola", "gender": "m", "title": "Trendovi i istraživanje",
      "avatar": {"skin": "#D9A982", "hair": "#4A3426", "style": "short", "shirt": "#5D6B7A", "acc": ""}},
     {"key": "content_writer", "name": "Milica", "first": "Milica", "gender": "f", "title": "Novinarka",
      "avatar": {"skin": "#F0CFB2", "hair": "#7A4A2A", "style": "long", "shirt": "#B89B6A", "acc": "earrings"}},
@@ -21,11 +21,11 @@ PERSONAS = [
      "avatar": {"skin": "#EBC6A6", "hair": "#8A8178", "style": "side", "shirt": "#3F5A4A", "acc": "glasses"}},
     {"key": "designer", "name": "Nina", "first": "Nina", "gender": "f", "title": "Art direktorka",
      "avatar": {"skin": "#C99470", "hair": "#111111", "style": "bun", "shirt": "#A3473B", "acc": ""}},
-    {"key": "web_publisher", "name": "Marko", "first": "Marko", "gender": "m", "title": "Objavljivanje na sajt",
+    {"key": "web_publisher", "name": "Vuk", "first": "Vuk", "gender": "m", "title": "Objavljivanje na sajt",
      "avatar": {"skin": "#E6BC98", "hair": "#3A2A1E", "style": "beard", "shirt": "#2F3B4C", "acc": ""}},
     {"key": "social_media", "name": "Teodora", "first": "Teodora", "gender": "f", "title": "Društvene mreže",
      "avatar": {"skin": "#F2D3BA", "hair": "#C9A060", "style": "pony", "shirt": "#D99A8C", "acc": "earrings"}},
-    {"key": "growth_analytics", "name": "Stefan", "first": "Stefan", "gender": "m", "title": "Analitika i rast",
+    {"key": "growth_analytics", "name": "Filip", "first": "Filip", "gender": "m", "title": "Analitika i rast",
      "avatar": {"skin": "#D6A47E", "hair": "#2B2420", "style": "short", "shirt": "#6E5A3C", "acc": "glasses"}},
 ]
 for _p in PERSONAS:  # AI-generated portraits of fictional people (web/public/avatars), SVG drawing is the fallback
@@ -281,7 +281,7 @@ def close_directives(ids: list[str], plan_id: str) -> None:
 
 
 # ======================================================================== the meeting flow
-# Počni sastanak -> Luka presents topics with scores -> owner picks -> team works -> presentation -> owner approves.
+# Počni sastanak -> the trend persona presents topics with scores -> owner picks -> team works -> presentation -> owner approves.
 STAGE = {  # article state -> (who is on it, what the owner sees)
     "planned": ("content_writer", "Piše"), "writing": ("content_writer", "Piše"), "revision": ("content_writer", "Dorađuje"),
     "qc_review": ("quality_control", "Proverava"), "visuals": ("designer", "Radi vizuale"),
