@@ -31,6 +31,35 @@ def _guard(fn, *a, **kw):
 
 
 # ------------------------------------------------------------------ overview
+LABEL_SQL = """coalesce(tp.headline, r.input#>>'{task,article,headline}', r.input#>>'{task,label}',
+                         r.input#>>'{task,topic,headline}', '')"""
+
+
+@router.get("/activity")
+def activity(user: dict = Depends(require("read"))):
+    """Who is working on what right now, what is queued, and what just finished (for the live views)."""
+    running = db.all(f"""select r.id, a.key agent_key, a.number, a.name_sr agent, {LABEL_SQL} about, r.started_at,
+                               extract(epoch from now() - r.started_at)::int seconds, r.is_test
+                          from agent_runs r join agents a on a.id = r.agent_id
+                          left join tasks t on t.id = r.task_id left join topics tp on tp.id = t.topic_id
+                         where r.status = 'running' and r.started_at > now() - interval '30 minutes'
+                         order by r.started_at""")
+    queue = db.all("""select t.id, t.kind, t.status, t.agent_key, ag.name_sr agent, t.due_at, t.last_error, t.attempts,
+                             coalesce(tp.headline, case when t.kind like 'horoscope%%' then 'Horoskop ' || coalesce(t.brief->>'date', '') end, t.kind) headline,
+                             c.name_sr category
+                        from tasks t left join topics tp on tp.id = t.topic_id left join categories c on c.id = t.category_id
+                        left join agents ag on ag.key = t.agent_key
+                       where t.status in ('pending', 'in_progress', 'failed') and t.created_at > now() - interval '3 days'
+                       order by case t.status when 'in_progress' then 0 when 'failed' then 1 else 2 end, t.priority, t.due_at""")
+    recent = db.all(f"""select r.id, a.number, a.name_sr agent, {LABEL_SQL} about, r.status::text status, r.finished_at,
+                              r.duration_ms, r.actual_cost_eur, left(r.error, 300) error, r.is_test
+                         from agent_runs r join agents a on a.id = r.agent_id
+                         left join tasks t on t.id = r.task_id left join topics tp on tp.id = t.topic_id
+                        where r.status in ('succeeded', 'failed') and r.trigger not in ('test', 'compare')
+                        order by r.finished_at desc nulls last limit 15""")
+    return {"running": running, "queue": queue, "recent": recent}
+
+
 @router.get("/overview")
 def overview(user: dict = Depends(require("read"))):
     today = h.today_local()
