@@ -92,9 +92,12 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-1
 
 ## Photos in the text + brand photos (2026-12-12, migration 013, PR #10)
 Owner: featured image + 1–3 photos in the text (fashion/beauty 2–3, others 1–2), larger images. Source order by topic
-(owner's review of PR 10): official pages of the brand/place (press photos) → Pexels → AI. Never media sites.
-- Designer call 1 (plan): `featured_photo`, `brand_pages`, `body_images` (after_heading, source brand|pexels|instagram|ai,
-  pexels_query, image_prompt). Call 2 (pick): the Designer sees low-detail previews of the candidates and picks one per
+(owner's review of PR 10): official pages of the brand/place (press photos) → free library → AI. Never media sites.
+Free library: Pixabay (`PIXABAY_API_KEY`, integration "pixabay" Uživo; Pexels stopped issuing keys, kept as fallback).
+Pixabay terms (checked 2026-12-12): searches cached 24 h (storage cache/pixabay), no hotlinking (photos downloaded and
+uploaded to WordPress), credit "Foto: <author> / Pixabay" with link, largeImageURL ≤ 1280 px, 100 requests/min.
+- Designer call 1 (plan): `featured_photo`, `brand_pages`, `body_images` (after_heading, source brand|stock|instagram|ai,
+  stock_query, image_prompt). Call 2 (pick): the Designer sees low-detail previews of the candidates and picks one per
   slot or "none" (`PICK_SCHEMA`, `run_agent(images=..., schema_override=...)`). Designer daily limit 24 (two calls/text).
 - `services/images.py`: brand pages only, `MEDIA_HOSTS` + every RSS source host + the article's source hosts refused
   (pages and photos hosted there); same public-internet checks as RSS; photos ≥ 800 px, ≤ 2000 px JPEG. Pexels search
