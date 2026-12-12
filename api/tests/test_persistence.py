@@ -35,7 +35,7 @@ def test_every_rotating_secret_name_is_written_through_the_helper():
 def test_keys_live_in_env_file_that_updates_never_touch():
     gi = (ROOT / ".gitignore").read_text().split()
     assert ".env" in gi                                 # git reset --hard keeps ignored files
-    assert "reset -q --hard origin/main" in SCRIPT
+    assert 'git reset -q --hard "$ref"' in SCRIPT          # updates install a released tag (review 2, finding 10)
     assert not re.search(r"down\s+-v|volume\s+rm|system\s+prune|rm\s+-f?\s*\S*\.env", SCRIPT)
     assert '[ -n "$(getenv $k)" ] || setenv' in SCRIPT    # install never regenerates existing secrets
     for name in ("OPENAI_API_KEY", "CANVA_CLIENT_ID", "CANVA_CLIENT_SECRET", "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET",

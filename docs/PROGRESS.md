@@ -67,7 +67,28 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-1
 - Going live on WordPress/Meta cancels jobs scheduled in test mode (content stays approved, owner notified to reschedule).
 - Scheduler window taken under an advisory lock (no double runs); Canva refresh under a lock (single-use token).
 - Production: no /api/docs, 500 without internal text; unknown ids 404; upload max 40 MP checked from the header; feeds only from public addresses (also after redirects).
-- Open, owner's decision: separate DB roles for API and n8n + `N8N_BLOCK_ENV_ACCESS_IN_NODE=true` (finding 9); auto-update policy (finding 10); n8n signature over path + retry (minor).
+- Findings 9 and 10 (owner said yes): see "Server hardening" below.
+
+## Third code review + server hardening (2026-12-12, branch claude/server-hardening, no migration)
+- Publishing queue: social jobs waiting for their article are not taken by `process_due`, so they can't fill the batch;
+  jobs whose article was rejected, or whose mode differs from the website's, are cancelled with the reason (owner notified).
+- Login: hard lock per account+IP pair (10 per 15 min, lock 15 min) and per IP (30 per 15 min). Per account only a mild
+  limit (100 per hour from any addresses, pause 5 min) and a notice "Mnogo pogrešnih prijava". Old counters cleaned in `budget_check`.
+- Facebook: a post with `link_url` is a link post (`POST /{page}/feed` with `message` + `link`). IG Story link stickers are
+  not available through the API, so the Social agent no longer writes sticker text.
+- WordPress address is checked before the job counts as sent (bad address = definite, retryable failure, not "unknown").
+- Runtime: provider construction inside the try, so a broken provider still settles the run and its reservation.
+- Errors: every unexpected 500 carries `error_id` (shown in the dashboard as "šifra greške"); `studio.sh errors <šifra>` prints the log entry.
+- CSP `img-src 'self' data: blob:`. Login page says "Previše neuspešnih pokušaja…" for 429.
+- RSS: the request goes to the IP that was checked (Host header + TLS SNI keep the name), so DNS rebinding can't reach the private network.
+- DB roles (finding 9): `studio.sh secure` (once, also part of `install`) creates `studio_app` (API: data only, no TRUNCATE,
+  can't touch triggers/functions/rules tables) and `n8n_db` (only the n8n database). Migrations and seed run in the one-shot
+  `migrate` service with the database owner; `app.grants` refreshes the app's rights after each migration.
+- n8n (finding 9): `N8N_BLOCK_ENV_ACCESS_IN_NODE=true` after `secure`; workflows call the API with the n8n credential
+  `clicheStudioCred` (Bearer service token, imported by `studio.sh` from .env), so no key is visible to workflow code.
+  This also removes the old signature-on-retry problem.
+- Updates (finding 10): the server installs only release tags `v*` (newest by version), never plain main, and waits while a
+  publication is being sent. `studio.sh update [tag]` installs a given tag. A merge no longer deploys by itself; a tag does.
 
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,

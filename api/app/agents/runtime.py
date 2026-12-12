@@ -121,12 +121,14 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
         db.notify("Agent zaustavljen budžetom", f"{agent['name_sr']}: {e}", "warning", "/budget")
         raise
 
-    provider = get_provider(provider_name)
     t0 = time.time()
     in_tok = out_tok = 0
     unknown_eur = 0.0  # a call whose usage we never saw (network error / timeout) is charged at its reserved maximum
     status = "failed"
     try:
+        # inside the try: if the provider can't even be built (missing key, bad config) the run and its
+        # reservation are still settled below instead of staying "running"/held (review 3)
+        provider = get_provider(provider_name)
         try:
             comp: Completion = provider.complete(system, user, schema, model,
                                                  None if version["settings"].get("omit_temperature") else version["temperature"],

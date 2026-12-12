@@ -22,7 +22,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\nconst e = $json;\nconst body = JSON.stringify({\n  workflow: (e.workflow && e.workflow.name) || 'unknown',\n  execution_id: e.execution && e.execution.id ? String(e.execution.id) : null,\n  node: e.execution && e.execution.lastNodeExecuted || null,\n  message: (e.execution && e.execution.error && e.execution.error.message) || 'unknown error',\n});\nconst ts = Math.floor(Date.now() / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { body, ts, sig } }];"
+        "jsCode": "const e = $json;\nconst body = JSON.stringify({\n  workflow: (e.workflow && e.workflow.name) || 'unknown',\n  execution_id: e.execution && e.execution.id ? String(e.execution.id) : null,\n  node: e.execution && e.execution.lastNodeExecuted || null,\n  message: (e.execution && e.execution.error && e.execution.error.message) || 'unknown error',\n});\nreturn [{ json: { body } }];"
       }
     },
     {
@@ -36,20 +36,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/error",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/error",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -60,7 +49,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     }
   ],
   "active": false,

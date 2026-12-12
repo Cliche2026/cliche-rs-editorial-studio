@@ -25,7 +25,7 @@ class UnsafeUrl(Exception):
     pass
 
 
-def check_public_url(url: str) -> None:
+def check_public_url(url: str) -> str:
     """Feeds may only come from public internet hosts: never the server itself or the private network
     (n8n, the database, the cloud metadata address). Checked for the URL and for every redirect (review 2)."""
     u = urlsplit(url)
@@ -39,13 +39,25 @@ def check_public_url(url: str) -> None:
         ip = ipaddress.ip_address(info[4][0])
         if not ip.is_global or ip.is_multicast:
             raise UnsafeUrl(f"adresa {u.hostname} vodi u privatnu mrežu ({ip})")
+    return infos[0][4][0]
+
+
+def _pinned(url: str, ip: str) -> tuple[str, dict, dict]:
+    """The request goes to the IP address that was just checked, not to a second DNS answer (DNS rebinding,
+    review 3). The name still travels in the Host header and in TLS (SNI + certificate check)."""
+    u = urlsplit(url)
+    host = f"[{ip}]" if ":" in ip else ip
+    netloc = host + (f":{u.port}" if u.port else "")
+    return (u._replace(netloc=netloc).geturl(), {"Host": u.netloc},
+            {"sni_hostname": u.hostname} if u.scheme == "https" else {})
 
 
 def _http_get(url: str, max_redirects: int = 5) -> httpx.Response:
     for _ in range(max_redirects + 1):
-        check_public_url(url)
-        r = httpx.get(url, timeout=get_settings().http_timeout / 2, follow_redirects=False,
-                      headers={"User-Agent": UA, "Accept": "application/rss+xml, application/xml, text/xml, */*"})
+        target, host_header, ext = _pinned(url, check_public_url(url))
+        with httpx.Client(timeout=get_settings().http_timeout / 2, follow_redirects=False, trust_env=False) as c:
+            r = c.get(target, extensions=ext, headers={"User-Agent": UA, **host_header,
+                                                       "Accept": "application/rss+xml, application/xml, text/xml, */*"})
         if r.is_redirect and r.headers.get("location"):
             url = urljoin(url, r.headers["location"])
             continue

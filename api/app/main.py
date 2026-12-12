@@ -3,6 +3,7 @@ import hmac
 import logging
 import threading
 import time
+import uuid
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,7 +29,7 @@ for r in (auth.router, auth.users, agents.router, agents.runs_router, content.ro
     app.include_router(r)
 
 
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; "
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
        "font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; "
        "frame-ancestors 'none'")
 
@@ -47,15 +48,18 @@ async def security_headers(request, call_next):
 
 @app.exception_handler(Exception)
 async def unhandled(request, exc):
-    log.exception("unhandled error")
+    # every unexpected error gets a short id that is shown to the user and written to the log, so
+    # `studio.sh errors` / `studio.sh logs | grep <id>` finds exactly that error (review 3)
+    err_id = uuid.uuid4().hex[:8]
+    log.exception("unhandled error [%s] %s %s", err_id, request.method, request.url.path)
     msg = str(exc).split("\n")[0][:300]
     if type(exc).__name__ == "RaiseException":       # a database rule refused the action
         return JSONResponse({"detail": msg}, status_code=409)
     if type(exc).__name__ in ("InvalidTextRepresentation",):  # malformed id in the URL
         return JSONResponse({"detail": "not_found"}, status_code=404)
     if s.is_production:  # internal details stay in the server log (`studio.sh errors`), not in the browser
-        return JSONResponse({"detail": "internal_error"}, status_code=500)
-    return JSONResponse({"detail": f"{type(exc).__name__}: {msg}"}, status_code=500)
+        return JSONResponse({"detail": "internal_error", "error_id": err_id}, status_code=500)
+    return JSONResponse({"detail": f"{type(exc).__name__}: {msg}", "error_id": err_id}, status_code=500)
 
 
 @app.get("/api/health")

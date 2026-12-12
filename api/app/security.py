@@ -115,8 +115,14 @@ def sign_service(body: bytes, ts: int | None = None, secret: str | None = None) 
 
 
 async def service_auth(request: Request, x_studio_timestamp: str = Header(default=""),
-                       x_studio_signature: str = Header(default="")) -> dict:
-    """n8n authenticates every call with an HMAC over timestamp + body (5 minute window)."""
+                       x_studio_signature: str = Header(default=""), authorization: str = Header(default="")) -> dict:
+    """n8n authenticates with its encrypted credential (Bearer service token, works for late retries too; the
+    idempotency key stops repeats). The older HMAC over timestamp + body (5 minute window) is still accepted."""
+    if authorization.lower().startswith("bearer ") and not x_studio_signature:
+        tok = authorization[7:].strip()
+        if tok and hmac.compare_digest(tok.encode(), get_settings().service_token.encode()):
+            return {"id": None, "role": "service", "name": "n8n"}
+        raise HTTPException(401, "bad_service_token")
     body = await request.body()
     try:
         ts = int(x_studio_timestamp)

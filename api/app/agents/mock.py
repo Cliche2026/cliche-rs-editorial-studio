@@ -199,8 +199,7 @@ def _social(ctx: dict) -> dict:
             "instagram_carousel": {"caption": f"{T}{title} — u {4} slajda.", "hashtags": ["cliche", "beograd"],
                                    "slides": [{"title": _cut(title, 60), "text": ""}, {"title": "Zašto baš sada", "text": ""},
                                               {"title": "Kako da ga usvojite", "text": ""}, {"title": "Ceo tekst na cliche.rs", "text": ""}]},
-            "instagram_story": {"frames": [{"title": title[:50], "text": "Novo na Cliché"}, {"title": "Pročitaj više", "text": ""}],
-                                "link_sticker_text": "Pročitaj"},
+            "instagram_story": {"frames": [{"title": title[:50], "text": "Novo na Cliché"}, {"title": "Pročitaj više", "text": ""}]},
             "facebook": {"text": f"{T}{title}. {a.get('subtitle', '')} Pročitajte ceo tekst na cliche.rs."},
             "reel_concept": T + "Brzi pregled tri ključna saveta iz teksta, 15 sekundi."}
 

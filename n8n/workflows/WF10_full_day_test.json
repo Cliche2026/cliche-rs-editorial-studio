@@ -22,7 +22,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'trend_scan';\nconst step = 'trend_scan';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'trend_scan';\nconst step = 'trend_scan';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -36,20 +36,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/trend_scan",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/trend_scan",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -60,7 +49,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "e43ced63-822b-531c-bf2e-ccea5992a7a0",
@@ -72,7 +67,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'daily_plan';\nconst step = 'daily_plan';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'daily_plan';\nconst step = 'daily_plan';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -86,20 +81,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/daily_plan",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/daily_plan",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -110,7 +94,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "bbfa1da5-348c-5091-8857-0b11a19a79fc",
@@ -122,7 +112,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'horoscope_daily';\nconst step = 'horoscope_daily';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'horoscope_daily';\nconst step = 'horoscope_daily';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -136,20 +126,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/horoscope_daily",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/horoscope_daily",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -160,7 +139,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "d88d213f-578d-551e-a91f-da9fb14d7619",
@@ -172,7 +157,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'tasks';\nconst step = 'tasks';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'tasks';\nconst step = 'tasks';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -186,20 +171,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/tasks",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/tasks",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -210,7 +184,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "7b86ec06-31d8-58b3-bcf0-424d80fcf947",
@@ -222,7 +202,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'advance';\nconst step = 'advance 1';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'advance';\nconst step = 'advance 1';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -236,20 +216,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/advance",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/advance",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -260,7 +229,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "e6c1058c-7262-5e70-9e77-1f085ec96e3a",
@@ -272,7 +247,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'advance';\nconst step = 'advance 2';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'advance';\nconst step = 'advance 2';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -286,20 +261,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/advance",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/advance",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -310,7 +274,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "d34e3204-2731-57d8-81b3-0edd02473e37",
@@ -322,7 +292,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'advance';\nconst step = 'advance 3';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'advance';\nconst step = 'advance 3';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -336,20 +306,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/advance",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/advance",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -360,7 +319,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "2254dc2d-ff62-5df3-8d23-610895674ca7",
@@ -372,7 +337,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'report_daily';\nconst step = 'report_daily';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'report_daily';\nconst step = 'report_daily';\nconst bucketSeconds = 60;\nconst now = Date.now();\nconst trig = $('Manual').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -386,20 +351,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/report_daily",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/report_daily",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -410,7 +364,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "c88a858e-cee3-5040-873b-0d57388e0407",

@@ -30,6 +30,9 @@ def budget_check(**_) -> dict:
                     lvl, "/budget")
         db.set_setting("budget_last_level", st["level"])
     db.exec("update budget_reservations set status = 'released', settled_at = now() where status = 'held' and created_at < now() - interval '2 hours'")
+    # old login counters (every failed login from any address leaves a row) are removed once they can no longer matter
+    db.exec("""delete from login_attempts where window_start < now() - interval '1 day'
+               and (locked_until is null or locked_until < now())""")
     return st
 
 
