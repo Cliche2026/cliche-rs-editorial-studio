@@ -226,3 +226,22 @@ def test_weekly_and_monthly_schedule_do_not_plan_the_same_day_again():
     again = actions.run("daily_plan", trigger="schedule")["result"]     # e.g. Monday 08:00 weekly plan after 07:15
     assert "skipped" in again and not again["tasks"]
     assert first.get("skipped") or first.get("plan_id")
+
+
+def test_migration_removes_weekly_and_monthly_plan_from_existing_server():
+    import pathlib
+    a = db.one("select * from agents where key = 'editor_in_chief'")
+    v = db.one("select * from agent_versions where id = %s", [a["active_version_id"]])
+    old = [{"cron": "15 7 * * *", "task": "daily_plan", "label": "Dnevni plan"},
+           {"cron": "0 8 * * 1", "task": "weekly_plan", "label": "Nedeljni plan"},
+           {"cron": "0 9 1 * *", "task": "monthly_plan", "label": "Mesečni plan"}]
+    n = db.val("select max(version_no) + 1 from agent_versions where agent_id = %s", [a["id"]])
+    nv = db.one("""insert into agent_versions(agent_id, version_no, instructions, provider, model, schedule)
+                   values (%s, %s, %s, %s, %s, %s) returning id""",
+                [a["id"], n, v["instructions"], v["provider"], v["model"], __import__("psycopg").types.json.Jsonb(old)])
+    db.exec("update agents set active_version_id = %s where id = %s", [nv["id"], a["id"]])
+    db.exec(pathlib.Path(__file__).parents[2].joinpath("db/migrations/014_owner_picks_topics.sql").read_text())
+    sched = db.val("""select v.schedule from agents a join agent_versions v on v.id = a.active_version_id
+                      where a.key = 'editor_in_chief'""")
+    assert [e["task"] for e in sched] == ["daily_plan"]
+    db.exec("update agents set active_version_id = %s where id = %s", [v["id"], a["id"]])
