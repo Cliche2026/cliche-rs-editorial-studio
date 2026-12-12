@@ -90,6 +90,27 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-1
 - Updates (finding 10): the server installs only release tags `v*` (newest by version), never plain main, and waits while a
   publication is being sent. `studio.sh update [tag]` installs a given tag. A merge no longer deploys by itself; a tag does.
 
+## Photos in the text + brand photos (2026-12-12, migration 013, PR #10)
+Owner: featured image + 1–3 photos in the text (fashion/beauty 2–3, others 1–2), larger images. Source order by topic
+(owner's review of PR 10): official pages of the brand/place (press photos) → Pexels → AI. Never media sites.
+- Designer call 1 (plan): `featured_photo`, `brand_pages`, `body_images` (after_heading, source brand|pexels|instagram|ai,
+  pexels_query, image_prompt). Call 2 (pick): the Designer sees low-detail previews of the candidates and picks one per
+  slot or "none" (`PICK_SCHEMA`, `run_agent(images=..., schema_override=...)`). Designer daily limit 24 (two calls/text).
+- `services/images.py`: brand pages only, `MEDIA_HOSTS` + every RSS source host + the article's source hosts refused
+  (pages and photos hosted there); same public-internet checks as RSS; photos ≥ 800 px, ≤ 2000 px JPEG. Pexels search
+  (`PEXELS_API_KEY`, integration "pexels" must be Uživo), credit "Foto: <photographer> / Pexels" with link.
+- AI: featured `production.ai_quality_featured` (default medium, 1024×1536), text `ai_quality_inline` (default low,
+  1536×1024). Reservation at `model_prices` gpt-image-2:low/medium/high (ESTIMATES, not verified on openai.com); recorded
+  cost from the usage tokens OpenAI returns × gpt-image-2 token prices.
+- Third-party photo: `third_party`, `credit`, `source_url`/`source_page_url`, licence text; badge in Odobravanje/Redakcija
+  ("Tuđa fotografija · zvanični sajt" / "Pexels" / "Instagram objava brenda"); "Ukloni sliku" (approval invalidated).
+  Not reused on social cards.
+- Instagram: saved as Instagram's own `blockquote.instagram-media` (as the old cliche.rs posts do; bare links aren't
+  embedded since WP 5.5.2). The Author user can't save `<script>`, so Cliché Studio Helper 1.1.0 enqueues embed.js
+  on posts containing one; without it the blockquote is a plain link.
+- WordPress: each photo uploaded to media, placed at the end of its section (`images.compose`, same as the preview),
+  `<figcaption>` caption + linked source. Featured 1600×900. Missing photos → `articles.meta.visual_note`.
+
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,
 n8n import + publish of WF00–WF05, timers firing (WF00, WF02 ran on schedule), WF10 full day via n8n (8 signed calls OK), nightly backup OK.

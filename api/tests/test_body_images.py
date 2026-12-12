@@ -1,0 +1,298 @@
+"""Owner's request 2026-12-12: featured image + 1–3 photos in the text (fashion: up to 3), larger images, and photos
+from a brand's own site / Instagram, always credited and marked as third-party for the owner."""
+import io
+
+import psycopg
+from psycopg.types.json import Jsonb
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app import db
+from app.adapters import wordpress as wp
+from app.agents import handlers as h
+from app.main import app
+from app.seed import seed
+from app.services import images, storage
+
+BODY = """Uvod u leto na rivijeri.
+
+## Laneni prsluk kao osnova
+
+Prsluk od lana nosi se uz sve.
+
+## Suknja sa printom keramike
+
+Print italijanske keramike je hit sezone.
+
+## Ceger od rafije
+
+Ceger ide uz sve kombinacije."""
+
+c = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _ai_limit():
+    """The quality test makes real-looking AI photos; they must not use up the daily AI limit of other tests."""
+    before = db.setting("production", {})
+    db.exec("update settings set value = value || '{\"ai_images_per_day\": 1000}'::jsonb where key = 'production'")
+    yield
+    db.exec("update settings set value = %s where key = 'production'", [Jsonb(before)])
+
+
+def _jpeg(w=1400, h=900, color=(200, 180, 150)) -> bytes:
+    b = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(b, "JPEG")
+    return b.getvalue()
+
+
+def _article(category="moda", sources=None) -> str:
+    cat = db.val("select id from categories where slug = %s", [category])
+    a = db.one("insert into articles(kind, title, category_id, state) values ('article', 'Mediteranski šik', %s, 'writing') returning id", [cat])
+    db.exec("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description, sources)
+               values (%s, 0, 'agent', 'Mediteranski šik', %s, %s, 'SEO', 'Meta', %s)""",
+            [a["id"], BODY, "sik-" + str(a["id"])[:8], Jsonb(sources or [])])
+    return str(a["id"])   # stays in 'writing': the pipeline in later tests must not pick these up
+
+
+def test_compose_places_photo_at_end_of_its_section():
+    parts = images.compose(BODY, [{"id": 1, "placement": "Suknja sa printom keramike", "sort": 0},
+                                  {"id": 2, "placement": "laneni prsluk kao osnova", "sort": 1}])
+    kinds = ["img" if "asset" in p else "md" for p in parts]
+    assert kinds == ["md", "img", "md", "img", "md"]
+    assert parts[0]["md"].rstrip().endswith("uz sve.") and parts[1]["asset"]["id"] == 2
+    assert parts[2]["md"].startswith("## Suknja") and parts[3]["asset"]["id"] == 1
+    assert parts[4]["md"].startswith("## Ceger")
+
+
+def test_compose_spreads_unknown_headings_and_handles_no_headings():
+    parts = images.compose(BODY, [{"id": 1, "placement": "Nepostojeći naslov", "sort": 0}])
+    assert sum(1 for p in parts if "asset" in p) == 1 and "asset" not in parts[0]
+    plain = "Prvi pasus.\n\nDrugi pasus.\n\nTreći pasus.\n\nČetvrti pasus."
+    parts = images.compose(plain, [{"id": 1, "placement": "", "sort": 0}, {"id": 2, "placement": "", "sort": 1}])
+    assert ["asset" in p for p in parts] == [False, True, False, True, False]
+    assert "".join(p.get("md", "") for p in parts).count("pasus") == 4
+
+
+def test_designer_makes_inline_photos_in_test_mode():
+    aid = _article("moda")
+    out = h.design(aid, move_state=False)
+    inline = db.all("select * from visual_assets where article_id = %s and active and format = 'web_inline' order by sort", [aid])
+    assert len(inline) == 3, "moda: tri slike u tekstu"
+    assert all(x["mime"] == "image/jpeg" and x["width"] >= images.MIN_WIDTH and not x["third_party"] for x in inline)
+    assert [x["placement"] for x in inline][0] == "Laneni prsluk kao osnova"
+    feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
+    assert (feat["width"], feat["height"]) == (1600, 900)
+    assert out["inline_asset_ids"]
+    # the approval hash covers the photos in the text
+    vid = db.val("select current_version_id from articles where id = %s", [aid])
+    before = db.val("select article_publish_hash(%s)", [vid])
+    db.exec("update visual_assets set active = false where id = %s", [inline[0]["id"]])
+    assert db.val("select article_publish_hash(%s)", [vid]) != before
+
+
+def test_other_categories_get_fewer_photos():
+    aid = _article("zdravlje" if db.val("select 1 from categories where slug = 'zdravlje'") else "lifestyle")
+    h.design(aid, move_state=False)
+    assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 2
+
+
+def _brand_setup(monkeypatch, pages: dict, plan: dict):
+    from app.agents import mock
+    monkeypatch.setattr(h, "_research_enabled", lambda: True)
+    monkeypatch.setattr(images, "page_candidates", lambda url, brand=False: [dict(x) for x in pages.get(url, [])])
+    monkeypatch.setattr(images, "download_image", lambda url: (_jpeg(), 1400, 900))
+    orig = mock.GENERATORS["designer"]
+    monkeypatch.setitem(mock.GENERATORS, "designer", lambda ctx: orig(ctx) if ctx.get("pick") else plan)
+
+
+def _c(url, page, publisher, kind="image"):
+    return {"kind": kind, "image_url": url, "page_url": page, "host": page.split("/")[2], "publisher": publisher,
+            "page_title": "", "alt": "", "width": 1600, "brand_page": True}
+
+
+PLAN = {"overlay_title": "Mediteranski šik", "kicker": "MODA", "alt_text": "x", "palette": "ivory", "use_ai_image": False,
+        "featured_photo": {"source": "brand"}, "brand_pages": ["https://brend.example.com/press", "https://www.vogue.com/x"],
+        "body_images": [
+            {"after_heading": "Laneni prsluk kao osnova", "source": "brand", "alt_text": "Kampanja brenda", "caption": "Lan"},
+            {"after_heading": "Suknja sa printom keramike", "source": "brand", "alt_text": "Suknja"},
+            {"after_heading": "Ceger od rafije", "source": "instagram", "alt_text": "Ceger"}]}
+
+
+def test_brand_photos_are_credited_marked_and_previewed(monkeypatch):
+    aid = _article("moda", [{"url": "https://www.elle.com/clanak", "title": "Izvor"}])
+    page = "https://brend.example.com/press"
+    _brand_setup(monkeypatch, {page: [_c("https://brend.example.com/a.jpg", page, "Brend"),
+                                      _c("https://brend.example.com/b.jpg", page, "Brend"),
+                                      _c("https://cdn.gettyimages.com/c.jpg", page, "Brend"),
+                                      _c("https://www.instagram.com/p/ABCDE123/", page, "Brend", "instagram")],
+                               "https://www.vogue.com/x": [_c("https://www.vogue.com/v.jpg", "https://www.vogue.com/x", "Vogue")]}, PLAN)
+    out = h.design(aid, move_state=False)
+    feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
+    rows = db.all("select * from visual_assets where article_id = %s and active and not is_primary order by sort", [aid])
+    assert feat["third_party"] and feat["credit"] == "Foto: Brend" and feat["source_url"] == "https://brend.example.com/a.jpg"
+    assert [r["format"] for r in rows] == ["web_inline", "web_inline", "web_embed"]
+    assert rows[0]["source_url"] == "https://brend.example.com/b.jpg" and rows[0]["origin"] == "source_image"
+    assert rows[0]["credit"] == "Foto: Brend" and "Tuđa fotografija" in rows[0]["license"]
+    # no media site, no agency photo: Vogue's page and the Getty-hosted photo were never used; the second brand slot
+    # found nothing else, so it fell back to AI (test photo)
+    used = {r["source_url"] for r in rows} | {feat["source_url"]}
+    assert not any(u and ("vogue" in u or "getty" in u) for u in used)
+    assert not rows[1]["third_party"]
+    assert rows[2]["origin"] == "instagram_embed" and rows[2]["source_url"] == "https://www.instagram.com/p/ABCDE123/"
+    assert storage.resolve(f"assets/{aid}/photo.png") is None   # a brand photo is not reused on social cards
+    spec = db.val("select design_spec from articles where id = %s", [aid])
+    assert any("vogue.com" in p for p in spec["image_research_problems"])
+    # the Designer looked at previews in a second call (plan + pick)
+    assert db.val("""select count(*) from agent_runs where input->'task'->>'korak' = 'izbor_fotografija'
+                     and created_at > now() - interval '1 minute'""") >= 1
+    with pytest.raises(psycopg.errors.RaiseException):
+        db.exec("update visual_assets set caption = 'drugo' where id = %s", [rows[0]["id"]])
+    assert out["inline_asset_ids"]
+
+    # what WordPress receives: photos at the end of their sections, linked source, Instagram's embed markup
+    assets = [{"id": str(r["id"]), "format": r["format"], "alt": r["alt_text"], "credit": r["credit"], "caption": r["caption"],
+               "placement": r["placement"], "sort": r["sort"], "source_url": r["source_url"],
+               "source_page_url": r["source_page_url"], "third_party": r["third_party"]} for r in rows]
+    html = wp.compose_html(BODY, assets, {assets[0]["id"]: {"id": 11, "source_url": "https://cliche.rs/a.jpg"},
+                                          assets[1]["id"]: {"id": 12, "source_url": "https://cliche.rs/b.jpg"}})
+    assert html.index("https://cliche.rs/a.jpg") < html.index("Suknja sa printom") < html.index("https://cliche.rs/b.jpg") < html.index("Ceger od rafije")
+    assert '<figcaption>Lan · <a href="https://brend.example.com/press"' in html and "Foto: Brend</a>" in html
+    assert 'class="instagram-media" data-instgrm-permalink="https://www.instagram.com/p/ABCDE123/"' in html
+    assert "<script" not in html
+
+
+def test_unreadable_photos_are_skipped_and_missing_ones_reported(monkeypatch):
+    aid = _article("moda")
+    page = "https://brend.example.com/press"
+    _brand_setup(monkeypatch, {page: [_c("https://brend.example.com/mala.jpg", page, "Brend")]},
+                 {**PLAN, "featured_photo": {"source": "none"}, "brand_pages": [page]})
+
+    def bad(url):
+        raise images.ImageRejected("slika je premala (300x200)")
+    monkeypatch.setattr(images, "download_image", bad)
+    monkeypatch.setattr(h, "_ai_ok", lambda level: False)
+    h.design(aid, move_state=False)
+    assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 0
+    note = db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+    assert note and "nije napravljena" in note
+
+
+def test_pexels_photos_credit_the_photographer(monkeypatch):
+    aid = _article("moda")
+    plan = {**PLAN, "featured_photo": {"source": "pexels", "pexels_query": "wet street shoes"}, "brand_pages": [],
+            "body_images": [{"after_heading": "Laneni prsluk kao osnova", "source": "pexels", "pexels_query": "linen vest",
+                             "alt_text": "Lan", "image_prompt": "linen"}]}
+    _brand_setup(monkeypatch, {}, plan)
+    monkeypatch.setattr(h, "_pexels_key", lambda: "kljuc")
+    calls = []
+
+    def search(q, key, per_page=4, orientation="landscape"):
+        calls.append(q)
+        return [{"kind": "image", "stock": "pexels", "image_url": f"https://images.pexels.com/{q}-{i}.jpeg?w=2000",
+                 "preview_url": f"https://images.pexels.com/{q}-{i}-m.jpeg", "page_url": f"https://www.pexels.com/photo/{q}-{i}/",
+                 "host": "pexels.com", "publisher": "Ana Foto / Pexels", "alt": "", "width": 4000, "brand_page": False}
+                for i in range(2)]
+    monkeypatch.setattr(images, "pexels_search", search)
+    monkeypatch.setattr(images, "fetch_preview", lambda url: images.thumbnail(_jpeg()))
+    h.design(aid, move_state=False)
+    assert calls == ["wet street shoes", "linen vest"]
+    feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
+    row = db.one("select * from visual_assets where article_id = %s and active and format = 'web_inline'", [aid])
+    assert feat["credit"] == "Foto: Ana Foto / Pexels" and "pexels.com/photo/wet street shoes-0" in feat["source_page_url"]
+    assert row["origin"] == "stock_photo" and row["credit"] == "Foto: Ana Foto / Pexels" and "Pexels licenca" in row["license"]
+
+
+def test_ai_quality_low_in_text_medium_featured_and_cost_per_quality(monkeypatch):
+    from app.agents import providers
+    seen = []
+
+    class Img(providers.MockProvider):
+        def image(self, prompt, size="1024x1536", quality="medium", usage=None, **_):
+            seen.append((size, quality))
+            if usage is not None:
+                usage.update({"input_tokens": 100, "output_tokens": 300})
+            return super().image(prompt, size)
+    monkeypatch.setattr(h, "resolve_provider", lambda p: ("openai", False))
+    monkeypatch.setattr(h, "get_provider", lambda name: Img())
+    monkeypatch.setattr(h, "_ai_ok", lambda level: True)
+    monkeypatch.setattr(h, "_research_enabled", lambda: False)
+    monkeypatch.setattr(h.budget, "reserve", lambda *a, **k: None)
+    monkeypatch.setattr(h.budget, "settle", lambda *a, **k: None)
+    ev = []   # captured, not written: no real-looking cost may stay in the shared test database
+    monkeypatch.setattr(h.budget, "record_cost", lambda **k: ev.append(k) if k.get("kind") == "image" else None)
+    aid = _article("moda")
+    h.design(aid, move_state=False)
+    assert seen[0] == ("1024x1536", "medium") and set(seen[1:]) == {("1536x1024", "low")}
+    assert {e["model"] for e in ev} == {"gpt-image-2:medium", "gpt-image-2:low"}
+    low = next(e for e in ev if e["model"] == "gpt-image-2:low")
+    # charged at the tokens OpenAI reported (100 in x $5 + 300 out x $30 per 1M), not at the per-image estimate
+    assert 0 < low["cost"] < low["est"] and low["units"]["output_tokens"] == 300
+
+
+def test_media_pages_are_never_used():
+    assert images.is_media("https://www.vogue.com/article/x") and images.is_media("https://zena.blic.rs/x")
+    assert not images.is_media("https://www.zara.com/rs/press")
+    cands, problems = images.gather_candidates(["https://www.elle.com/a", "https://www.instagram.com/brend/"])
+    assert cands == [] and len(problems) == 2
+
+
+def test_page_candidates_reads_share_image_large_photos_and_instagram(monkeypatch):
+    page = b"""<html><head><title>Kolekcija</title><meta property="og:site_name" content="Brend">
+    <meta property="og:image" content="/img/kampanja.jpg"></head><body>
+    <img src="/logo.png" width="1200"><img src="/small.jpg" width="300">
+    <img src="/x.jpg" srcset="/big-800.jpg 800w, /big-1600.jpg 1600w" alt="Haljina">
+    <a href="https://www.instagram.com/brend/p/CXyz12345/">IG</a></body></html>"""
+    monkeypatch.setattr(images, "_get", lambda url, accept, limit: (page, "text/html; charset=utf-8", url))
+    cands = images.page_candidates("https://brend.example.com/kolekcija", brand=True)
+    urls = [x["image_url"] for x in cands]
+    assert urls[0] == "https://brend.example.com/img/kampanja.jpg"
+    assert "https://brend.example.com/big-1600.jpg" in urls
+    assert not any("logo" in u or "small" in u for u in urls)
+    assert "https://www.instagram.com/p/CXyz12345/" in urls
+    assert all(x["publisher"] == "Brend" and x["brand_page"] for x in cands)
+
+
+def test_normalize_refuses_small_and_scales_large():
+    with pytest.raises(images.ImageRejected):
+        images.normalize(_jpeg(500, 400))
+    data, w, hh = images.normalize(_jpeg(3000, 2000))
+    assert (w, hh) == (2000, 1333) and data[:2] == b"\xff\xd8"
+
+
+def test_seed_upgrades_designer_once():
+    seed()
+    seed()
+    v = db.one("""select v.* from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
+    assert "body_images" in v["output_schema"]["properties"] and "Slike u tekstu" in v["instructions"]
+    db.exec("""insert into agent_versions(agent_id, version_no, instructions, provider, model, output_schema, change_note)
+               select a.id, 99, 'staro', v.provider, v.model, '{"type":"object"}', 'test: stara verzija'
+               from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
+    db.exec("update agents set active_version_id = (select id from agent_versions where change_note = 'test: stara verzija') where key = 'designer'")
+    seed()   # existing server with an old designer: upgraded once, model settings kept
+    seed()
+    v = db.one("""select v.* from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
+    assert "body_images" in v["output_schema"]["properties"] and v["version_no"] == 100
+    assert db.val("""select count(*) from agent_versions v join agents a on a.id = v.agent_id
+                     where a.key = 'designer' and v.change_note like 'Slike u tekstu%%'""") == 1
+
+
+def test_owner_removes_a_photo_and_upload_keeps_text_photos():
+    aid = _article("moda")
+    h.design(aid, move_state=False)
+    from app.security import hash_password
+    u = db.one("""insert into app_users(email, name, password_hash, role) values ('owner-img@test.rs', 'V', %s, 'owner')
+                  on conflict (email) do update set name = 'V' returning *""", [hash_password("Lozinka-123")])
+    r = c.post("/api/auth/login", json={"email": u["email"], "password": "Lozinka-123"})
+    hdr = {"Authorization": f"Bearer {r.json()['token']}"}
+    d = c.get(f"/api/articles/{aid}", headers=hdr).json()
+    assert sum(1 for p in d["body_parts"] if "asset" in p) == 3
+    first = next(p["asset"] for p in d["body_parts"] if "asset" in p)
+    assert c.post(f"/api/articles/{aid}/assets/{first['id']}/remove", headers=hdr).status_code == 200
+    assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 2
+    feat = db.val("select id from visual_assets where article_id = %s and active and is_primary", [aid])
+    assert c.post(f"/api/articles/{aid}/assets/{feat}/remove", headers=hdr).status_code == 404   # featured is replaced, not removed
+    up = c.post(f"/api/articles/{aid}/assets", headers=hdr, files={"file": ("x.jpg", _jpeg(), "image/jpeg")})
+    assert up.status_code == 200, up.text
+    assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 2

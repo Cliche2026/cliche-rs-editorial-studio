@@ -15,7 +15,7 @@ router = APIRouter(prefix="/api", tags=["content"])
 
 
 def _assets(rows: list[dict]) -> list[dict]:
-    return [{**r, "url": media_url(r["storage_path"])} for r in rows]
+    return [{**r, "url": media_url(r["storage_path"]) if r.get("storage_path") else None} for r in rows]
 
 
 def _guard(fn, *a, **kw):
@@ -233,6 +233,7 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
     current_hash = db.val("select article_publish_hash(%s)", [a["current_version_id"]]) if a["current_version_id"] else None
     topic = db.one("select * from topics where id = %s", [a["topic_id"]]) if a["topic_id"] else None
     return {"article": a, "version": v, "versions": versions, "reviews": reviews, "assets": assets, "social": social,
+            "body_parts": body_parts(v["body_md"] if v else "", assets),
             "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
             "current_hash": current_hash, "topic": topic}
 
@@ -358,12 +359,37 @@ async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", cr
     png = renderer.render(tpl, {"kicker": spec.get("kicker"), "title": spec.get("overlay_title") or a["title"].replace("[TEST] ", ""),
                                 "palette": spec.get("palette", "ivory")}, _to_png(img))
     storage.save(f"assets/{aid}/photo.png", _to_png(img))
-    db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [aid])
+    # the owner's photo replaces the featured image only; the photos in the text stay
+    db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active and format = 'web_featured'", [aid])
     path, hsh = storage.save(f"assets/{aid}/owner-{datetime.now().strftime('%Y%m%d%H%M%S')}.png", png)
     db.exec("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, origin, license, credit, alt_text,
                content_hash, is_primary) values (%s,%s,'web_featured',%s,%s,%s,'owner_upload','vlasnik',%s,%s,%s,true)""",
             [aid, tpl["id"], tpl["width"], tpl["height"], path, credit, alt, hsh])
     return {"ok": True}
+
+
+@router.post("/articles/{aid}/assets/{asset_id}/remove")
+def remove_inline_asset(aid: str, asset_id: str, user: dict = Depends(require("edit_content"))):
+    """Takes a photo out of the text (e.g. a third-party photo the owner does not want). The featured image is
+    replaced by uploading a new one, never removed. A change to the photos invalidates any approval (trigger)."""
+    a = db.one("select state::text state from articles where id = %s", [aid])
+    if not a:
+        raise HTTPException(404, "article_not_found")
+    if a["state"] in ("publishing", "published"):
+        raise HTTPException(409, "Objavljen tekst se ne menja.")
+    r = db.one("""update visual_assets set active = false where id = %s and article_id = %s and social_post_id is null
+                  and format in ('web_inline', 'web_embed') and active returning id""", [asset_id, aid])
+    if not r:
+        raise HTTPException(404, "asset_not_found")
+    db.audit("user", str(user["id"]), "asset.removed", "visual_asset", asset_id, {"article_id": aid})
+    return {"ok": True}
+
+
+def body_parts(body_md: str, assets: list[dict]) -> list[dict]:
+    """The text as it will appear on the site: markdown pieces with the photos between them."""
+    from ..services.images import compose
+    inline = [x for x in assets if x.get("active", True) and x.get("format") in ("web_inline", "web_embed")]
+    return compose(body_md or "", inline)
 
 
 def _to_png(img) -> bytes:

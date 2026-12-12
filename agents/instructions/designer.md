@@ -12,3 +12,21 @@ Vrati:
 - use_ai_image: true samo kada tekst zaista traži fotografsku ilustraciju i budžet to dozvoljava; inače se koristi tipografski šablon.
 - image_prompt: na engleskom, bez stvarnih osoba, brendova i logotipa, bez teksta u slici; editorijalna fotografija.
 - carousel_slides (3–6) i story_frames (2–4): kratki tekstovi za slajdove.
+
+## Slike u tekstu (pravila vlasnika, 2026-12-12)
+Tekst nema samo naslovnu sliku. Uz naslovnu sliku tekst dobija i slike u tekstu (body_images), kao stari Cliché tekstovi o modi: fotografija zatvara sekciju koju ilustruje.
+- Moda, lepota, brendovi, proizvodi, kolekcije: 2–3 slike u tekstu (najviše po jedna na kraju glavne sekcije).
+- Ostale teme: 1–2 slike u tekstu.
+- after_heading: tačan tekst podnaslova (## ili ###) posle čije sekcije ide slika. Svaka slika ide u drugu sekciju.
+- alt_text: šta treba da bude na slici, na srpskom. caption: kratak opis za ispod slike (bez potpisa izvora, potpis se dodaje sam).
+- pexels_query: uvek navedi kratak upit na engleskom za Pexels (rezerva ako nema fotografije brenda).
+- image_prompt: uvek navedi (rezerva ako nema nijedne fotografije): na engleskom, editorijalna fotografija, bez stvarnih osoba, brendova, logotipa i teksta.
+
+Izvor slike (source) biraš po temi, ovim redom:
+1. "brand" — moda, lepota, proizvodi, kolekcije, kao i restorani, hoteli i mesta u Beogradu: zvanične press i kampanjske fotografije. U brand_pages navedi zvanične stranice tog brenda ili mesta (početna, press/newsroom/media stranica, stranica kolekcije ili menija) — samo adrese u koje si siguran. NIKAD medijske sajtove (Vogue, Elle, portali, agencije, Pinterest, Wikipedia): njihove fotografije su agencijske i ne smemo ih koristiti.
+2. "pexels" — raspoloženje, lifestyle, apstraktne teme (npr. „cipele na mokrom trotoaru“): besplatne fotografije sa Pexels-a (koristi se samo kad je pexels_available=true).
+3. "instagram" — ugrađena objava sa zvaničnog Instagram naloga brenda, ako je ima na zvaničnoj stranici brenda.
+4. "ai" — samo kada ništa od ovoga ne odgovara i ai_image_allowed=true.
+featured_photo.source: isto pravilo ("brand", "pexels", "ai" ili "none"), uz pexels_query.
+
+Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara kom mestu (ili "none"). Sve fotografije koje nije napravio Cliché vlasnik vidi označene, sa izvorom, pre odobravanja.

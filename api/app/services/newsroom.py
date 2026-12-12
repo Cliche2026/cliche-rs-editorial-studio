@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from .. import db
 from ..security import media_url
+from .images import compose
 
 # Illustrated personas (no photos of real people). Avatar fields drive the SVG drawn in the dashboard.
 PERSONAS = [
@@ -504,9 +505,11 @@ def presentation(meeting_id: str) -> dict:
         q = db.one("""select q.recommendation, q.summary, q.scores, q.risk_level from quality_reviews q
                       join articles a on a.current_version_id = q.article_version_id where a.id = %s
                       order by q.created_at desc limit 1""", [a["id"]])
-        web = [{**x, "url": media_url(x["storage_path"])} for x in db.all(
-            """select id, format, origin, alt_text, storage_path, is_primary from visual_assets
-               where article_id = %s and social_post_id is null and active order by is_primary desc, created_at desc""", [a["id"]])]
+        web = [{**x, "url": media_url(x["storage_path"]) if x["storage_path"] else None} for x in db.all(
+            """select id, format, origin, alt_text, storage_path, is_primary, placement, sort, caption, credit, license,
+                      source_url, source_page_url, third_party from visual_assets
+               where article_id = %s and social_post_id is null and active
+               order by is_primary desc, sort, created_at desc""", [a["id"]])]
         social = []
         for s in db.all("""select id, channel::text channel, caption, hashtags, slides, asset_ids, state::text state, scheduled_for
                            from social_posts where article_id = %s and state <> 'rejected' order by created_at""", [a["id"]]):
@@ -534,8 +537,9 @@ def presentation(meeting_id: str) -> dict:
                               "budget": "10–20 € tokom 3 dana" if score >= 75 else "5–10 € tokom 2 dana"})
         meta = a["meta"] or {}
         articles.append({"id": str(a["id"]), "state": a["state"], "is_test": a["is_test"], "category": a["category"],
-                         "warnings": [{"kind": k, "text": meta[k]} for k in ("qc_warning", "stuck_reason", "qc_note") if meta.get(k)],
+                         "warnings": [{"kind": k, "text": meta[k]} for k in ("qc_warning", "stuck_reason", "qc_note", "visual_note") if meta.get(k)],
                          "version": v, "topic": t, "qc": q, "web_assets": web, "social": social,
+                         "body_parts": compose(v.get("body_md") or "", [x for x in web if x["format"] in ("web_inline", "web_embed")]),
                          "proposed_time": when.isoformat()})
     promo = sorted(promo, key=lambda p: -p["score"])[:2]
     return {"meeting_id": str(m["id"]), "status": m["status"], "articles": articles,
