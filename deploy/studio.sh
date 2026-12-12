@@ -5,9 +5,9 @@
 #   bash deploy/studio.sh secret NAME        enter one integration key, typed hidden (e.g. CANVA_CLIENT_ID)
 #   bash deploy/studio.sh google-key FILE    store a Google service-account JSON key from a file (file is shredded)
 #   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
-#   bash deploy/studio.sh update             install the approved version (branch `release`) and restart
+#   bash deploy/studio.sh update             install the newest approved version (tag v...) and restart
 #   bash deploy/studio.sh autoupdate on|off  every 5 min: install automatically when a new version is APPROVED
-#   bash deploy/studio.sh secure-db          once: own database users for the Studio and n8n (no superuser)
+#   bash deploy/studio.sh secure             once: own database users (no superuser) and n8n without access to keys
 #   bash deploy/studio.sh reset-content      empty test articles/topics/visuals/approvals (asks to type OBRIŠI)
 #   bash deploy/studio.sh status | logs | errors | backup
 # Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
@@ -39,18 +39,24 @@ wait_api() {
   echo "Studio se nije pokrenuo. Pošalji izlaz komande: bash deploy/studio.sh logs"; exit 1
 }
 
-# Only an approved version is installed: `release` is moved to a commit after the owner's OK; pushes to main are not
-# deployed by themselves (review 2, finding 10). STUDIO_RELEASE_BRANCH in .env can name another branch.
+# Only an approved version is installed: a tag vYYYY.MM.DD-N is made on main after the owner's OK; plain pushes to
+# main are never deployed by themselves (review 2, finding 10).
 release_ref() {
-  local b; b="$(getenv STUDIO_RELEASE_BRANCH)"; b="${b:-release}"
-  git ls-remote --exit-code --heads origin "$b" >/dev/null 2>&1 || { echo ""; return; }
-  git fetch -q origin "$b" && echo "origin/$b"
+  local t
+  t=$(git ls-remote --tags --refs origin 'v*' 2>/dev/null | awk '{print $2}' | sed 's|refs/tags/||' | sort -V | tail -1)
+  [ -n "$t" ] || { echo ""; return; }
+  git fetch -q origin "refs/tags/$t:refs/tags/$t" 2>/dev/null || git fetch -q --tags origin
+  echo "$t"
+}
+
+publishing_now() {  # publications that were sent to a channel and have not reported back yet
+  "${DC[@]}" exec -T api python -c "from app import db; print(db.val(\"select count(*) from publication_jobs where state in ('claimed','submitted')\"))" 2>/dev/null | tail -1 || echo 0
 }
 
 wait_publishing() {  # never restart in the middle of a publication (it would end as "unknown outcome")
   local n
   for i in $(seq 1 60); do
-    n=$("${DC[@]}" exec -T api python -c "from app import db; print(db.val(\"select count(*) from publication_jobs where state in ('claimed','submitted')\"))" 2>/dev/null | tail -1 || echo 0)
+    n=$(publishing_now)
     [ "${n:-0}" = "0" ] && return 0
     [ "$i" = 1 ] && echo "Čekam da se završi objava u toku ($n)..."
     sleep 10
@@ -58,9 +64,17 @@ wait_publishing() {  # never restart in the middle of a publication (it would en
   echo "Objava i dalje traje posle 10 min; nastavljam (proverićete je dugmetom „Proveri na kanalu“)."
 }
 
+import_credential() {  # n8n stores it encrypted; the workflows use it instead of reading the environment
+  local f=/tmp/studio-cred.json
+  printf '[{"id":"clicheStudioCred","name":"Cliché Studio API","type":"httpHeaderAuth","data":{"name":"Authorization","value":"Bearer %s"}}]' \
+    "$(getenv STUDIO_SERVICE_TOKEN)" | "${DC[@]}" exec -T n8n sh -c "umask 077; cat > $f"
+  "${DC[@]}" exec -T n8n sh -c "n8n import:credentials --input=$f >/dev/null; rm -f $f"
+}
+
 import_workflows() {
   say "Učitavam n8n tokove (dispečer, proizvodnja, objavljivanje, budžet...)"
   for _ in $(seq 1 40); do "${DC[@]}" exec -T n8n n8n --version >/dev/null 2>&1 && break; sleep 3; done
+  import_credential
   "${DC[@]}" exec -T n8n n8n import:workflow --separate --input=/workflows
   for id in clicheStudioWF00 clicheStudioWF01 clicheStudioWF02 clicheStudioWF03 clicheStudioWF04 clicheStudioWF05; do
     "${DC[@]}" exec -T n8n n8n publish:workflow --id="$id" >/dev/null 2>&1 || echo "  (tok $id nije aktiviran)"
@@ -103,7 +117,7 @@ install)
   wait_api
   import_workflows
 
-  bash "$ROOT/deploy/studio.sh" secure-db
+  bash "$ROOT/deploy/studio.sh" secure
 
   say "5/6 Nalog vlasnika"
   "${DC[@]}" exec api python -m app.create_owner
@@ -147,9 +161,9 @@ domain)
   setenv STUDIO_DOMAIN "$dom"; setenv STUDIO_PUBLIC_URL "https://$dom"
   "${DC[@]}" up -d >/dev/null; echo "Adresa je sada https://$dom" ;;
 update)
-  ref="${2:-}"
-  if [ -n "$ref" ]; then git fetch -q origin "$ref" && ref="origin/$ref"; else ref="$(release_ref)"; fi
-  [ -n "$ref" ] || { echo "Nema odobrene verzije (grana release ne postoji). Ništa nije promenjeno."; exit 0; }
+  ref="${2:-}"   # optional: a specific tag (e.g. to go back to an earlier version)
+  if [ -n "$ref" ]; then git fetch -q origin "refs/tags/$ref:refs/tags/$ref"; else ref="$(release_ref)"; fi
+  [ -n "$ref" ] || { echo "Nema odobrene verzije (nijedan tag v...). Ništa nije promenjeno."; exit 0; }
   wait_publishing
   git reset -q --hard "$ref"   # .env and data are not tracked by git, so nothing of the server's is lost
   echo "Verzija: $(git log --oneline -1)"
@@ -160,19 +174,20 @@ update)
 status)
   "${DC[@]}" ps ;;
 update-if-new)
-  # used by the auto-update timer: installs only when the APPROVED version (release) has a new commit
+  # used by the auto-update timer: installs only a newer APPROVED version (tag), and only while nothing is publishing
   exec 9>/var/lock/cliche-studio-update; flock -n 9 || exit 0
   ref="$(release_ref)"
   [ -n "$ref" ] || exit 0
-  [ "$(git rev-parse HEAD)" = "$(git rev-parse "$ref")" ] && exit 0
-  echo "$(date '+%F %T') nova odobrena verzija $(git rev-parse --short "$ref")"
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse "$ref^{commit}")" ] && exit 0
+  [ "$(publishing_now)" = "0" ] || { echo "$(date '+%F %T') $ref čeka: objava je u toku"; exit 0; }
+  echo "$(date '+%F %T') nova odobrena verzija $ref"
   bash "$ROOT/deploy/studio.sh" update ;;
 autoupdate)
   case "${2:-on}" in
     on)  printf '*/5 * * * * root cd %s && bash deploy/studio.sh update-if-new >> /var/log/cliche-studio-update.log 2>&1\n' "$ROOT" \
            > /etc/cron.d/cliche-studio-update
          chmod 644 /etc/cron.d/cliche-studio-update
-         echo "Automatsko ažuriranje je uključeno: na svakih 5 min server postavlja novu ODOBRENU verziju (grana release)."
+         echo "Automatsko ažuriranje je uključeno: na svakih 5 min server postavlja novu ODOBRENU verziju (tag v...), samo kad nijedna objava nije u toku."
          echo "Isključenje: bash deploy/studio.sh autoupdate off   ·   Dnevnik: tail /var/log/cliche-studio-update.log" ;;
     off) rm -f /etc/cron.d/cliche-studio-update; echo "Automatsko ažuriranje je isključeno." ;;
   esac ;;
@@ -187,8 +202,8 @@ for r in db.all(\"select status, last_error from tasks where last_error is not n
 reset-content)
   # needs the database owner (TRUNCATE): a one-off container with the owner login, not the running API
   "${DC[@]}" run --rm migrate python -m app.reset_content ;;
-secure-db)
-  # Review 2, finding 9: the API and n8n stop using the superuser. Idempotent; safe to run again.
+secure|secure-db)
+  # Review 2, finding 9: the API and n8n stop using the superuser, and n8n stops seeing keys. Idempotent.
   [ "$(id -u)" = 0 ] || { echo "Pokreni kao root."; exit 1; }
   for k in STUDIO_APP_DB_PASSWORD N8N_DB_PASSWORD; do [ -n "$(getenv $k)" ] || setenv "$k" "$(rand)"; done
   say "1/3 Pravim korisnike baze: studio_app (Studio) i n8n_db (samo n8n baza)"
@@ -211,17 +226,18 @@ end $$;
 alter schema public owner to n8n_db;
 SQL
   setenv STUDIO_APP_DB_USER studio_app; setenv N8N_DB_USER n8n_db
+  setenv N8N_BLOCK_ENV_ACCESS true; setenv N8N_ALLOW_BUILTIN ""; setenv N8N_SERVICE_TOKEN_ENV ""
   say "2/3 Dodeljujem prava i ponovo pokrećem Studio i n8n sa novim korisnicima"
   "${DC[@]}" up -d
   wait_api
-  "${DC[@]}" restart n8n >/dev/null
+  import_workflows
   say "3/3 Provera"
   "${DC[@]}" exec -T api python -c "
 from app import db
 u = db.one('select current_user u, (select rolsuper from pg_roles where rolname = current_user) s')
 print('Studio radi kao', u['u'], '(superuser)' if u['s'] else '(bez superuser prava)')
 assert not u['s']
-" && echo "Gotovo. Studio i n8n više ne koriste glavnog korisnika baze." ;;
+" && echo "Gotovo. Studio i n8n više ne koriste glavnog korisnika baze, a n8n ne vidi ključeve." ;;
 logs)
   "${DC[@]}" logs --tail=80 api n8n caddy ;;
 backup)

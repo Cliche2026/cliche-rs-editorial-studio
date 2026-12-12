@@ -31,7 +31,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.\nconst crypto = require('crypto');\nconst action = 'publish_due';\nconst step = 'publish_due';\nconst bucketSeconds = 300;\nconst now = Date.now();\nconst trig = $('Schedule').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nconst ts = Math.floor(now / 1000).toString();\nconst sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');\nreturn [{ json: { action, body, ts, sig } }];"
+        "jsCode": "// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.\nconst action = 'publish_due';\nconst step = 'publish_due';\nconst bucketSeconds = 300;\nconst now = Date.now();\nconst trig = $('Schedule').first().json;\nconst t = Date.parse(trig.timestamp || trig['Readable date'] || '') || now;\nconst bucket = Math.floor(t / 1000 / bucketSeconds);\nconst env = {\n  workflow: $workflow.name,\n  execution_id: String($execution.id),\n  idempotency_key: `${$workflow.name}:${step}:${bucket}`,\n  payload: {},\n};\nconst body = JSON.stringify(env);\nreturn [{ json: { action, body } }];"
       }
     },
     {
@@ -45,20 +45,9 @@
       ],
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}/api/n8n/run/publish_due",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Studio-Timestamp",
-              "value": "={{ $json.ts }}"
-            },
-            {
-              "name": "X-Studio-Signature",
-              "value": "={{ $json.sig }}"
-            }
-          ]
-        },
+        "url": "http://api:8000/api/n8n/run/publish_due",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
@@ -69,7 +58,13 @@
       },
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "clicheStudioCred",
+          "name": "Cliché Studio API"
+        }
+      }
     },
     {
       "id": "c88a858e-cee3-5040-873b-0d57388e0407",

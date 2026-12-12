@@ -64,11 +64,12 @@ services:
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_PERSONALIZATION_ENABLED: "false"
       N8N_SECURE_COOKIE: "false"
-      # the signing Code node needs crypto and the service token from env
-      NODE_FUNCTION_ALLOW_BUILTIN: crypto
-      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      # After `studio.sh secure` the workflows authenticate with an encrypted n8n credential, so n8n gets no keys
+      # from the environment and Code nodes cannot read it (review 2, finding 9). Until then: the old signing setup.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: ${N8N_BLOCK_ENV_ACCESS:-false}
+      NODE_FUNCTION_ALLOW_BUILTIN: ${N8N_ALLOW_BUILTIN-crypto}
       STUDIO_API_URL: http://api:8000
-      STUDIO_SERVICE_TOKEN: ${STUDIO_SERVICE_TOKEN}
+      STUDIO_SERVICE_TOKEN: ${N8N_SERVICE_TOKEN_ENV-${STUDIO_SERVICE_TOKEN}}
     volumes: [n8n:/home/node/.n8n, ../n8n/workflows:/workflows:ro]
     depends_on: { db: { condition: service_healthy } }
 

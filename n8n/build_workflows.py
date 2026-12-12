@@ -1,9 +1,9 @@
 """Generates the n8n workflow exports in n8n/workflows/*.json.
 
-Every workflow calls the Studio API through one signing Code node: HMAC-SHA256 over "<timestamp>.<raw body>"
-with STUDIO_SERVICE_TOKEN (n8n env), headers X-Studio-Timestamp / X-Studio-Signature. The idempotency key is
-workflow + action + the trigger's time bucket, so a retried execution never repeats work.
-n8n needs: STUDIO_API_URL, STUDIO_SERVICE_TOKEN, NODE_FUNCTION_ALLOW_BUILTIN=crypto, N8N_BLOCK_ENV_ACCESS_IN_NODE=false.
+Every workflow calls the Studio API with the n8n credential "Cliché Studio API" (Header Auth, Bearer service token).
+The credential is created by `deploy/studio.sh` from .env and stored encrypted by n8n; Code nodes cannot read it and
+n8n runs with N8N_BLOCK_ENV_ACCESS_IN_NODE=true (review 2, finding 9). The idempotency key is
+workflow + action + the trigger's time bucket, so a retried execution (even much later) never repeats work.
 Run: python n8n/build_workflows.py
 """
 import json
@@ -13,8 +13,10 @@ import uuid
 OUT = pathlib.Path(__file__).parent / "workflows"
 TZ = "Europe/Belgrade"
 
-SIGN_JS = r"""// Signs a Studio API call. Body bytes must stay exactly as signed, so the HTTP node sends $json.body raw.
-const crypto = require('crypto');
+STUDIO_API = "http://api:8000"          # the API inside the compose network
+CREDENTIAL = {"id": "clicheStudioCred", "name": "Cliché Studio API"}
+
+SIGN_JS = r"""// Builds the Studio API call: idempotency key from the trigger time, so a retry repeats nothing.
 const action = '%(action)s';
 const step = '%(label)s';
 const bucketSeconds = %(bucket)d;
@@ -29,21 +31,16 @@ const env = {
   payload: {},
 };
 const body = JSON.stringify(env);
-const ts = Math.floor(now / 1000).toString();
-const sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');
-return [{ json: { action, body, ts, sig } }];"""
+return [{ json: { action, body } }];"""
 
-ERROR_JS = r"""const crypto = require('crypto');
-const e = $json;
+ERROR_JS = r"""const e = $json;
 const body = JSON.stringify({
   workflow: (e.workflow && e.workflow.name) || 'unknown',
   execution_id: e.execution && e.execution.id ? String(e.execution.id) : null,
   node: e.execution && e.execution.lastNodeExecuted || null,
   message: (e.execution && e.execution.error && e.execution.error.message) || 'unknown error',
 });
-const ts = Math.floor(Date.now() / 1000).toString();
-const sig = crypto.createHmac('sha256', $env.STUDIO_SERVICE_TOKEN).update(ts + '.' + body).digest('hex');
-return [{ json: { body, ts, sig } }];"""
+return [{ json: { body } }];"""
 
 
 def node(name, typ, version, params, pos, **extra):
@@ -54,15 +51,12 @@ def node(name, typ, version, params, pos, **extra):
 def http(name, path, pos):
     return node(name, "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST",
-        "url": "={{ $env.STUDIO_API_URL }}" + path,
-        "sendHeaders": True,
-        "headerParameters": {"parameters": [
-            {"name": "X-Studio-Timestamp", "value": "={{ $json.ts }}"},
-            {"name": "X-Studio-Signature", "value": "={{ $json.sig }}"}]},
+        "url": STUDIO_API + path,
+        "authentication": "genericCredentialType", "genericAuthType": "httpHeaderAuth",
         "sendBody": True, "contentType": "raw", "rawContentType": "application/json",
         "body": "={{ $json.body }}",
         "options": {"timeout": 600000},
-    }, pos, retryOnFail=True, maxTries=3, waitBetweenTries=5000)
+    }, pos, retryOnFail=True, maxTries=3, waitBetweenTries=5000, credentials={"httpHeaderAuth": CREDENTIAL})
 
 
 def schedule(rule):
