@@ -1,10 +1,11 @@
 """Content reset empties test content but keeps setup, real costs and the audit log."""
 from app import db, reset_content
 from app.services import actions
+from test_pipeline import owner_picks
 
 
 def test_reset_content_empties_studio_and_keeps_setup():
-    actions.run("trend_scan"); actions.run("daily_plan"); actions.run("tick")
+    actions.run("trend_scan"); owner_picks(actions.run("daily_plan")["result"]["recommended"]); actions.run("tick")
     assert db.val("select count(*) from articles") > 0
     db.exec("insert into cost_events(provider, kind, cost_eur, is_test) values ('openai', 'llm', 0.42, false)")
     keep = {t: db.val(f"select count(*) from {t}") for t in ("app_users", "agents", "agent_versions", "integrations", "design_templates", "sources")}
@@ -17,6 +18,6 @@ def test_reset_content_empties_studio_and_keeps_setup():
     assert keep == {t: db.val(f"select count(*) from {t}") for t in keep}
     assert db.val("select count(*) from audit_logs") == audits + 1
     assert db.val("select count(*) from pipeline_transitions") > 30  # rules survive the reset
-    actions.run("trend_scan"); actions.run("daily_plan"); actions.run("tick")  # whole pipeline works again afterwards
+    actions.run("trend_scan"); owner_picks(actions.run("daily_plan")["result"]["recommended"]); actions.run("tick")  # whole pipeline works again afterwards
     assert db.val("select count(*) from articles where state <> 'writing'") > 0
     assert db.val("select count(*) from topics") > 0

@@ -61,6 +61,10 @@ def recover_stale() -> None:
                where status = 'held' and created_at < now() - interval '30 minutes'""")
 
 
+def _auto_select() -> bool:
+    return bool(db.setting("production", {}).get("auto_select_topics", False))
+
+
 def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """Pending tasks due within 18 h. With `kinds`, an agent's own run: its pending tasks of those kinds, whatever the due time."""
     out = []
@@ -79,6 +83,11 @@ def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str,
         if not t:
             break
         tid = str(t["id"])
+        if t["kind"] == "article" and t["assigned_by"] == "agent" and not _auto_select():
+            # a text the owner never asked for (topic picked by an agent) is not written
+            db.exec("""update tasks set status = 'cancelled', last_error = 'otkazano: temu nije izabrao vlasnik'
+                       where id = %s""", [tid])
+            continue
         if t["kind"] in ("article", "revision"):
             out.append(_safe(f"writer:{tid}", h.write_article, tid, execution_id=execution_id))
         elif t["kind"].startswith("horoscope_"):
