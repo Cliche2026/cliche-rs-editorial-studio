@@ -123,11 +123,15 @@ def publish(job: dict, payload: dict) -> PublishResult:
     ig, page = cfg.get("ig_user_id"), cfg.get("page_id")
     assets = payload.get("assets", [])
     if ch == "facebook":
-        if assets:
+        if payload.get("link_url"):
+            # a link post: Facebook shows the article's own preview (og:image) and the click goes to cliche.rs (review 3)
+            r = _call("POST", f"{page}/feed", message=caption, link=payload["link_url"])
+            pid = r["id"]
+        elif assets:
             r = _call("POST", f"{page}/photos", url=_public(assets[0]["path"]), caption=caption)
             pid = r.get("post_id") or r["id"]
         else:
-            r = _call("POST", f"{page}/feed", message=caption, link=payload.get("link_url") or "")
+            r = _call("POST", f"{page}/feed", message=caption)
             pid = r["id"]
         return PublishResult(pid, f"https://www.facebook.com/{pid}", r)
     if not assets:

@@ -13,7 +13,14 @@ export default function Login({ onLogin }: { onLogin: (u: any) => void }) {
       const r: any = await api("/api/auth/login", { method: "POST", body: { email, password, code: needs ? code : undefined } });
       if (r.needs_totp) { setNeeds(true); return; }
       setToken(r.token); onLogin(r.user); history.replaceState(null, "", "/");
-    } catch (e: any) { setErr(e.message === "invalid_credentials" ? "Pogrešna e-pošta ili lozinka." : e.message === "invalid_code" ? "Pogrešan kod." : e); }
+    } catch (e: any) {
+      const known: Record<string, string> = {
+        invalid_credentials: "Pogrešna e-pošta ili lozinka.",
+        invalid_code: "Pogrešan kod.",
+        too_many_attempts: "Previše neuspešnih pokušaja. Sačekajte 15 minuta pa pokušajte ponovo.",
+      };
+      setErr(known[e.message] || e);
+    }
     finally { setBusy(false); }
   };
   return (

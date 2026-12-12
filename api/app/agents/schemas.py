@@ -120,8 +120,9 @@ SOCIAL = {
             "slides": {"type": "array", "items": {"type": "object", "properties": {"title": S, "text": S}, "required": ["title"]}}},
             "required": ["caption", "slides"]},
         "instagram_story": {"type": "object", "properties": {
-            "frames": {"type": "array", "items": {"type": "object", "properties": {"title": S, "text": S}, "required": ["title"]}},
-            "link_sticker_text": S}, "required": ["frames"]},
+            # no link sticker: the Instagram API cannot add one to a Story (review 3)
+            "frames": {"type": "array", "items": {"type": "object", "properties": {"title": S, "text": S}, "required": ["title"]}}},
+            "required": ["frames"]},
         "facebook": {"type": "object", "properties": {"text": S}, "required": ["text"]},
         "reel_concept": S,
     },

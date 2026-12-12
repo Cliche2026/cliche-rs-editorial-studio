@@ -14,9 +14,12 @@ class Login(BaseModel):
     code: str | None = None
 
 
-# brute-force protection (review 2, finding 6)
-ACCOUNT_MAX, IP_MAX = 10, 30          # failures allowed per window
-WINDOW_MIN, LOCK_MIN = 15, 15
+# brute-force protection (review 2 finding 6, review 3 finding 2).
+# The hard lock is per account+IP pair, so a stranger guessing passwords cannot lock the owner out from his own
+# connection. Per IP there is a wider limit (one address trying many accounts). Per account only a slow, mild limit
+# remains (a distributed attack from many addresses), and the owner is told when it trips.
+#            key kind: (failures allowed, window minutes, lock minutes)
+LIMITS = {"pair": (10, 15, 15), "ip": (30, 15, 15), "acct": (100, 60, 5)}
 
 
 def _client_ip(request: Request) -> str:
@@ -25,32 +28,51 @@ def _client_ip(request: Request) -> str:
     return (xff.split(",")[-1].strip() if xff else "") or (request.client.host if request.client else "unknown")
 
 
-def _locked(keys: list[str]) -> bool:
-    return bool(db.val("select exists(select 1 from login_attempts where key = any(%s) and locked_until > now())", [keys]))
+def _keys(email: str, ip: str) -> dict[str, str]:
+    return {"pair": f"pair:{email[:120]}|{ip[:64]}", "ip": f"ip:{ip[:64]}", "acct": f"acct:{email[:120]}"}
 
 
-def _fail(keys: list[tuple[str, int]]) -> None:
-    for key, limit in keys:
+def _locked(keys: dict[str, str]) -> bool:
+    return bool(db.val("select exists(select 1 from login_attempts where key = any(%s) and locked_until > now())",
+                       [list(keys.values())]))
+
+
+def _fail(keys: dict[str, str], email: str) -> None:
+    for kind, key in keys.items():
+        limit, window, lock = LIMITS[kind]
         db.exec("""insert into login_attempts(key, failures, window_start) values (%s, 1, now())
                    on conflict (key) do update set
                      failures = case when login_attempts.window_start < now() - make_interval(mins => %s) then 1
                                      else login_attempts.failures + 1 end,
                      window_start = case when login_attempts.window_start < now() - make_interval(mins => %s) then now()
-                                         else login_attempts.window_start end""", [key, WINDOW_MIN, WINDOW_MIN])
-        db.exec("""update login_attempts set locked_until = now() + make_interval(mins => %s), failures = 0, window_start = now()
-                   where key = %s and failures >= %s""", [LOCK_MIN, key, limit])
+                                         else login_attempts.window_start end""", [key, window, window])
+        tripped = db.val("""update login_attempts set locked_until = now() + make_interval(mins => %s), failures = 0,
+                              window_start = now() where key = %s and failures >= %s returning true""", [lock, key, limit])
+        if tripped and kind == "acct":
+            _warn_owner(email)
+
+
+def _warn_owner(email: str) -> None:
+    from ..adapters import notify
+    try:
+        notify.send("Mnogo pogrešnih prijava",
+                    f"Za nalog {email[:80]} je u poslednjem satu bilo mnogo pogrešnih lozinki sa različitih adresa. "
+                    "Prijava na taj nalog je pauzirana 5 minuta. Ako to niste bili vi, promenite lozinku.", "warning")
+    except Exception:  # noqa: BLE001 - a failed notice must never break login handling
+        pass
 
 
 @router.post("/login")
 def login(body: Login, request: Request):
     email = body.email.strip().lower()
-    acct, ip = f"acct:{email[:120]}", f"ip:{_client_ip(request)}"
-    if _locked([acct, ip]):
-        db.audit("system", None, "auth.locked", "user", None, {"email": email[:80], "ip": ip})
+    ip = _client_ip(request)
+    keys = _keys(email, ip)
+    if _locked(keys):
+        db.audit("system", None, "auth.locked", "user", None, {"email": email[:80], "ip": ip[:64]})
         raise HTTPException(429, "too_many_attempts")
     u = db.one("select * from app_users where email = %s and active", [email])
     if not u or not verify_password(body.password, u["password_hash"]):
-        _fail([(acct, ACCOUNT_MAX), (ip, IP_MAX)])
+        _fail(keys, email)
         db.audit("system", None, "auth.failed", "user", None, {"email": body.email[:80]})
         raise HTTPException(401, "invalid_credentials")
     if u["totp_enabled"]:
@@ -61,10 +83,10 @@ def login(body: Login, request: Request):
         if step is None or not db.val("""update app_users set totp_last_step = %s where id = %s
                                           and (totp_last_step is null or totp_last_step < %s) returning true""",
                                        [step, u["id"], step]):
-            _fail([(acct, ACCOUNT_MAX), (ip, IP_MAX)])
+            _fail(keys, email)
             db.audit("system", None, "auth.failed_code", "user", str(u["id"]), {})
             raise HTTPException(401, "invalid_code")
-    db.exec("delete from login_attempts where key = %s", [acct])
+    db.exec("delete from login_attempts where key = %s", [keys["pair"]])
     db.exec("update app_users set last_login_at = now() where id = %s", [u["id"]])
     db.audit("user", str(u["id"]), "auth.login")
     return {"token": make_token(u), "user": _public(u)}

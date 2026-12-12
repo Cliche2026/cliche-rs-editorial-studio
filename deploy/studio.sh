@@ -192,6 +192,10 @@ autoupdate)
     off) rm -f /etc/cron.d/cliche-studio-update; echo "Automatsko ažuriranje je isključeno." ;;
   esac ;;
 errors)
+  if [ -n "${2:-}" ]; then   # `studio.sh errors <šifra>`: the full server log entry for an error id shown in the dashboard
+    "${DC[@]}" logs --no-color --since 168h api 2>&1 | grep -F -A 40 "[$2]" | head -60 || echo "Šifra $2 nije nađena u logu (poslednjih 7 dana)."
+    exit 0
+  fi
   "${DC[@]}" exec -T api python -c "
 from app import db
 for r in db.all(\"select created_at, title, body from notifications where level in ('error','warning') order by created_at desc limit 10\"):

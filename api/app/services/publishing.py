@@ -9,7 +9,7 @@ from .. import db
 from ..adapters import meta as meta_ad
 from ..adapters import notify
 from ..adapters import wordpress as wp_ad
-from ..adapters.base import DefiniteFailure, UnknownOutcome, is_live
+from ..adapters.base import DefiniteFailure, EndpointNotAllowed, UnknownOutcome, is_live
 from . import checks
 
 
@@ -283,6 +283,14 @@ def process_job(job_id: str, worker: str = "api") -> dict:
     if not gate["ok"]:
         return gate
     job = db.one("select * from publication_jobs where id = %s", [job_id])
+    # configuration problems are found BEFORE the job counts as sent: nothing left the server, so the outcome is a
+    # definite failure that can be retried after the fix, never an "unknown" that needs reconciling (review 3)
+    try:
+        if job["channel"] == "website" and job["mode"] == "live":
+            wp_ad._base()
+    except EndpointNotAllowed as e:
+        db.exec("select fail_publication_job(%s, %s, true)", [job_id, f"adresa sajta nije dozvoljena: {e}"[:500]])
+        return {"ok": False, "reason": "failed", "error": str(e)}
     db.exec("select mark_publication_submitted(%s)", [job_id])
     try:
         res = _adapter(job["channel"]).publish(job, gate["payload"])
@@ -298,10 +306,41 @@ def process_job(job_id: str, worker: str = "api") -> dict:
     return {"ok": True, "external_id": res.external_id, "url": res.url, "mode": job["mode"]}
 
 
+ARTICLE_PUBLISHED = """exists (select 1 from publications p where p.content_type = 'article' and p.channel = 'website'
+                                and p.content_key = s.article_id::text and p.mode = j.mode)"""
+
+
+def cancel_orphan_social_jobs() -> int:
+    """Social jobs whose article will never be on the site in their mode are cancelled, with the reason, so they
+    neither wait forever nor block the queue (review 3): the article was rejected, or the website runs in the other
+    mode (e.g. WordPress live while Meta is still in test)."""
+    website_mode = _mode("website")
+    rows = db.all(f"""update publication_jobs j set state = 'cancelled', last_error = case
+                         when a.state = 'rejected' then 'otkazano: članak je odbijen'
+                         else 'otkazano: sajt radi u režimu ' || %s || ', a ova objava u režimu ' || j.mode end
+                       from social_posts s join articles a on a.id = s.article_id
+                      where j.social_post_id = s.id and j.state = 'pending' and j.content_type = 'social_post'
+                        and not {ARTICLE_PUBLISHED}
+                        and (a.state = 'rejected' or j.mode <> %s)
+                     returning j.id, j.social_post_id""", [website_mode, website_mode])
+    for r in rows:
+        db.exec("update social_posts set state = 'approved', scheduled_for = null where id = %s and state = 'scheduled'",
+                [r["social_post_id"]])
+    if rows:
+        notify.send(f"Otkazano {len(rows)} objava za mreže", "Njihov članak neće izaći na sajtu u istom režimu "
+                    "(odbijen ili drugi režim). Pogledajte Objavljivanje.", "warning", "/publishing")
+    return len(rows)
+
+
 def process_due(limit: int = 20, worker: str = "api") -> list[dict]:
     db.exec("select sweep_stale_publication_jobs(10)")
-    due = db.all("""select id from publication_jobs where state = 'pending' and scheduled_for <= now()
-                    order by scheduled_for limit %s""", [limit])
+    cancel_orphan_social_jobs()
+    # social posts still waiting for their article are not taken at all, so they can never fill the batch and
+    # hold back other due work (review 3)
+    due = db.all(f"""select j.id from publication_jobs j left join social_posts s on s.id = j.social_post_id
+                     where j.state = 'pending' and j.scheduled_for <= now()
+                       and (j.content_type <> 'social_post' or s.article_id is null or {ARTICLE_PUBLISHED})
+                     order by j.scheduled_for limit %s""", [limit])
     return [{"job_id": str(j["id"]), **process_job(str(j["id"]), worker)} for j in due]
 
 
@@ -318,7 +357,7 @@ def reconcile_job(job_id: str, user: dict) -> dict:
     except DefiniteFailure as e:
         db.exec("select resolve_unknown_publication_job(%s, %s)", [job_id, f"provereno: nije objavljeno — {e}"[:500]])
         result = {"found": False, "pending": False, "error": str(e)}
-    except UnknownOutcome as e:
+    except (UnknownOutcome, EndpointNotAllowed) as e:
         result = {"found": False, "pending": True, "error": str(e)}
     else:
         result = {}

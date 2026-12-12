@@ -174,16 +174,17 @@ def test_admin_cannot_change_model_prices(admin2, owner2):
 
 
 # ------------------------------------------------------------------ 6 login protection
-def test_account_locks_after_ten_failures_even_with_right_password():
+def test_account_and_address_pair_locks_after_ten_failures_even_with_right_password():
+    # review 3 changed this: the lock is per account+address, so only the guessing address is shut out
     u = _user("viewer")
+    ip = f"10.9.{uuid.uuid4().int % 250}.1"
     for _ in range(10):
-        r = c.post("/api/auth/login", json={"email": u["email"], "password": "pogresna"},
-                   headers={"X-Forwarded-For": f"10.9.{uuid.uuid4().int % 250}.1"})
+        r = c.post("/api/auth/login", json={"email": u["email"], "password": "pogresna"}, headers={"X-Forwarded-For": ip})
         assert r.status_code == 401
-    r = c.post("/api/auth/login", json={"email": u["email"], "password": "Lozinka-123"}, headers={"X-Forwarded-For": "10.8.8.8"})
+    r = c.post("/api/auth/login", json={"email": u["email"], "password": "Lozinka-123"}, headers={"X-Forwarded-For": ip})
     assert r.status_code == 429
-    db.exec("delete from login_attempts where key = %s", [f"acct:{u['email']}"])
-    assert c.post("/api/auth/login", json={"email": u["email"], "password": "Lozinka-123"}).status_code == 200
+    assert c.post("/api/auth/login", json={"email": u["email"], "password": "Lozinka-123"},
+                  headers={"X-Forwarded-For": "10.8.8.8"}).status_code == 200
 
 
 def test_ip_locks_after_many_failures_across_accounts():
@@ -318,12 +319,13 @@ def test_feeds_cannot_reach_private_addresses(url):
 def test_feed_redirect_to_private_address_is_refused(monkeypatch):
     monkeypatch.undo()   # use the real _http_get (conftest makes feeds offline)
     from app.services import rss as r2
-    monkeypatch.setattr(r2, "check_public_url", lambda u: (_ for _ in ()).throw(r2.UnsafeUrl("privatno")) if "n8n" in u else None)
+    monkeypatch.setattr(r2, "check_public_url",
+                        lambda u: (_ for _ in ()).throw(r2.UnsafeUrl("privatno")) if "n8n" in u else "93.184.216.34")
 
     class Resp:
         is_redirect = True
         headers = {"location": "http://n8n:5678/webhook"}
-    monkeypatch.setattr(r2.httpx, "get", lambda *a, **k: Resp())
+    monkeypatch.setattr(r2.httpx.Client, "get", lambda self, *a, **k: Resp())
     with pytest.raises(r2.UnsafeUrl):
         r2._http_get("https://feed.example/rss")
 

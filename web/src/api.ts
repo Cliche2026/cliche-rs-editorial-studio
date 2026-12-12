@@ -16,7 +16,13 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   if (r.status === 401 && !path.startsWith("/api/auth/login")) { setToken(null); location.href = "/login"; }
   const text = await r.text();
   const data = text ? JSON.parse(text) : null;
-  if (!r.ok) throw new ApiError(r.status, (data && (data.detail?.toString?.() || JSON.stringify(data.detail))) || r.statusText);
+  if (!r.ok) {
+    let msg = (data && (data.detail?.toString?.() || JSON.stringify(data.detail))) || r.statusText;
+    // unexpected server errors carry a short id that is also in the server log (`studio.sh errors`)
+    if (msg === "internal_error") msg = "Greška na serveru.";
+    if (data?.error_id) msg += ` (šifra greške: ${data.error_id})`;
+    throw new ApiError(r.status, msg);
+  }
   return data as T;
 }
 
