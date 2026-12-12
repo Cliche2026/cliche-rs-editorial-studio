@@ -1,8 +1,10 @@
 """Photos for the body of an article (owner's request 2026-12-12: a featured image plus one to three images in the
 text, like the older cliche.rs fashion pieces), including photos taken from a brand's own website or Instagram.
 
-* Candidates are collected from the article's sources and links and from the brand's official pages that the
-  Designer names. Only the Designer picks among them; nothing here invents a URL.
+* Sources, in the owner's order (2026-12-12): the official pages of the brand / place the text is about (press and
+  campaign photos), then Pexels (free licence, photographer credited), then AI. Nothing is ever taken from media
+  sites (their photos are usually agency photos: "Foto: Vogue" gives no right to use them).
+* The Designer looks at small previews of the candidates before choosing; nothing here invents a URL.
 * Every download goes through the same public-internet check as RSS (no private network, pinned IP, limited size)
   and must be a real image of at least MIN_WIDTH pixels.
 * A third-party photo always carries its source: caption "Foto: <brand/medij>", the page it came from, and the
@@ -137,20 +139,58 @@ def page_candidates(page_url: str, *, brand: bool = False) -> list[dict]:
     return out
 
 
-def gather_candidates(page_urls: list[str], brand_urls: list[str] = ()) -> tuple[list[dict], list[str]]:
-    """(candidates with ids c1, c2…, problems). Never raises: a page that can't be read is just skipped."""
+# Media, agencies and platforms: never a source of photos (agency copyright), even when the Designer names them.
+MEDIA_HOSTS = {
+    "vogue.com", "elle.com", "harpersbazaar.com", "graziadaily.co.uk", "buro247.rs", "cosmopolitan.com", "glamour.com",
+    "instyle.com", "whowhatwear.com", "refinery29.com", "nytimes.com", "theguardian.com", "dailymail.co.uk", "bbc.com",
+    "cnn.com", "reuters.com", "apnews.com", "gettyimages.com", "shutterstock.com", "alamy.com", "istockphoto.com",
+    "pinterest.com", "wikipedia.org", "wikimedia.org", "facebook.com", "tiktok.com", "x.com", "twitter.com",
+    "youtube.com", "blic.rs", "kurir.rs", "telegraf.rs", "nova.rs", "b92.net", "rts.rs", "n1info.rs", "noizz.rs",
+    "lepotaizdravlje.rs", "zena.blic.rs", "story.rs", "lepaisrecna.rs", "wannabemagazine.com", "elle.rs", "cliche.rs",
+}
+
+
+def _base_host(h: str) -> str:
+    h = (h or "").lower().removeprefix("www.")
+    return h
+
+
+def media_hosts() -> set[str]:
+    """Static list + every host the Trend agent reads as news (RSS sources)."""
+    from .. import db
+    hosts = set(MEDIA_HOSTS)
+    for r in db.all("select url from sources"):
+        h = _base_host(urlsplit(r["url"]).hostname or "")
+        if h:
+            hosts.add(h)
+            hosts.add(".".join(h.split(".")[-2:]))
+    return hosts
+
+
+def is_media(url: str, extra: set[str] | None = None) -> bool:
+    h = _base_host(urlsplit(url).hostname or "")
+    hosts = extra if extra is not None else media_hosts()
+    return any(h == m or h.endswith("." + m) for m in hosts)
+
+
+def gather_candidates(brand_urls: list[str], *, exclude_hosts: set[str] | None = None) -> tuple[list[dict], list[str]]:
+    """Photos from the official pages of the brand/place (ids b1, b2…) and problems. Pages of media sites, agencies and
+    platforms are refused, and so are photos hosted there. Never raises: a page that can't be read is skipped."""
     cands: list[dict] = []
     problems: list[str] = []
     seen_pages: set[str] = set()
-    todo = [(u, True) for u in brand_urls[:2]] + [(u, False) for u in page_urls]
-    for url, brand in todo:
+    hosts = media_hosts() | (exclude_hosts or set())
+    for url in brand_urls[:3]:
         if len(seen_pages) >= MAX_PAGES or len(cands) >= MAX_CANDIDATES:
             break
-        if not url or url in seen_pages or "instagram.com" in url:
+        if not isinstance(url, str) or not url.startswith(("https://", "http://")) or url in seen_pages:
+            continue
+        if "instagram.com" in url or is_media(url, hosts):
+            problems.append(f"{urlsplit(url).hostname}: medijski sajt ili platforma, slike se odatle ne preuzimaju")
             continue
         seen_pages.add(url)
         try:
-            cands += page_candidates(url, brand=brand)
+            cands += [c for c in page_candidates(url, brand=True) if c["kind"] == "instagram" or not is_media(c["image_url"], hosts)]
         except Exception as e:  # noqa: BLE001 - research is best effort
             problems.append(f"{urlsplit(url).hostname}: {str(e)[:120]}")
     uniq, seen = [], set()
@@ -159,8 +199,50 @@ def gather_candidates(page_urls: list[str], brand_urls: list[str] = ()) -> tuple
             seen.add(c["image_url"])
             uniq.append(c)
     for i, c in enumerate(uniq[:MAX_CANDIDATES]):
-        c["id"] = f"c{i + 1}"
+        c["id"] = f"b{i + 1}"
     return uniq[:MAX_CANDIDATES], problems
+
+
+# ------------------------------------------------------------------ Pexels (free licence, credit the photographer)
+PEXELS_API = "https://api.pexels.com/v1/search"
+
+
+def pexels_search(query: str, key: str, per_page: int = 4, orientation: str = "landscape") -> list[dict]:
+    """Pexels photos for one query. Their licence allows free commercial use; we always credit
+    "Foto: <photographer> / Pexels" with a link (help.pexels.com). The free key allows 200 requests/hour."""
+    r = httpx.get(PEXELS_API, params={"query": query[:100], "per_page": per_page, "orientation": orientation, "size": "large"},
+                  headers={"Authorization": key, "User-Agent": UA}, timeout=get_settings().http_timeout / 2)
+    if r.status_code >= 400:
+        raise ImageRejected(f"Pexels {r.status_code}")
+    out = []
+    for ph in r.json().get("photos", []):
+        src = ph.get("src") or {}
+        if not src.get("original") or (ph.get("width") or 0) < MIN_WIDTH:
+            continue
+        out.append({"kind": "image", "stock": "pexels", "image_url": src["original"] + "?auto=compress&cs=tinysrgb&w=2000",
+                    "preview_url": src.get("medium") or src.get("small"), "page_url": ph.get("url"),
+                    "host": "pexels.com", "publisher": f"{ph.get('photographer') or 'Pexels'} / Pexels",
+                    "photographer_url": ph.get("photographer_url"), "page_title": "", "alt": (ph.get("alt") or "")[:200],
+                    "width": ph.get("width"), "brand_page": False})
+    return out
+
+
+def thumbnail(data: bytes, width: int = 384) -> bytes:
+    """Small JPEG preview for the Designer to look at (cheap in tokens)."""
+    img = Image.open(io.BytesIO(data))
+    w, h = img.size
+    if w * h > MAX_PIXELS:
+        raise ImageRejected("slika je prevelika")
+    img = img.convert("RGB")
+    img.thumbnail((width, width * 2))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=70)
+    return out.getvalue()
+
+
+def fetch_preview(url: str) -> bytes:
+    data, _, _ = _get(url, "image/jpeg,image/png,image/webp,image/*;q=0.8", MAX_IMAGE_BYTES)
+    return thumbnail(data)
 
 
 def download_image(url: str) -> tuple[bytes, int, int]:
@@ -191,6 +273,14 @@ def normalize(data: bytes) -> tuple[bytes, int, int]:
 
 def credit_for(c: dict) -> str:
     return f"Foto: {c.get('publisher') or c.get('host')}"
+
+
+def license_for(c: dict) -> str:
+    if c.get("stock") == "pexels":
+        return (f"Pexels licenca (besplatno, i za komercijalnu upotrebu), {c.get('page_url')}. "
+                f"Potpis fotografa se objavljuje uz sliku.")
+    return (f"Tuđa fotografija — zvanična stranica brenda/mesta {c.get('page_url')}. "
+            f"Objavljuje se samo sa potpisom izvora; vlasnik proverava pre odobravanja.")
 
 
 # ------------------------------------------------------------------ placing images in the text

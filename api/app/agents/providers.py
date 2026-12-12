@@ -110,12 +110,19 @@ class OpenAIProvider:
         return r.json()
 
     def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
-                 max_tokens: int, **_: Any) -> Completion:
+                 max_tokens: int, images: list[tuple[str, bytes]] | None = None, **_: Any) -> Completion:
         reasoning = _is_reasoning_model(model)
+        content: Any = user
+        if images:  # small previews the model looks at (Designer picking photos); low detail keeps it cheap
+            content = [{"type": "input_text", "text": user}]
+            for label, data in images:
+                content += [{"type": "input_text", "text": f"Slika {label}:"},
+                            {"type": "input_image", "image_url": "data:image/jpeg;base64," + base64.b64encode(data).decode(),
+                             "detail": "low"}]
         body: dict = {"model": model,
                       # reasoning models count their hidden reasoning in max_output_tokens: leave headroom for it
                       "max_output_tokens": max_billable_output("openai", model, max_tokens),
-                      "input": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                      "input": [{"role": "system", "content": system}, {"role": "user", "content": content}],
                       "text": {"format": {"type": "json_schema", "name": "studio_output", "schema": schema, "strict": False}}}
         if reasoning:
             cfg = db.val("select config from integrations where key = 'openai'") or {}
@@ -144,8 +151,11 @@ class OpenAIProvider:
                                 output_tokens=out_tok) from e
         return Completion(parsed, text, in_tok, out_tok, "openai", model, raw={"id": data.get("id")})
 
-    def image(self, prompt: str, size: str = "1024x1536", model: str = "gpt-image-2", quality: str = "medium") -> bytes:
+    def image(self, prompt: str, size: str = "1024x1536", model: str = "gpt-image-2", quality: str = "medium",
+              usage: dict | None = None) -> bytes:
         data = self._post("/images/generations", {"model": model, "prompt": prompt, "size": size, "quality": quality, "n": 1})
+        if usage is not None:  # billed tokens, so the Budget records what OpenAI really charged
+            usage.update(data.get("usage") or {})
         return base64.b64decode(data["data"][0]["b64_json"])
 
     def embed(self, texts: list[str], model: str = "text-embedding-3-small") -> tuple[list[list[float]], int]:
@@ -160,9 +170,16 @@ class AnthropicProvider:
         self.key = get_settings().secret("ANTHROPIC_API_KEY")
 
     def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
-                 max_tokens: int, **_: Any) -> Completion:
+                 max_tokens: int, images: list[tuple[str, bytes]] | None = None, **_: Any) -> Completion:
+        content: Any = user
+        if images:
+            content = [{"type": "text", "text": user}]
+            for label, data in images:
+                content += [{"type": "text", "text": f"Slika {label}:"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                         "data": base64.b64encode(data).decode()}}]
         body = {"model": model, "max_tokens": max_tokens, "system": system,
-                "messages": [{"role": "user", "content": user}],
+                "messages": [{"role": "user", "content": content}],
                 "tools": [{"name": "studio_output", "description": "Return the result", "input_schema": schema}],
                 "tool_choice": {"type": "tool", "name": "studio_output"}}
         if temperature is not None:

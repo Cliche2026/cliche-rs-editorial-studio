@@ -68,7 +68,8 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
               model_override: str | None = None, task_id: str | None = None, task_kind: str | None = None,
               priority: int = 3, knowledge_query: str | None = None, category_id: str | None = None,
               mock_context: dict | None = None, idempotency_key: str | None = None,
-              compare_group: str | None = None, workflow_execution_id: str | None = None) -> RunResult:
+              compare_group: str | None = None, workflow_execution_id: str | None = None,
+              images: list[tuple[str, bytes]] | None = None, schema_override: dict | None = None) -> RunResult:
     agent = load_agent(agent_key)
     version = load_version(version_id or agent["active_version_id"])
     # an already paid, successful result for the same job is reused (no new call, no limit used)
@@ -96,7 +97,7 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
     configured_provider = provider_override or version["provider"]
     model = model_override or version["model"]
     provider_name, simulated = resolve_provider(configured_provider)
-    schema = version["output_schema"] or {"type": "object"}
+    schema = schema_override or version["output_schema"] or {"type": "object"}
     system, user, chunks = build_prompt(agent, version, task, external, knowledge_query, category_id)
 
     run = db.one("""insert into agent_runs(agent_id, version_id, trigger, is_test, status, task_id, input, provider, model,
@@ -110,7 +111,8 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
 
     price = budget.price_for(configured_provider, model)
     max_out = max_billable_output(provider_name, model, version["max_output_tokens"])
-    est = 0.0 if simulated else _call_estimate(price, system, user, schema, max_out)
+    est = 0.0 if simulated else _call_estimate(price, system, user, schema, max_out) + \
+        budget.estimate_text_cost(price, IMAGE_INPUT_TOKENS_EST * len(images or []), 0)
     if not simulated and not price:
         _finish(run_id, "blocked", error=f"Cena za model {model} nije poznata; unesite je u Budžet → Cene modela pre plaćenog poziva.")
         raise budget.BudgetBlocked(f"no verified price for {configured_provider}/{model}")
@@ -132,7 +134,7 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
         try:
             comp: Completion = provider.complete(system, user, schema, model,
                                                  None if version["settings"].get("omit_temperature") else version["temperature"],
-                                                 version["max_output_tokens"], agent_key=agent_key, context=mock_context or task)
+                                                 version["max_output_tokens"], agent_key=agent_key, context=mock_context or task, images=images)
         except ProviderError as e:
             in_tok, out_tok = e.input_tokens, e.output_tokens
             if e.billed_unknown and not simulated:
@@ -154,7 +156,7 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
             try:
                 comp2 = provider.complete(system, repair_user, schema, model,
                                           None if version["settings"].get("omit_temperature") else version["temperature"],
-                                          version["max_output_tokens"], agent_key=agent_key, context=mock_context or task)
+                                          version["max_output_tokens"], agent_key=agent_key, context=mock_context or task, images=images)
             except ProviderError as e:
                 in_tok += e.input_tokens
                 out_tok += e.output_tokens
@@ -182,6 +184,9 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
     _finish(run_id, "succeeded", output=output, in_tok=in_tok, out_tok=out_tok, est=est, cost=cost,
             ms=int((time.time() - t0) * 1000))
     return RunResult(run_id, output, simulated, cost, provider_name, model)
+
+
+IMAGE_INPUT_TOKENS_EST = 1200   # generous per low-detail preview; the real usage is recorded after the call
 
 
 def _call_estimate(price: dict | None, system: str, user: str, schema: dict, max_out: int) -> float:

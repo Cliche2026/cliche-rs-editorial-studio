@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Cliché Studio Helper
- * Description: Lets Cliché Editorial Studio publish safely through the REST API: exposes the idempotency key and Yoast SEO fields. Does nothing else.
- * Version: 1.0.0
+ * Description: Lets Cliché Editorial Studio publish safely through the REST API: exposes the idempotency key and Yoast SEO fields, and loads Instagram's embed script on posts that contain an embedded Instagram post. Does nothing else.
+ * Version: 1.1.0
  * Author: Cliché
  *
  * DO NOT install on the live site without the owner's explicit authorization. Test on a staging copy first.
@@ -30,3 +30,12 @@ add_filter('rest_post_query', function ($args, $request) {
     }
     return $args;
 }, 10, 2);
+
+// Instagram posts embedded by the Studio are saved as Instagram's own blockquote (the post stays on Instagram, with its
+// account). The Studio's WordPress user has no unfiltered_html, so <script> is stripped from the post: the embed script
+// is loaded here, only on a post that contains one. Without it the blockquote still shows as a link to the post.
+add_action('wp_enqueue_scripts', function () {
+    if (is_singular() && strpos((string) get_post_field('post_content', get_queried_object_id()), 'instagram-media') !== false) {
+        wp_enqueue_script('instagram-embed', 'https://www.instagram.com/embed.js', [], null, ['in_footer' => true, 'strategy' => 'async']);
+    }
+});

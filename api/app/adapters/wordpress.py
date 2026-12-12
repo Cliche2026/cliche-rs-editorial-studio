@@ -26,8 +26,13 @@ def to_html(body_md: str) -> str:
 def _figure(a: dict, media: dict | None) -> str:
     """One photo in the text. A third-party photo always prints its source under it, linked to the page it came from."""
     if a.get("format") == "web_embed":
-        # an Instagram post on its own line: WordPress/Jetpack embeds it, the photo stays on Instagram with its account
-        return f"\n<p>{html.escape(a['source_url'])}</p>\n"
+        # Instagram's own embed markup, as in the older cliche.rs posts (WordPress no longer turns a bare Instagram link
+        # into an embed since 5.5.2). The post stays on Instagram with its account; the Cliché Studio Helper plugin loads
+        # Instagram's embed.js (our Author user can't save <script>). Without the script it is a plain link to the post.
+        url = html.escape(a["source_url"], quote=True)
+        who = html.escape((a.get("credit") or "Instagram").removeprefix("Instagram: "))
+        return (f'\n<blockquote class="instagram-media" data-instgrm-permalink="{url}" data-instgrm-version="14">'
+                f'<p><a href="{url}" target="_blank" rel="noopener">Pogledajte ovu objavu na Instagramu ({who})</a></p></blockquote>\n')
     credit = html.escape(a.get("credit") or "")
     if a.get("third_party") and a.get("source_page_url"):
         credit = f'<a href="{html.escape(a["source_page_url"], quote=True)}" target="_blank" rel="noopener nofollow">{credit}</a>'

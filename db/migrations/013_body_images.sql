@@ -81,3 +81,21 @@ create or replace function build_publication_payload(j publication_jobs) returns
     from social_posts s where s.id = j.social_post_id)
   end
 $$;
+
+-- Owner's review of PR 10 (2026-12-12): Pexels as a free source (origin stock_photo), AI photos in the text at low
+-- quality and the featured image at medium, with a price per quality for the Budget.
+alter table visual_assets drop constraint if exists visual_assets_origin_check;
+alter table visual_assets add constraint visual_assets_origin_check check (origin in
+  ('template_render', 'ai_generated', 'canva', 'owner_upload', 'licensed', 'placeholder', 'source_image', 'instagram_embed',
+   'stock_photo'));
+
+-- per-image ESTIMATES for the reservation (1536 px sizes, ~1.5x the 1024x1024 figures); the cost actually recorded comes
+-- from the tokens OpenAI reports, at the gpt-image-2 token prices. Not verified on openai.com: owner may correct them.
+insert into model_prices(provider, model, kind, input_per_m_usd, cached_input_per_m_usd, output_per_m_usd, per_image_usd, tier, verified_at, source_url)
+values ('openai', 'gpt-image-2:low', 'image', 5, 1.25, 30, 0.0100, 'cheap', null, 'https://wavespeed.ai/blog/posts/gpt-image-2-pricing-2026/ (procena)'),
+       ('openai', 'gpt-image-2:medium', 'image', 5, 1.25, 30, 0.0800, 'mid', null, 'https://wavespeed.ai/blog/posts/gpt-image-2-pricing-2026/ (procena)'),
+       ('openai', 'gpt-image-2:high', 'image', 5, 1.25, 30, 0.3200, 'strong', null, 'https://wavespeed.ai/blog/posts/gpt-image-2-pricing-2026/ (procena)')
+on conflict (provider, model) do nothing;
+
+-- the Designer now makes two calls per text (plan, then choosing among photo previews)
+update agents set daily_task_limit = 24 where key = 'designer' and daily_task_limit = 12;

@@ -53,7 +53,7 @@ AGENTS = [
     ("quality_control", 5, "Kontrola kvaliteta i SEO", "Quality Control & SEO", "Proverava tačnost, jezik i SEO",
      "openai", "gpt-6.1-terra", 0.2, 4000, 4.5, 20, "enabled", False, []),
     ("designer", 6, "Art direktor i dizajner", "Art Director & Designer", "Vizuali za sajt i mreže",
-     "openai", "gpt-6-luna", 0.6, 2000, 4.0, 12, "enabled", False, []),
+     "openai", "gpt-6-luna", 0.6, 2000, 4.0, 24, "enabled", False, []),
     ("web_publisher", 7, "Objavljivanje na sajt", "WordPress Publishing", "Objavljuje samo odobren sadržaj",
      "none", "none", 0, 0, 0, 50, "enabled", False,
      [{"cron": "*/5 * * * *", "task": "publish_due", "label": "Objava zakazanog"}]),
@@ -85,6 +85,8 @@ INTEGRATIONS = [
     ("ga4", "Google Analytics 4 (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"property_id": None}),
     ("gsc", "Google Search Console (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"site_url": "sc-domain:cliche.rs"}),
     ("wp_archive", "cliche.rs arhiva (javni REST, čitanje)", False, [], {"base_url": "https://cliche.rs", "per_page": 100}),
+    # free photos (licence allows commercial use; photographer credited). Free key: 200 requests/hour, 20,000/month
+    ("pexels", "Pexels — besplatne fotografije", False, ["PEXELS_API_KEY"], {"base_url": "https://api.pexels.com/v1"}),
     ("telegram", "Telegram obaveštenja", False, ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"], {}),
     ("n8n", "n8n orkestracija", False, ["STUDIO_SERVICE_TOKEN"], {}),
 ]
@@ -202,7 +204,7 @@ PRICES = [
 # a new version with the current instructions file and output schema becomes active, keeping the model settings of
 # the active version; the previous version stays in the history for rollback (Agenti → Verzije).
 AGENT_UPGRADES = [
-    ("designer", "Slike u tekstu (1–3), slike brenda sa potpisom izvora — 2026-12-12"),
+    ("designer", "Slike u tekstu (1–3): brend/mesto → Pexels → AI, pregled slika pre izbora — 2026-12-12"),
 ]
 
 

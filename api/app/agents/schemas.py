@@ -107,16 +107,16 @@ DESIGN = {
                             "properties": {"title": S, "text": S}, "required": ["title"]}},
         "story_frames": {"type": "array", "items": {"type": "object",
                          "properties": {"title": S, "text": S}, "required": ["title"]}},
-        # photo inside the featured card: a candidate from the sources/brand pages, an AI photo, or none
+        # photo inside the featured card. Owner's order: brand (official pages of the brand/place), pexels, ai
         "featured_photo": {"type": "object", "properties": {
-            "source": {"type": "string", "enum": ["candidate", "ai", "none"]}, "candidate_id": S}, "required": ["source"]},
-        # official pages of the brand the text is about (home, press/newsroom, collection page): their photos are used
-        "brand_pages": {"type": "array", "items": S, "maxItems": 2},
+            "source": {"type": "string", "enum": ["brand", "pexels", "ai", "none"]}, "pexels_query": S}, "required": ["source"]},
+        # official pages of the brand / place the text is about (home, press/newsroom, collection page); never media sites
+        "brand_pages": {"type": "array", "items": S, "maxItems": 3},
         # 1–3 photos in the text; each closes the section whose heading it names
         "body_images": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {
             "after_heading": S,
-            "source": {"type": "string", "enum": ["candidate", "brand", "instagram", "ai"]},
-            "candidate_id": S, "image_prompt": S, "alt_text": S, "caption": S},
+            "source": {"type": "string", "enum": ["brand", "pexels", "instagram", "ai"]},
+            "pexels_query": S, "image_prompt": S, "alt_text": S, "caption": S},
             "required": ["after_heading", "source", "alt_text"]}},
     },
     "required": ["overlay_title", "kicker", "alt_text", "palette", "use_ai_image", "body_images"],

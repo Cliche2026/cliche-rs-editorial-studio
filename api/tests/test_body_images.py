@@ -32,6 +32,15 @@ Ceger ide uz sve kombinacije."""
 c = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _ai_limit():
+    """The quality test makes real-looking AI photos; they must not use up the daily AI limit of other tests."""
+    before = db.setting("production", {})
+    db.exec("update settings set value = value || '{\"ai_images_per_day\": 1000}'::jsonb where key = 'production'")
+    yield
+    db.exec("update settings set value = %s where key = 'production'", [Jsonb(before)])
+
+
 def _jpeg(w=1400, h=900, color=(200, 180, 150)) -> bytes:
     b = io.BytesIO()
     Image.new("RGB", (w, h), color).save(b, "JPEG")
@@ -89,76 +98,76 @@ def test_other_categories_get_fewer_photos():
     assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 2
 
 
-def test_brand_photos_are_credited_and_marked(monkeypatch):
-    aid = _article("moda", [{"url": "https://press.example.com/kolekcija", "title": "Kolekcija"}])
-    monkeypatch.setattr(h, "_research_enabled", lambda: True)
-    pages = {
-        "https://press.example.com/kolekcija": [
-            {"kind": "image", "image_url": "https://press.example.com/a.jpg", "page_url": "https://press.example.com/kolekcija",
-             "host": "press.example.com", "publisher": "Brend Press", "page_title": "Kolekcija", "alt": "", "width": 1600, "brand_page": False},
-            {"kind": "instagram", "image_url": "https://www.instagram.com/p/ABCDE123/", "page_url": "https://press.example.com/kolekcija",
-             "host": "press.example.com", "publisher": "Brend Press", "page_title": "Kolekcija", "alt": "", "width": 0, "brand_page": False}],
-        "https://brend.example.com/": [
-            {"kind": "image", "image_url": "https://brend.example.com/kampanja.jpg", "page_url": "https://brend.example.com/",
-             "host": "brend.example.com", "publisher": "Brend", "page_title": "Brend", "alt": "Kampanja", "width": 2000, "brand_page": True}],
-    }
-    monkeypatch.setattr(images, "page_candidates", lambda url, brand=False: [dict(x) for x in pages[url]])
-    monkeypatch.setattr(images, "download_image", lambda url: (_jpeg(), 1400, 900))
-
-    def designer_output(ctx):
-        return {"overlay_title": "Mediteranski šik", "kicker": "MODA", "alt_text": "x", "palette": "ivory", "use_ai_image": False,
-                "featured_photo": {"source": "none"}, "brand_pages": ["https://brend.example.com/"],
-                "body_images": [
-                    {"after_heading": "Laneni prsluk kao osnova", "source": "brand", "alt_text": "Kampanja brenda", "caption": "Lan"},
-                    {"after_heading": "Suknja sa printom keramike", "source": "candidate", "candidate_id": "c1", "alt_text": "Suknja"},
-                    {"after_heading": "Ceger od rafije", "source": "instagram", "candidate_id": "c2", "alt_text": "Ceger"}]}
+def _brand_setup(monkeypatch, pages: dict, plan: dict):
     from app.agents import mock
-    monkeypatch.setitem(mock.GENERATORS, "designer", designer_output)
-    h.design(aid, move_state=False)
-    rows = db.all("select * from visual_assets where article_id = %s and active and not is_primary order by sort", [aid])
-    assert [r["format"] for r in rows] == ["web_inline", "web_inline", "web_embed"]
-    assert all(r["third_party"] for r in rows), [(r["origin"], r["credit"], r["placement"]) for r in rows]
-    assert rows[0]["credit"] == "Foto: Brend" and rows[0]["source_url"] == "https://brend.example.com/kampanja.jpg"
-    assert "Tuđa fotografija" in rows[0]["license"] and "zvanični sajt brenda" in rows[0]["license"]
-    assert rows[1]["credit"] == "Foto: Brend Press" and rows[1]["source_page_url"] == "https://press.example.com/kolekcija"
-    assert rows[2]["origin"] == "instagram_embed" and rows[2]["source_url"] == "https://www.instagram.com/p/ABCDE123/"
-    feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
-    assert not feat["third_party"] and storage.resolve(f"assets/{aid}/photo.png") is not None
-    spec = db.val("select design_spec from articles where id = %s", [aid])
-    assert spec["third_party_images"] == 3 and spec["body_images_made"] == 3
+    monkeypatch.setattr(h, "_research_enabled", lambda: True)
+    monkeypatch.setattr(images, "page_candidates", lambda url, brand=False: [dict(x) for x in pages.get(url, [])])
+    monkeypatch.setattr(images, "download_image", lambda url: (_jpeg(), 1400, 900))
+    orig = mock.GENERATORS["designer"]
+    monkeypatch.setitem(mock.GENERATORS, "designer", lambda ctx: orig(ctx) if ctx.get("pick") else plan)
 
-    # featured photo from a candidate: marked in the card; social cards don't reuse a brand's photo
-    def with_featured(ctx):
-        return {**designer_output(ctx), "featured_photo": {"source": "candidate", "candidate_id": "c1"}}
-    monkeypatch.setitem(mock.GENERATORS, "designer", with_featured)
-    h.design(aid, move_state=False)
+
+def _c(url, page, publisher, kind="image"):
+    return {"kind": kind, "image_url": url, "page_url": page, "host": page.split("/")[2], "publisher": publisher,
+            "page_title": "", "alt": "", "width": 1600, "brand_page": True}
+
+
+PLAN = {"overlay_title": "Mediteranski šik", "kicker": "MODA", "alt_text": "x", "palette": "ivory", "use_ai_image": False,
+        "featured_photo": {"source": "brand"}, "brand_pages": ["https://brend.example.com/press", "https://www.vogue.com/x"],
+        "body_images": [
+            {"after_heading": "Laneni prsluk kao osnova", "source": "brand", "alt_text": "Kampanja brenda", "caption": "Lan"},
+            {"after_heading": "Suknja sa printom keramike", "source": "brand", "alt_text": "Suknja"},
+            {"after_heading": "Ceger od rafije", "source": "instagram", "alt_text": "Ceger"}]}
+
+
+def test_brand_photos_are_credited_marked_and_previewed(monkeypatch):
+    aid = _article("moda", [{"url": "https://www.elle.com/clanak", "title": "Izvor"}])
+    page = "https://brend.example.com/press"
+    _brand_setup(monkeypatch, {page: [_c("https://brend.example.com/a.jpg", page, "Brend"),
+                                      _c("https://brend.example.com/b.jpg", page, "Brend"),
+                                      _c("https://cdn.gettyimages.com/c.jpg", page, "Brend"),
+                                      _c("https://www.instagram.com/p/ABCDE123/", page, "Brend", "instagram")],
+                               "https://www.vogue.com/x": [_c("https://www.vogue.com/v.jpg", "https://www.vogue.com/x", "Vogue")]}, PLAN)
+    out = h.design(aid, move_state=False)
     feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
-    assert feat["third_party"] and feat["credit"] == "Foto: Brend Press" and feat["source_url"] == "https://press.example.com/a.jpg"
-    assert storage.resolve(f"assets/{aid}/photo.png") is None
     rows = db.all("select * from visual_assets where article_id = %s and active and not is_primary order by sort", [aid])
-    # c1 went to the featured card, so the second text photo can't repeat it (falls back to AI/test photo)
-    assert rows[1]["source_url"] != "https://press.example.com/a.jpg"
-    # source and caption can't change behind an approval
+    assert feat["third_party"] and feat["credit"] == "Foto: Brend" and feat["source_url"] == "https://brend.example.com/a.jpg"
+    assert [r["format"] for r in rows] == ["web_inline", "web_inline", "web_embed"]
+    assert rows[0]["source_url"] == "https://brend.example.com/b.jpg" and rows[0]["origin"] == "source_image"
+    assert rows[0]["credit"] == "Foto: Brend" and "Tuđa fotografija" in rows[0]["license"]
+    # no media site, no agency photo: Vogue's page and the Getty-hosted photo were never used; the second brand slot
+    # found nothing else, so it fell back to AI (test photo)
+    used = {r["source_url"] for r in rows} | {feat["source_url"]}
+    assert not any(u and ("vogue" in u or "getty" in u) for u in used)
+    assert not rows[1]["third_party"]
+    assert rows[2]["origin"] == "instagram_embed" and rows[2]["source_url"] == "https://www.instagram.com/p/ABCDE123/"
+    assert storage.resolve(f"assets/{aid}/photo.png") is None   # a brand photo is not reused on social cards
+    spec = db.val("select design_spec from articles where id = %s", [aid])
+    assert any("vogue.com" in p for p in spec["image_research_problems"])
+    # the Designer looked at previews in a second call (plan + pick)
+    assert db.val("""select count(*) from agent_runs where input->'task'->>'korak' = 'izbor_fotografija'
+                     and created_at > now() - interval '1 minute'""") >= 1
     with pytest.raises(psycopg.errors.RaiseException):
         db.exec("update visual_assets set caption = 'drugo' where id = %s", [rows[0]["id"]])
+    assert out["inline_asset_ids"]
 
-    # what WordPress would receive: photos at the end of their sections, captions with a linked source, the embed
+    # what WordPress receives: photos at the end of their sections, linked source, Instagram's embed markup
     assets = [{"id": str(r["id"]), "format": r["format"], "alt": r["alt_text"], "credit": r["credit"], "caption": r["caption"],
                "placement": r["placement"], "sort": r["sort"], "source_url": r["source_url"],
                "source_page_url": r["source_page_url"], "third_party": r["third_party"]} for r in rows]
     html = wp.compose_html(BODY, assets, {assets[0]["id"]: {"id": 11, "source_url": "https://cliche.rs/a.jpg"},
                                           assets[1]["id"]: {"id": 12, "source_url": "https://cliche.rs/b.jpg"}})
     assert html.index("https://cliche.rs/a.jpg") < html.index("Suknja sa printom") < html.index("https://cliche.rs/b.jpg") < html.index("Ceger od rafije")
-    assert '<figcaption>Lan · <a href="https://brend.example.com/"' in html and "Foto: Brend</a>" in html
-    assert "<p>https://www.instagram.com/p/ABCDE123/</p>" in html and html.rstrip().endswith("</p>")
+    assert '<figcaption>Lan · <a href="https://brend.example.com/press"' in html and "Foto: Brend</a>" in html
+    assert 'class="instagram-media" data-instgrm-permalink="https://www.instagram.com/p/ABCDE123/"' in html
+    assert "<script" not in html
 
 
-def test_failed_download_falls_back_and_is_reported(monkeypatch):
-    aid = _article("moda", [{"url": "https://press.example.com/x"}])
-    monkeypatch.setattr(h, "_research_enabled", lambda: True)
-    monkeypatch.setattr(images, "page_candidates", lambda url, brand=False: [
-        {"kind": "image", "image_url": "https://press.example.com/mala.jpg", "page_url": url, "host": "press.example.com",
-         "publisher": "P", "page_title": "", "alt": "", "width": 900, "brand_page": False}])
+def test_unreadable_photos_are_skipped_and_missing_ones_reported(monkeypatch):
+    aid = _article("moda")
+    page = "https://brend.example.com/press"
+    _brand_setup(monkeypatch, {page: [_c("https://brend.example.com/mala.jpg", page, "Brend")]},
+                 {**PLAN, "featured_photo": {"source": "none"}, "brand_pages": [page]})
 
     def bad(url):
         raise images.ImageRejected("slika je premala (300x200)")
@@ -168,6 +177,65 @@ def test_failed_download_falls_back_and_is_reported(monkeypatch):
     assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 0
     note = db.val("select meta->>'visual_note' from articles where id = %s", [aid])
     assert note and "nije napravljena" in note
+
+
+def test_pexels_photos_credit_the_photographer(monkeypatch):
+    aid = _article("moda")
+    plan = {**PLAN, "featured_photo": {"source": "pexels", "pexels_query": "wet street shoes"}, "brand_pages": [],
+            "body_images": [{"after_heading": "Laneni prsluk kao osnova", "source": "pexels", "pexels_query": "linen vest",
+                             "alt_text": "Lan", "image_prompt": "linen"}]}
+    _brand_setup(monkeypatch, {}, plan)
+    monkeypatch.setattr(h, "_pexels_key", lambda: "kljuc")
+    calls = []
+
+    def search(q, key, per_page=4, orientation="landscape"):
+        calls.append(q)
+        return [{"kind": "image", "stock": "pexels", "image_url": f"https://images.pexels.com/{q}-{i}.jpeg?w=2000",
+                 "preview_url": f"https://images.pexels.com/{q}-{i}-m.jpeg", "page_url": f"https://www.pexels.com/photo/{q}-{i}/",
+                 "host": "pexels.com", "publisher": "Ana Foto / Pexels", "alt": "", "width": 4000, "brand_page": False}
+                for i in range(2)]
+    monkeypatch.setattr(images, "pexels_search", search)
+    monkeypatch.setattr(images, "fetch_preview", lambda url: images.thumbnail(_jpeg()))
+    h.design(aid, move_state=False)
+    assert calls == ["wet street shoes", "linen vest"]
+    feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
+    row = db.one("select * from visual_assets where article_id = %s and active and format = 'web_inline'", [aid])
+    assert feat["credit"] == "Foto: Ana Foto / Pexels" and "pexels.com/photo/wet street shoes-0" in feat["source_page_url"]
+    assert row["origin"] == "stock_photo" and row["credit"] == "Foto: Ana Foto / Pexels" and "Pexels licenca" in row["license"]
+
+
+def test_ai_quality_low_in_text_medium_featured_and_cost_per_quality(monkeypatch):
+    from app.agents import providers
+    seen = []
+
+    class Img(providers.MockProvider):
+        def image(self, prompt, size="1024x1536", quality="medium", usage=None, **_):
+            seen.append((size, quality))
+            if usage is not None:
+                usage.update({"input_tokens": 100, "output_tokens": 300})
+            return super().image(prompt, size)
+    monkeypatch.setattr(h, "resolve_provider", lambda p: ("openai", False))
+    monkeypatch.setattr(h, "get_provider", lambda name: Img())
+    monkeypatch.setattr(h, "_ai_ok", lambda level: True)
+    monkeypatch.setattr(h, "_research_enabled", lambda: False)
+    monkeypatch.setattr(h.budget, "reserve", lambda *a, **k: None)
+    monkeypatch.setattr(h.budget, "settle", lambda *a, **k: None)
+    ev = []   # captured, not written: no real-looking cost may stay in the shared test database
+    monkeypatch.setattr(h.budget, "record_cost", lambda **k: ev.append(k) if k.get("kind") == "image" else None)
+    aid = _article("moda")
+    h.design(aid, move_state=False)
+    assert seen[0] == ("1024x1536", "medium") and set(seen[1:]) == {("1536x1024", "low")}
+    assert {e["model"] for e in ev} == {"gpt-image-2:medium", "gpt-image-2:low"}
+    low = next(e for e in ev if e["model"] == "gpt-image-2:low")
+    # charged at the tokens OpenAI reported (100 in x $5 + 300 out x $30 per 1M), not at the per-image estimate
+    assert 0 < low["cost"] < low["est"] and low["units"]["output_tokens"] == 300
+
+
+def test_media_pages_are_never_used():
+    assert images.is_media("https://www.vogue.com/article/x") and images.is_media("https://zena.blic.rs/x")
+    assert not images.is_media("https://www.zara.com/rs/press")
+    cands, problems = images.gather_candidates(["https://www.elle.com/a", "https://www.instagram.com/brend/"])
+    assert cands == [] and len(problems) == 2
 
 
 def test_page_candidates_reads_share_image_large_photos_and_instagram(monkeypatch):
