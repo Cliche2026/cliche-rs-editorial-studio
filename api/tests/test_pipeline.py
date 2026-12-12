@@ -218,3 +218,11 @@ def test_text_for_a_topic_the_owner_did_not_pick_is_not_written():
     pipeline.run_tasks(limit=20)
     task = db.one("select status, last_error, article_id from tasks where id = %s", [tk["id"]])
     assert task["status"] == "cancelled" and "vlasnik" in task["last_error"] and task["article_id"] is None
+
+
+def test_weekly_and_monthly_schedule_do_not_plan_the_same_day_again():
+    from app.services import actions
+    first = actions.run("daily_plan", trigger="schedule")["result"]
+    again = actions.run("daily_plan", trigger="schedule")["result"]     # e.g. Monday 08:00 weekly plan after 07:15
+    assert "skipped" in again and not again["tasks"]
+    assert first.get("skipped") or first.get("plan_id")

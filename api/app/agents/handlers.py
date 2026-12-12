@@ -94,6 +94,11 @@ def trend_scan(*, trigger: str = "workflow", user_id: str | None = None, quick: 
 def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user_id: str | None = None,
                is_test: bool = False, execution_id: str | None = None) -> dict:
     d = plan_date or today_local()
+    # the weekly and monthly schedules call this same plan; a scheduled run on a day that already has a plan is
+    # skipped, so Mondays and the 1st no longer get two or three plans (owner's review 2026-12-12)
+    if trigger in ("workflow", "schedule") and not is_test and db.val(
+            "select exists(select 1 from editorial_plans where period = 'day' and plan_date = %s)", [d]):
+        return {"skipped": "plan za danas već postoji", "tasks": [], "recommended": []}
     topics = db.all("""select t.id::text, t.headline, c.name_sr category, s.name_sr section, t.angle, t.description,
                               t.relevance_score, t.trend_score, t.seo_score, t.social_score, t.local_score, t.originality_score,
                               t.duplicate_score, t.duplicate_of, t.recommended_date

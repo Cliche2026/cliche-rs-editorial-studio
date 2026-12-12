@@ -28,6 +28,10 @@ export default function Topics() {
             </div>
             <div className="flex flex-col gap-1 items-end">
               <div className="flex gap-1"><TestBadge on={tp.is_test} /><StateBadge s={tp.status} /></div>
+              {tp.status !== "nominated" && tp.decided_by_kind && <span className={`badge ${tp.decided_by_kind === "user" ? "badge-ok" : "badge-gold"}`}>
+                {tp.decided_by_kind === "user" ? "odlučio vlasnik" : "odlučio agent"}</span>}
+              {tp.status === "nominated" && (tp.decision_note || "").startsWith("Preporuka urednice") &&
+                <span className="badge badge-ok" title={tp.decision_note}>Vesna preporučuje</span>}
               {tp.duplicate_score >= 0.45 && <span className="badge badge-err" title={tp.duplicate_of}>moguć duplikat {Math.round(tp.duplicate_score * 100)}%</span>}
               {can(u, "edit_content") && tp.status === "nominated" && <div className="flex gap-1 mt-1">
                 <button className="btn btn-primary btn-sm" onClick={() => decide(tp.id, "selected")}>Izaberi</button>
