@@ -5,8 +5,9 @@
 #   bash deploy/studio.sh secret NAME        enter one integration key, typed hidden (e.g. CANVA_CLIENT_ID)
 #   bash deploy/studio.sh google-key FILE    store a Google service-account JSON key from a file (file is shredded)
 #   bash deploy/studio.sh domain NAME        change the Studio domain (e.g. studio.cliche.rs)
-#   bash deploy/studio.sh update             pull the latest version and restart
-#   bash deploy/studio.sh autoupdate on|off  every 5 min: deploy automatically when a new version is pushed
+#   bash deploy/studio.sh update             install the approved version (branch `release`) and restart
+#   bash deploy/studio.sh autoupdate on|off  every 5 min: install automatically when a new version is APPROVED
+#   bash deploy/studio.sh secure-db          once: own database users for the Studio and n8n (no superuser)
 #   bash deploy/studio.sh reset-content      empty test articles/topics/visuals/approvals (asks to type OBRIŠI)
 #   bash deploy/studio.sh status | logs | errors | backup
 # Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
@@ -36,6 +37,25 @@ wait_api() {
     sleep 3
   done
   echo "Studio se nije pokrenuo. Pošalji izlaz komande: bash deploy/studio.sh logs"; exit 1
+}
+
+# Only an approved version is installed: `release` is moved to a commit after the owner's OK; pushes to main are not
+# deployed by themselves (review 2, finding 10). STUDIO_RELEASE_BRANCH in .env can name another branch.
+release_ref() {
+  local b; b="$(getenv STUDIO_RELEASE_BRANCH)"; b="${b:-release}"
+  git ls-remote --exit-code --heads origin "$b" >/dev/null 2>&1 || { echo ""; return; }
+  git fetch -q origin "$b" && echo "origin/$b"
+}
+
+wait_publishing() {  # never restart in the middle of a publication (it would end as "unknown outcome")
+  local n
+  for i in $(seq 1 60); do
+    n=$("${DC[@]}" exec -T api python -c "from app import db; print(db.val(\"select count(*) from publication_jobs where state in ('claimed','submitted')\"))" 2>/dev/null | tail -1 || echo 0)
+    [ "${n:-0}" = "0" ] && return 0
+    [ "$i" = 1 ] && echo "Čekam da se završi objava u toku ($n)..."
+    sleep 10
+  done
+  echo "Objava i dalje traje posle 10 min; nastavljam (proverićete je dugmetom „Proveri na kanalu“)."
 }
 
 import_workflows() {
@@ -83,6 +103,8 @@ install)
   wait_api
   import_workflows
 
+  bash "$ROOT/deploy/studio.sh" secure-db
+
   say "5/6 Nalog vlasnika"
   "${DC[@]}" exec api python -m app.create_owner
 
@@ -125,26 +147,32 @@ domain)
   setenv STUDIO_DOMAIN "$dom"; setenv STUDIO_PUBLIC_URL "https://$dom"
   "${DC[@]}" up -d >/dev/null; echo "Adresa je sada https://$dom" ;;
 update)
-  git fetch -q origin main
-  git reset -q --hard origin/main   # .env and data are not tracked by git, so nothing of the server's is lost
+  ref="${2:-}"
+  if [ -n "$ref" ]; then git fetch -q origin "$ref" && ref="origin/$ref"; else ref="$(release_ref)"; fi
+  [ -n "$ref" ] || { echo "Nema odobrene verzije (grana release ne postoji). Ništa nije promenjeno."; exit 0; }
+  wait_publishing
+  git reset -q --hard "$ref"   # .env and data are not tracked by git, so nothing of the server's is lost
   echo "Verzija: $(git log --oneline -1)"
   "${DC[@]}" up -d --build
-  wait_api; echo "Ažurirano." ;;
+  wait_api
+  import_workflows             # workflows change with the code: reload them every time
+  echo "Ažurirano." ;;
 status)
   "${DC[@]}" ps ;;
 update-if-new)
-  # used by the auto-update timer: deploys only when main has a new commit
+  # used by the auto-update timer: installs only when the APPROVED version (release) has a new commit
   exec 9>/var/lock/cliche-studio-update; flock -n 9 || exit 0
-  git fetch -q origin main
-  [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
-  echo "$(date '+%F %T') nova verzija $(git rev-parse --short origin/main)"
+  ref="$(release_ref)"
+  [ -n "$ref" ] || exit 0
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse "$ref")" ] && exit 0
+  echo "$(date '+%F %T') nova odobrena verzija $(git rev-parse --short "$ref")"
   bash "$ROOT/deploy/studio.sh" update ;;
 autoupdate)
   case "${2:-on}" in
     on)  printf '*/5 * * * * root cd %s && bash deploy/studio.sh update-if-new >> /var/log/cliche-studio-update.log 2>&1\n' "$ROOT" \
            > /etc/cron.d/cliche-studio-update
          chmod 644 /etc/cron.d/cliche-studio-update
-         echo "Automatsko ažuriranje je uključeno: server na svakih 5 min proverava ima li nove verzije i sam je postavlja."
+         echo "Automatsko ažuriranje je uključeno: na svakih 5 min server postavlja novu ODOBRENU verziju (grana release)."
          echo "Isključenje: bash deploy/studio.sh autoupdate off   ·   Dnevnik: tail /var/log/cliche-studio-update.log" ;;
     off) rm -f /etc/cron.d/cliche-studio-update; echo "Automatsko ažuriranje je isključeno." ;;
   esac ;;
@@ -157,7 +185,43 @@ for r in db.all(\"select status, last_error from tasks where last_error is not n
     print('zadatak', r['status'], '|', r['last_error'])
 " ;;
 reset-content)
-  "${DC[@]}" exec api python -m app.reset_content ;;
+  # needs the database owner (TRUNCATE): a one-off container with the owner login, not the running API
+  "${DC[@]}" run --rm migrate python -m app.reset_content ;;
+secure-db)
+  # Review 2, finding 9: the API and n8n stop using the superuser. Idempotent; safe to run again.
+  [ "$(id -u)" = 0 ] || { echo "Pokreni kao root."; exit 1; }
+  for k in STUDIO_APP_DB_PASSWORD N8N_DB_PASSWORD; do [ -n "$(getenv $k)" ] || setenv "$k" "$(rand)"; done
+  say "1/3 Pravim korisnike baze: studio_app (Studio) i n8n_db (samo n8n baza)"
+  "${DC[@]}" exec -T db psql -q -v ON_ERROR_STOP=1 -U studio -d studio \
+      -v app_pw="$(getenv STUDIO_APP_DB_PASSWORD)" -v n8n_pw="$(getenv N8N_DB_PASSWORD)" <<'SQL'
+select format('create role studio_app login') where not exists (select 1 from pg_roles where rolname = 'studio_app') \gexec
+select format('create role n8n_db login') where not exists (select 1 from pg_roles where rolname = 'n8n_db') \gexec
+alter role studio_app with login nosuperuser nocreatedb nocreaterole noreplication bypassrls password :'app_pw';
+alter role n8n_db with login nosuperuser nocreatedb nocreaterole noreplication nobypassrls password :'n8n_pw';
+revoke connect on database studio from public;
+revoke connect on database n8n from public;
+grant connect on database n8n to n8n_db;
+alter database n8n owner to n8n_db;
+\c n8n
+do $$ declare r record; begin
+  for r in select format('alter table %I.%I owner to n8n_db', schemaname, tablename) q from pg_tables where schemaname = 'public' loop execute r.q; end loop;
+  for r in select format('alter sequence %I.%I owner to n8n_db', sequence_schema, sequence_name) q from information_schema.sequences where sequence_schema = 'public' loop execute r.q; end loop;
+  for r in select format('alter view %I.%I owner to n8n_db', schemaname, viewname) q from pg_views where schemaname = 'public' loop execute r.q; end loop;
+end $$;
+alter schema public owner to n8n_db;
+SQL
+  setenv STUDIO_APP_DB_USER studio_app; setenv N8N_DB_USER n8n_db
+  say "2/3 Dodeljujem prava i ponovo pokrećem Studio i n8n sa novim korisnicima"
+  "${DC[@]}" up -d
+  wait_api
+  "${DC[@]}" restart n8n >/dev/null
+  say "3/3 Provera"
+  "${DC[@]}" exec -T api python -c "
+from app import db
+u = db.one('select current_user u, (select rolsuper from pg_roles where rolname = current_user) s')
+print('Studio radi kao', u['u'], '(superuser)' if u['s'] else '(bez superuser prava)')
+assert not u['s']
+" && echo "Gotovo. Studio i n8n više ne koriste glavnog korisnika baze." ;;
 logs)
   "${DC[@]}" logs --tail=80 api n8n caddy ;;
 backup)
