@@ -90,6 +90,21 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-1
 - Updates (finding 10): the server installs only release tags `v*` (newest by version), never plain main, and waits while a
   publication is being sent. `studio.sh update [tag]` installs a given tag. A merge no longer deploys by itself; a tag does.
 
+## Photos in the text + brand photos (2026-12-12, migration 013)
+Owner: a text gets the featured image plus 1–3 photos in the text (fashion/beauty 2–3, others 1–2), like the older
+cliche.rs fashion pieces; larger images; photos from a brand's site/Instagram are allowed, credited.
+- Designer output: `body_images` (after_heading, source candidate|brand|instagram|ai), `featured_photo`, `brand_pages`.
+  Agent upgrade runs once from seed (`AGENT_UPGRADES`), keeping the model settings; old version stays for rollback.
+- `services/images.py`: candidates from the article's sources/links and the brand pages (og:image, large photos,
+  Instagram post links), same public-internet checks as RSS (pinned IP, size limit); photos ≥ 800 px, scaled to ≤ 2000 px JPEG.
+  Only when the Designer runs live (`production.image_research`, default on). Test mode makes placeholder photos.
+- Third-party photo: `third_party`, `credit` "Foto: <brand>", `source_url`/`source_page_url`, license text "Tuđa fotografija…";
+  shown with a badge in Odobravanje and Redakcija; "Ukloni sliku" takes one out (approval invalidated). Brand photos are
+  not reused on Instagram/Facebook cards. Instagram posts are embedded (URL on its own line), never downloaded.
+- WordPress: every photo uploaded to media; placed at the end of the section it names (`images.compose`, same rule as
+  the preview), `<figcaption>` with caption + linked source. Featured image 1600×900 (was 1200×675).
+- Photos that could not be made are reported in `articles.meta.visual_note`. AI photos count toward `ai_images_per_day`.
+
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,
 n8n import + publish of WF00–WF05, timers firing (WF00, WF02 ran on schedule), WF10 full day via n8n (8 signed calls OK), nightly backup OK.

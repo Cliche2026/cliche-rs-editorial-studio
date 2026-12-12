@@ -8,7 +8,7 @@ from .. import db
 from ..adapters import canva as canva_ad
 from ..adapters import notify
 from ..adapters.base import is_live
-from ..services import budget, checks, dedupe, ephemeris, renderer, rss, storage
+from ..services import budget, checks, dedupe, ephemeris, images, renderer, rss, storage
 from .mock import slugify
 from .providers import get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
@@ -461,7 +461,7 @@ def _ai_images_today() -> int:
 
 def _render_asset(article_id: str | None, template_key: str, content: dict, photo: bytes | None, alt: str, *,
                   social_post_id: str | None = None, run_id: str | None = None, primary: bool = False,
-                  origin_photo: str | None = None) -> dict:
+                  origin_photo: str | None = None, photo_source: dict | None = None) -> dict:
     tpl = db.one("select * from design_templates where key = %s and active", [template_key])
     origin = "template_render"
     data = None
@@ -479,51 +479,198 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
     if origin_photo == "ai_generated" and origin == "template_render":
         origin = "ai_generated"
     path, h = storage.save(f"assets/{article_id or 'misc'}/{template_key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", data)
+    ps = photo_source or {}
+    if ps:
+        lic, credit = _third_party_license(ps), images.credit_for(ps)
+    else:
+        lic = "AI generisano (OpenAI), vlasništvo Cliché" if origin == "ai_generated" else "Cliché šablon"
+        credit = "Cliché" if origin != "ai_generated" else "Cliché / AI"
     return db.one("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height, storage_path, origin,
-                     license, credit, alt_text, content_hash, is_primary, run_id)
-                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
+                     license, credit, alt_text, content_hash, is_primary, run_id, source_url, source_page_url, third_party)
+                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                   [article_id, social_post_id, tpl["id"], "web_featured" if template_key == "web_featured" else tpl["format"],
-                   tpl["width"], tpl["height"], path, origin,
-                   "AI generisano (OpenAI), vlasništvo Cliché" if origin == "ai_generated" else "Cliché šablon",
-                   "Cliché" if origin != "ai_generated" else "Cliché / AI", alt, h, primary, run_id])
+                   tpl["width"], tpl["height"], path, origin, lic, credit, alt, h, primary, run_id,
+                   ps.get("image_url"), ps.get("page_url"), bool(ps)])
+
+
+def _third_party_license(c: dict) -> str:
+    where = "zvanični sajt brenda" if c.get("brand_page") else "izvor teksta"
+    return (f"Tuđa fotografija — preuzeto sa {c.get('page_url')} ({where}). "
+            f"Objavljuje se samo sa potpisom izvora; vlasnik proverava pre odobravanja.")
+
+
+def _research_enabled() -> bool:
+    """Reading source pages and brand sites happens only when the Designer really runs (not in simulation/test mode)
+    and the owner has not switched it off (Podešavanja → production.image_research)."""
+    prov = db.val("""select v.provider from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
+    return bool(prov) and not resolve_provider(prov)[1] and db.setting("production", {}).get("image_research", True) is not False
+
+
+def _page_urls(v: dict) -> list[str]:
+    urls = [s.get("url") for s in (v.get("sources") or []) if isinstance(s, dict) and s.get("url")]
+    urls += re.findall(r"\]\((https?://[^)\s]+)\)", v.get("body_md") or "")
+    out = []
+    for u in urls:
+        if "cliche.rs" not in u and u not in out:
+            out.append(u)
+    return out
+
+
+def _ai_ok(level: str) -> bool:
+    return level == "normal" and _ai_images_today() < int(db.setting("production", {}).get("ai_images_per_day", 2))
+
+
+def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin: str, alt: str, caption: str, placement: str,
+                 run_id: str, source: dict | None = None) -> dict:
+    path, hsh = storage.save(f"assets/{article_id}/inline-{n + 1}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", data)
+    src = source or {}
+    lic = (_third_party_license(src) if src else
+           "AI generisano (OpenAI), vlasništvo Cliché" if origin == "ai_generated" else "Probna slika (test režim)")
+    credit = images.credit_for(src) if src else ("Cliché / AI" if origin == "ai_generated" else "Cliché")
+    return db.one("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin, license, credit, caption,
+                     alt_text, content_hash, run_id, placement, sort, source_url, source_page_url, third_party)
+                     values (%s,'web_inline',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
+                  [article_id, w, h, path, origin, lic, credit, caption, alt, hsh, run_id, placement, n,
+                   src.get("image_url"), src.get("page_url"), bool(src)])
+
+
+def _body_images(article_id: str, o: dict, cands: dict, brand: list[dict], used: set[str], level: str, run_id: str) -> tuple[list[dict], list[str]]:
+    """Makes the photos in the text the Designer asked for. A photo that can't be made is reported, never invented."""
+    made, notes = [], []
+    for n, bi in enumerate((o.get("body_images") or [])[:images.MAX_INLINE]):
+        heading = (bi.get("after_heading") or "").strip()
+        alt, caption, src = bi.get("alt_text") or "", (bi.get("caption") or "")[:200], bi.get("source")
+        why = ""
+        if src == "instagram":
+            c = cands.get(bi.get("candidate_id") or "")
+            if c and c["kind"] == "instagram" and c["image_url"] not in used:
+                used.add(c["image_url"])
+                made.append(db.one("""insert into visual_assets(article_id, format, storage_path, mime, origin, license, credit, caption,
+                                      alt_text, content_hash, run_id, placement, sort, source_url, source_page_url, third_party)
+                                      values (%s,'web_embed','','text/html','instagram_embed',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,true) returning *""",
+                                   [article_id, f"Ugrađena Instagram objava (ostaje na Instagramu, nalog {c.get('publisher')}); "
+                                    f"pronađena na {c.get('page_url')}.", f"Instagram: {c.get('publisher')}", caption, alt,
+                                    images.embed_hash(c["image_url"]), run_id, heading, n, c["image_url"], c.get("page_url")]))
+                continue
+            why, src = "Instagram objava nije među pronađenima", "ai"
+        if src in ("candidate", "brand"):
+            options = [cands[bi["candidate_id"]]] if src == "candidate" and bi.get("candidate_id") in cands else []
+            options += [c for c in brand if c not in options] if src == "brand" else []
+            for c in options:
+                if c["kind"] != "image" or c["image_url"] in used:
+                    continue
+                try:
+                    data, w, h = images.download_image(c["image_url"])
+                except Exception as e:  # noqa: BLE001 - try the next photo
+                    why = f"{c.get('host')}: {str(e)[:100]}"
+                    continue
+                used.add(c["image_url"])
+                made.append(_save_inline(article_id, n, data, w, h, origin="source_image", alt=alt or c.get("alt", ""),
+                                         caption=caption, placement=heading, run_id=run_id, source=c))
+                break
+            else:
+                why = why or ("nema fotografije sa sajta brenda" if src == "brand" else "izabrana fotografija nije dostupna")
+                src = "ai"
+            if src != "ai":
+                continue
+        if src == "ai":
+            if not _ai_ok(level):
+                notes.append(f"Slika posle „{heading}“ nije napravljena: {why + '; ' if why else ''}dnevni limit AI slika ili budžet.")
+                continue
+            data, origin = _ai_image(bi.get("image_prompt") or f"Editorial photograph: {heading}", run_id, "1536x1024")
+            if data is None:
+                notes.append(f"Slika posle „{heading}“ nije napravljena (AI slika nije uspela).")
+                continue
+            data, w, h = images.normalize(data)
+            made.append(_save_inline(article_id, n, data, w, h, origin=origin or "placeholder", alt=alt, caption=caption,
+                                     placement=heading, run_id=run_id))
+    return made, notes
 
 
 def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None,
            move_state: bool = True) -> dict:
     """move_state=False: the owner's rule (2026-12-11) — the visual is made from the first draft while QC and revisions
-    run, without waiting for them; the article's pipeline state is left alone."""
+    run, without waiting for them; the article's pipeline state is left alone.
+    Owner's rule 2026-12-12: besides the featured image the text gets 1–3 photos of its own (fashion: up to 3), taken
+    from the brand's site / sources (credited, marked as third-party) or generated."""
     a = db.one("select * from articles where id = %s", [article_id])
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["section_id"] or a["category_id"]]) if (a["section_id"] or a["category_id"]) else None
+    main_cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
+    cat_names = " ".join(x["name_sr"] for x in (cat, main_cat) if x).lower()
+    fashion = any(w in cat_names for w in ("moda", "lepota", "stil"))
     art = {"headline": v["headline"], "subtitle": v["subtitle"], "category": cat["name_sr"] if cat else "Cliché",
-           "visual_brief": v["visual_brief"], "body_md": v["body_md"][:3000], "kind": a["kind"]}
+           "visual_brief": v["visual_brief"], "body_md": v["body_md"][:6000], "kind": a["kind"],
+           "headings": [m.group(2).strip() for m in re.finditer(r"^(#{2,4})\s+(.*)$", v["body_md"] or "", re.M)]}
     level = budget.status()["level"]
-    ai_allowed = level == "normal" and _ai_images_today() < int(db.setting("production", {}).get("ai_images_per_day", 2))
-    res = run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level},
+    ai_allowed = _ai_ok(level)
+    research = a["kind"] == "article" and _research_enabled()
+    cands, problems = images.gather_candidates(_page_urls(v)) if research else ([], [])
+    public = [{k: c.get(k) for k in ("id", "kind", "publisher", "host", "page_title", "alt", "width", "brand_page")} for c in cands]
+    res = run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level,
+                                      "body_images_wanted": "2-3" if fashion else "1-2",
+                                      "candidate_count": len(public)},
+                    external=public or None,
                     trigger=trigger, user_id=user_id, task_kind="visuals", knowledge_query="vizuelni identitet",
-                    mock_context={"article": art}, workflow_execution_id=execution_id)
+                    mock_context={"article": art, "candidates": public}, workflow_execution_id=execution_id)
     o = res.output
-    photo, photo_origin = None, None
-    if o.get("use_ai_image") and ai_allowed and a["kind"] == "article":
-        photo, photo_origin = _ai_image(o.get("image_prompt", ""), res.run_id)
-    elif a["kind"] == "article":
-        photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
+    by_id = {c["id"]: c for c in cands}
+    brand: list[dict] = []
+    if research and (o.get("brand_pages") or []):
+        found, bp = images.gather_candidates([], [u for u in o["brand_pages"] if isinstance(u, str)][:2])
+        brand, problems = [c for c in found if c["kind"] == "image"], problems + bp
+        for c in found:
+            c["id"] = "b" + c["id"]
+            by_id.setdefault(c["id"], c)
+    used: set[str] = set()
+    photo, photo_origin, photo_source = None, None, None
+    if a["kind"] == "article":
+        fp = o.get("featured_photo") or {}
+        tries = [by_id[fp["candidate_id"]]] if fp.get("source") == "candidate" and fp.get("candidate_id") in by_id else []
+        if fp.get("source") == "candidate":   # the chosen photo failed or wasn't found: the brand's own share image
+            tries += [c for c in brand if c not in tries][:2]
+        for c in tries:
+            if c["kind"] != "image":
+                continue
+            try:
+                photo, _, _ = images.download_image(c["image_url"])
+                photo_source = c
+                used.add(c["image_url"])
+                break
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"naslovna: {c.get('host')}: {str(e)[:100]}")
+        if photo is None and (fp.get("source") == "ai" or o.get("use_ai_image")) and ai_allowed:
+            photo, photo_origin = _ai_image(o.get("image_prompt", ""), res.run_id)
+        if photo is None:
+            photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
     db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [article_id])
     content = {"kicker": o.get("kicker"), "title": o.get("overlay_title") or v["headline"].replace("[TEST] ", ""),
                "palette": o.get("palette", "ivory")}
     asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
-                          primary=True, origin_photo=photo_origin)
-    spec = {**o, "photo_asset": None, "has_photo": photo is not None, "made_for_headline": v["headline"]}
-    if move_state:
-        db.exec("update articles set design_spec = %s, state = 'social_prep' where id = %s", [_j(spec), article_id])
-    else:
-        db.exec("update articles set design_spec = %s where id = %s", [_j(spec), article_id])
-    if photo is not None:
+                          primary=True, origin_photo=photo_origin, photo_source=photo_source)
+    inline, notes = _body_images(article_id, o, by_id, brand, used, level, res.run_id) if a["kind"] == "article" else ([], [])
+    spec = {**o, "photo_asset": None, "has_photo": photo is not None, "made_for_headline": v["headline"],
+            "body_images_made": len(inline), "third_party_images": sum(1 for x in inline if x["third_party"]) + (1 if photo_source else 0),
+            "image_research_problems": problems[:8]}
+    note = " ".join(notes)
+    with db.tx() as c:
+        if move_state:
+            c.execute("update articles set design_spec = %s, state = 'social_prep' where id = %s", [_j(spec), article_id])
+        else:
+            c.execute("update articles set design_spec = %s where id = %s", [_j(spec), article_id])
+        if note:
+            c.execute("update articles set meta = meta || %s where id = %s", [_j({"visual_note": note}), article_id])
+        else:
+            c.execute("update articles set meta = meta - 'visual_note' where id = %s", [article_id])
+    if photo is not None and photo_source is None:
+        # social cards reuse only Cliché's own photo: a brand's photo is credited on the site, not reposted on Instagram
         storage.save(f"assets/{article_id}/photo.png", photo)
-    return {"run_id": res.run_id, "asset_id": str(asset["id"])}
+    elif photo_source is not None and (old := storage.resolve(f"assets/{article_id}/photo.png")):
+        old.unlink()  # an earlier own photo no longer matches this featured image
+    return {"run_id": res.run_id, "asset_id": str(asset["id"]), "inline_asset_ids": [str(x["id"]) for x in inline]}
 
 
-def _ai_image(prompt: str, run_id: str) -> tuple[bytes | None, str | None]:
+def _ai_image(prompt: str, run_id: str, size: str = "1024x1536") -> tuple[bytes | None, str | None]:
     prov, simulated = resolve_provider("openai")
     price = budget.price_for("openai", "gpt-image-2")
     if not simulated and not (price and price.get("per_image_usd")):
@@ -537,7 +684,7 @@ def _ai_image(prompt: str, run_id: str) -> tuple[bytes | None, str | None]:
     except budget.BudgetBlocked:
         return None, None
     try:
-        data = get_provider(prov).image(prompt + ". No text, no logos, no real people.", "1024x1536")
+        data = get_provider(prov).image(prompt + ". No text, no logos, no real people.", size)
     except Exception as e:
         budget.release(res_id)
         notify.send("AI slika nije generisana", str(e)[:300], "warning")

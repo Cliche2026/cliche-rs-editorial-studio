@@ -6,6 +6,7 @@ import { api, post } from "../api";
 import { can, useUser } from "../auth";
 import { Face } from "../components/Avatar";
 import { ErrorBox, Loading, Score, StateBadge, TestBadge, useAsync } from "../components/ui";
+import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { CHANNEL_LABELS } from "../i18n";
 
 type P = { key: string; name: string; title: string; avatar: any; photo?: string };
@@ -34,7 +35,7 @@ function Md({ text }: { text: string }) {
   return <>{blocks}</>;
 }
 
-const WARN: Record<string, string> = { qc_warning: "Dušan ne preporučuje objavu", stuck_reason: "Korak je preskočen", qc_note: "Primedbe posle dorada" };
+const WARN: Record<string, string> = { qc_warning: "Dušan ne preporučuje objavu", stuck_reason: "Korak je preskočen", qc_note: "Primedbe posle dorada", visual_note: "Slike" };
 function Warnings({ w }: { w?: { kind: string; text: string }[] }) {
   if (!w?.length) return null;
   return <div className="space-y-1.5 my-3">{w.map(x => <div key={x.kind} className={`rounded-lg border px-3 py-2 text-sm ${x.kind === "qc_note" ? "border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E]" : "border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328]"}`}>
@@ -62,7 +63,8 @@ export default function Deck({ meetingId, by, onClose }: { meetingId: string; by
   }, []);
   const arts = d?.articles || [];
   const a = arts[Math.min(art, Math.max(0, arts.length - 1))];
-  const allVisuals = useMemo(() => arts.flatMap((ar: any) => [...ar.web_assets.map((v: any) => ({ ...v, title: ar.version.headline, label: "Sajt" })),
+  const allVisuals = useMemo(() => arts.flatMap((ar: any) => [...ar.web_assets.filter((v: any) => v.url).map((v: any) => ({ ...v, title: ar.version.headline,
+      label: (v.format === "web_inline" ? "U tekstu" : "Sajt") + (v.third_party ? " · tuđa" : "") })),
     ...ar.social.flatMap((so: any) => so.assets.map((v: any) => ({ ...v, title: ar.version.headline, label: CHANNEL_LABELS[so.channel] })))]), [d]);
   const refresh = async () => { await refetch(); qc.invalidateQueries({ queryKey: ["meeting"] }); qc.invalidateQueries({ queryKey: ["newsroom"] }); };
   const approve = (articleId: string | null) => x.run(async () => {
@@ -105,9 +107,9 @@ export default function Deck({ meetingId, by, onClose }: { meetingId: string; by
           <div className="kicker text-center">{a.category}</div>
           <h1 className="serif text-3xl md:text-[44px] leading-[1.1] text-center mt-2">{a.version.headline}</h1>
           {a.version.subtitle && <p className="text-center text-lg text-[var(--color-ink-2)] mt-3">{a.version.subtitle}</p>}
-          {img && <img src={img} className="w-full rounded-lg mt-6" alt="" />}
+          {img && <><img src={img} className="w-full rounded-lg mt-6" alt="" /><ThirdPartyNote a={a.web_assets[0]} /></>}
           {a.version.intro && <p className="serif text-xl leading-relaxed mt-6">{a.version.intro}</p>}
-          <div className="text-[16px] text-[var(--color-ink-2)]"><Md text={a.version.body_md} /></div>
+          <div className="text-[16px] text-[var(--color-ink-2)]"><BodyWithImages parts={a.body_parts} body={a.version.body_md} md={(text, k) => <Md key={k} text={text} />} /></div>
         </article>
       </div>
       <p className="text-xs text-[var(--color-muted)] mt-2">Google prikaz: <b>{a.version.seo_title}</b> · {a.version.meta_description}</p></>; break; }

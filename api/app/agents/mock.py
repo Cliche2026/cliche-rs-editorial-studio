@@ -182,12 +182,21 @@ def _design(ctx: dict) -> dict:
     title = (a.get("headline") or "Cliché").replace(T, "")
     pal = ["ivory", "noir", "champagne", "blush", "sage"][_h(title) % 5]
     body = [p for p in (a.get("body_md") or "").split("\n") if p.startswith("## ")]
+    cands = ctx.get("candidates") or []
+    imgs = [c for c in cands if c.get("kind") == "image"]
+    fashion = "moda" in (a.get("category") or "").lower()
     slides = [{"title": _cut(title, 60), "text": a.get("subtitle", "")}] + \
              [{"title": b[3:].strip()[:50], "text": ""} for b in body[:4]] + [{"title": "Ceo tekst na cliche.rs", "text": ""}]
     return {"overlay_title": _cut(title, 60), "kicker": (a.get("category") or "CLICHÉ").upper(),
             "alt_text": f"Ilustracija uz tekst: {title}", "mood": "elegantno, mirno", "palette": pal,
             "image_prompt": f"Editorial magazine photograph, soft natural light, ivory and champagne tones, theme: {title}",
             "use_ai_image": False, "carousel_slides": slides,
+            "featured_photo": {"source": "candidate", "candidate_id": cands[0]["id"]} if cands else {"source": "none"},
+            "body_images": [{"after_heading": b[3:].strip(), "source": "candidate" if n < len(imgs) else "ai",
+                             "candidate_id": imgs[n]["id"] if n < len(imgs) else "",
+                             "image_prompt": f"Editorial photograph illustrating: {b[3:].strip()}",
+                             "alt_text": f"Ilustracija: {b[3:].strip()}", "caption": ""}
+                            for n, b in enumerate(body[:3 if fashion else 2])],
             "story_frames": [{"title": title[:50], "text": a.get("subtitle", "")[:80]}, {"title": "Pročitaj na cliche.rs", "text": ""}]}
 
 

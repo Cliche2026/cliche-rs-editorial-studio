@@ -160,7 +160,7 @@ def _layout(kind: str) -> dict:
 
 
 TEMPLATES = [
-    ("web_featured", "Sajt — naslovna slika članka", "web_featured", 1200, 675),
+    ("web_featured", "Sajt — naslovna slika članka", "web_featured", 1600, 900),
     ("ig_post", "Instagram objava 4:5", "ig_post", 1080, 1350),
     ("ig_carousel", "Instagram karusel slajd 4:5", "ig_carousel", 1080, 1350),
     ("ig_story", "Instagram Story 9:16", "ig_story", 1080, 1920),
@@ -198,6 +198,34 @@ PRICES = [
 ]
 
 
+# Instruction/schema changes for agents that already exist on a server. Each runs once (found by its change note):
+# a new version with the current instructions file and output schema becomes active, keeping the model settings of
+# the active version; the previous version stays in the history for rollback (Agenti → Verzije).
+AGENT_UPGRADES = [
+    ("designer", "Slike u tekstu (1–3), slike brenda sa potpisom izvora — 2026-12-12"),
+]
+
+
+def _upgrade_agent(c, key: str, note: str, shared: str) -> None:
+    a = c.execute("select id, active_version_id from agents where key = %s", [key]).fetchone()
+    if not a or c.execute("select 1 from agent_versions where agent_id = %s and change_note = %s", [a["id"], note]).fetchone():
+        return
+    cur = c.execute("select * from agent_versions where id = %s", [a["active_version_id"]]).fetchone()
+    if cur is None:
+        return
+    instr = (get_settings().instructions_dir / f"{key}.md").read_text().strip() + "\n\n" + shared
+    if cur["instructions"] == instr and cur["output_schema"] == BY_AGENT[key]:
+        return  # fresh install: the initial version is already the current one
+    n = c.execute("select coalesce(max(version_no), 0) + 1 n from agent_versions where agent_id = %s", [a["id"]]).fetchone()["n"]
+    v = c.execute("""insert into agent_versions(agent_id, version_no, instructions, provider, model, temperature,
+                     max_output_tokens, output_schema, schedule, data_sources, change_note)
+                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                  [a["id"], n, instr, cur["provider"], cur["model"], cur["temperature"],
+                   max(cur["max_output_tokens"] or 0, 3000), Jsonb(BY_AGENT[key]), Jsonb(cur["schedule"]),
+                   Jsonb(cur["data_sources"]), note]).fetchone()
+    c.execute("update agents set active_version_id = %s where id = %s", [v["id"], a["id"]])
+
+
 def seed(owner_email: str | None = None, owner_password: str | None = None, owner_name: str = "Vlasnik") -> dict:
     s = get_settings()
     shared = (s.instructions_dir / "_shared.md").read_text()
@@ -226,6 +254,8 @@ def seed(owner_email: str | None = None, owner_password: str | None = None, owne
                            Jsonb(["all_enabled_sources"] if key == "trend_intelligence" else [])]).fetchone()
             c.execute("update agents set active_version_id = %s where id = %s", [v["id"], a["id"]])
             out["agents_created"] += 1
+        for key, note in AGENT_UPGRADES:
+            _upgrade_agent(c, key, note, shared)
         for key, name, pub, secrets, cfg in INTEGRATIONS:
             c.execute("""insert into integrations(key, name, is_publishing, secret_names, config, mode)
                          values (%s,%s,%s,%s,%s,'test') on conflict (key) do nothing""",

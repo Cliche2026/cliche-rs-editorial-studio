@@ -5,6 +5,7 @@ import { renderMarkdown } from "../markdown";
 import { api, patch, post } from "../api";
 import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
+import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
 
 export default function Approvals() {
@@ -60,12 +61,16 @@ export function ApprovalDetail() {
           <Tabs active={tab} onChange={setTab} tabs={[["preview", t("preview")], ["social", `${t("social")} (${data.social.length})`], ["seo", "SEO i izvori"],
             ["qc", t("qc")], ["versions", `${t("versions")} (${data.versions.length})`], ["log", "Istorija"]]} />
           {tab === "preview" && <article className="card p-5 md:p-8">
-            {primary && <img src={primary.url} className="w-full rounded-xl mb-6 border border-[var(--color-line)]" alt={primary.alt_text} />}
+            {art.meta?.visual_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Slike:</b> {art.meta.visual_note}</div>}
+            {primary && <div className="mb-6"><img src={primary.url} className="w-full rounded-xl border border-[var(--color-line)]" alt={primary.alt_text} /><ThirdPartyNote a={primary} /></div>}
             <div className="kicker mb-2">{art.section || art.category}</div>
             <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
             {v.subtitle && <p className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3">{v.subtitle}</p>}
             {v.intro && <p className="mt-5 text-lg font-medium leading-relaxed">{v.intro}</p>}
-            <div className="prose-cliche mt-4" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.body_md) }} />
+            <div className="mt-4"><BodyWithImages parts={data.body_parts} body={v.body_md}
+              md={(text, k) => <div key={k} className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />}
+              onRemove={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
+                ? (assetId) => confirm("Ukloniti ovu sliku iz teksta?") && act(`/api/articles/${id}/assets/${assetId}/remove`) : undefined} /></div>
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}</div>}
@@ -84,6 +89,7 @@ export function ApprovalDetail() {
               {art.meta?.reel_concept && <><dt className="text-[var(--color-muted)]">Ideja za Reel</dt><dd>{art.meta.reel_concept}</dd></>}
               {art.meta?.stuck_reason && <><dt className="text-[var(--color-err)]">Nije urađeno</dt><dd className="text-[var(--color-err)]">{art.meta.stuck_reason}</dd></>}
               {art.meta?.qc_warning && <><dt className="text-[var(--color-err)]">Upozorenje kontrole</dt><dd className="text-[var(--color-err)]">{art.meta.qc_warning}</dd></>}
+              {art.meta?.visual_note && <><dt className="text-[var(--color-warn)]">Slike</dt><dd className="text-[var(--color-warn)]">{art.meta.visual_note}</dd></>}
               {art.meta?.qc_note && <><dt className="text-[var(--color-warn)]">Napomena kontrole</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_note}</dd></>}
             </dl>
           </Card>}

@@ -8,18 +8,47 @@ adapter searches for that key / slug, so a retried or reconciled job can never c
 """
 import base64
 import hashlib
+import html
 
 import httpx
 import markdown as md
 
 from .. import db
 from ..config import get_settings
-from ..services import storage
+from ..services import images, storage
 from .base import DefiniteFailure, PublishResult, UnknownOutcome, check_endpoint, integration, is_live, secret
 
 
 def to_html(body_md: str) -> str:
     return md.markdown(body_md.replace("[TEST] ", ""), extensions=["extra", "sane_lists"])
+
+
+def _figure(a: dict, media: dict | None) -> str:
+    """One photo in the text. A third-party photo always prints its source under it, linked to the page it came from."""
+    if a.get("format") == "web_embed":
+        # an Instagram post on its own line: WordPress/Jetpack embeds it, the photo stays on Instagram with its account
+        return f"\n<p>{html.escape(a['source_url'])}</p>\n"
+    credit = html.escape(a.get("credit") or "")
+    if a.get("third_party") and a.get("source_page_url"):
+        credit = f'<a href="{html.escape(a["source_page_url"], quote=True)}" target="_blank" rel="noopener nofollow">{credit}</a>'
+    cap = " · ".join(x for x in (html.escape(a.get("caption") or ""), credit if a.get("third_party") else "") if x)
+    img = (f'<img src="{html.escape(media["source_url"], quote=True)}" alt="{html.escape(a.get("alt") or "", quote=True)}" '
+           f'class="wp-image-{media["id"]}"/>')
+    return (f'\n<figure class="wp-block-image size-large cliche-studio-image">{img}'
+            + (f"<figcaption>{cap}</figcaption>" if cap else "") + "</figure>\n")
+
+
+def compose_html(body_md: str, inline: list[dict], media: dict[str, dict]) -> str:
+    """Markdown body with the photos placed where the owner saw them in the Studio (same placement rule)."""
+    out = []
+    for part in images.compose(body_md, inline):
+        if "md" in part:
+            out.append(to_html(part["md"]))
+        else:
+            a = part["asset"]
+            if a.get("format") == "web_embed" or str(a.get("id")) in media:
+                out.append(_figure(a, media.get(str(a.get("id")))))
+    return "\n".join(out)
 
 
 def _auth() -> dict:
@@ -65,6 +94,8 @@ def publish(job: dict, payload: dict) -> PublishResult:
         fake = "sim-wp-" + hashlib.sha1(job["idempotency_key"].encode()).hexdigest()[:10]
         return PublishResult(fake, f"https://cliche.rs/{payload['slug']}/?studio-simulacija=1",
                              {"simulated": True, "would_post": {"title": payload["headline"], "slug": payload["slug"],
+                                                                "images_in_text": sum(1 for a in payload.get("assets") or []
+                                                                                      if a.get("format") in ("web_inline", "web_embed")),
                                                                 "categories": [(payload.get("category") or {}).get("wp_category_id")]}})
     cfg = integration("wordpress")["config"]
     try:
@@ -77,19 +108,30 @@ def publish(job: dict, payload: dict) -> PublishResult:
     featured_id = None
     try:
         with httpx.Client(timeout=get_settings().http_timeout, headers=headers) as c:
-            prim = next((a for a in payload.get("assets", []) if a.get("primary")), None) or \
-                (payload.get("assets") or [None])[0]
-            if prim:
-                data = storage.read(prim["path"])
-                r = c.post(f"{_base()}/media", content=data,
-                           headers={**headers, "Content-Type": "image/png",
-                                    "Content-Disposition": f'attachment; filename="{payload["slug"]}.png"'})
+            assets = payload.get("assets") or []
+            web = [a for a in assets if a.get("format") in ("web_featured", None)]
+            prim = next((a for a in web if a.get("primary")), None) or (web or [None])[0]
+            inline = [a for a in assets if a.get("format") in ("web_inline", "web_embed")]
+
+            def upload(a: dict, name: str) -> dict:
+                mime = a.get("mime") or "image/png"
+                ext = "jpg" if mime == "image/jpeg" else "png"
+                r = c.post(f"{_base()}/media", content=storage.read(a["path"]),
+                           headers={**headers, "Content-Type": mime, "Content-Disposition": f'attachment; filename="{name}.{ext}"'})
                 if r.status_code >= 400:
                     raise DefiniteFailure(f"media upload {r.status_code}: {r.text[:300]}")
-                featured_id = r.json()["id"]
-                c.post(f"{_base()}/media/{featured_id}", json={"alt_text": prim.get("alt", ""), "caption": prim.get("credit", "")})
-            body = {"title": payload["headline"].replace("[TEST] ", ""), "content": to_html(
-                        (f"*{payload['subtitle']}*\n\n" if payload.get("subtitle") else "") + payload.get("intro", "") + "\n\n" + payload["body_md"]),
+                m = r.json()
+                caption = a.get("credit", "") if a.get("third_party") or a.get("primary") else ""
+                c.post(f"{_base()}/media/{m['id']}", json={"alt_text": a.get("alt", ""), "caption": caption,
+                                                            "description": a.get("source_page_url") or ""})
+                return {"id": m["id"], "source_url": m.get("source_url", "")}
+
+            if prim:
+                featured_id = upload(prim, payload["slug"])["id"]
+            media = {str(a["id"]): upload(a, f"{payload['slug']}-{n + 1}") for n, a in enumerate(inline) if a.get("format") == "web_inline"}
+            lead = (f"*{payload['subtitle']}*\n\n" if payload.get("subtitle") else "") + payload.get("intro", "")
+            body = {"title": payload["headline"].replace("[TEST] ", ""),
+                    "content": to_html(lead) + "\n" + compose_html(payload["body_md"], inline, media),
                     "excerpt": payload.get("intro", ""), "slug": payload["slug"],
                     "status": cfg.get("post_status_on_publish", "publish"),
                     "meta": {"_cliche_studio_key": job["idempotency_key"],
