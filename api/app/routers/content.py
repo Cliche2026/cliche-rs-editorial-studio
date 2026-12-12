@@ -170,21 +170,24 @@ def plans(days: int = 14, user: dict = Depends(require("read"))):
 
 @router.get("/calendar")
 def calendar(start: date, end: date, user: dict = Depends(require("read"))):
+    """Owner 2026-12-12: the calendar shows only what he approved (scheduled, being published, published),
+    at its publishing time. Topics, work in progress and packages awaiting a decision stay out (Teme, Odobravanje)."""
     items = db.all("""
-      select 'article' type, a.id, a.title, a.kind, a.state::text status, coalesce(a.scheduled_for, p.published_at, a.created_at) at,
+      select 'article' type, a.id, a.title, a.kind, a.state::text status, coalesce(p.published_at, a.scheduled_for) at,
              c.name_sr category, 'website' channel
         from articles a left join categories c on c.id = a.category_id
-        left join publications p on p.content_key = a.id::text and p.channel = 'website'
-       where coalesce(a.scheduled_for, p.published_at, a.created_at)::date between %(s)s and %(e)s
+        left join lateral (select max(published_at) published_at from publications
+                            where content_key = a.id::text and channel = 'website') p on true
+       where a.state in ('approved', 'scheduled', 'publishing', 'published')
+         and coalesce(p.published_at, a.scheduled_for)::date between %(s)s and %(e)s
       union all
       select 'social', s.id, coalesce(nullif(left(s.caption, 80), ''), a.title), a.kind, s.state::text,
-             coalesce(s.scheduled_for, s.created_at), c.name_sr, s.channel::text
+             coalesce(pp.published_at, s.scheduled_for), c.name_sr, s.channel::text
         from social_posts s join articles a on a.id = s.article_id left join categories c on c.id = a.category_id
-       where s.state <> 'rejected' and coalesce(s.scheduled_for, s.created_at)::date between %(s)s and %(e)s
-      union all
-      select 'task', t.id, coalesce(tp.headline, t.kind), t.kind, t.status, t.due_at, c.name_sr, t.agent_key
-        from tasks t left join topics tp on tp.id = t.topic_id left join categories c on c.id = t.category_id
-       where t.status in ('pending', 'in_progress') and t.due_at::date between %(s)s and %(e)s
+        left join lateral (select max(published_at) published_at from publications
+                            where content_key = s.id::text and content_type = 'social_post') pp on true
+       where s.state in ('approved', 'scheduled', 'publishing', 'published')
+         and coalesce(pp.published_at, s.scheduled_for)::date between %(s)s and %(e)s
       order by at""", {"s": start, "e": end})
     return items
 
