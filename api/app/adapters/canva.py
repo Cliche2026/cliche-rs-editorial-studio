@@ -23,7 +23,7 @@ import httpx
 
 from .. import db
 from ..config import get_settings
-from .base import DefiniteFailure, integration, is_live, secret, set_status, write_rotating_secret
+from .base import DefiniteFailure, connection_lost, integration, is_live, secret, set_status, write_rotating_secret
 
 API = "https://api.canva.com/rest/v1"
 AUTHORIZE = "https://www.canva.com/api/oauth/authorize"
@@ -84,13 +84,29 @@ def _access() -> str:
         rt = secret("CANVA_REFRESH_TOKEN")
         if not rt:
             raise DefiniteFailure("Canva nije povezan (nema refresh tokena)")
-        r = httpx.post(f"{API}/oauth/token", headers={"Authorization": f"Basic {_basic()}"},
-                       data={"grant_type": "refresh_token", "refresh_token": rt}, timeout=30)
-        if r.status_code >= 400:
-            set_status("canva", "error", r.text[:200])
-            raise DefiniteFailure(f"canva refresh {r.status_code}")
+        try:
+            r = httpx.post(f"{API}/oauth/token", headers={"Authorization": f"Basic {_basic()}"},
+                           data={"grant_type": "refresh_token", "refresh_token": rt}, timeout=30)
+        except httpx.HTTPError as e:      # network hiccup: the saved token is untouched, the connection is fine
+            raise DefiniteFailure(f"canva refresh nije uspeo (mreža): {e}") from e
+        if r.status_code in (400, 401) and "invalid_grant" in r.text:
+            connection_lost("canva", "Canvom", r.text[:200])     # revoked/expired: only a new sign-in helps
+            raise DefiniteFailure(f"canva refresh {r.status_code}: veza istekla")
+        if r.status_code >= 400:          # Canva busy or down (429/5xx): try again later, do not call it disconnected
+            raise DefiniteFailure(f"canva refresh {r.status_code}: privremena greška")
         _store(r.json())
+        set_status("canva", "connected")
         return _token["access"]
+
+
+def keep_alive() -> str:
+    """Called hourly: renews the access token before Canva needs it, so a broken sign-in is found and reported
+    right away instead of in the middle of a design."""
+    if not is_live("canva") or not secret("CANVA_REFRESH_TOKEN"):
+        return "skip"
+    _token.clear()
+    _access()
+    return "ok"
 
 
 def _req(method: str, path: str, **kw) -> dict:

@@ -21,6 +21,19 @@ def _horoscope(period: str) -> dict:
     return {"task": tid, "run": pipeline.run_tasks(limit=3, kinds=(f"horoscope_{period}",))}
 
 
+def keep_connections_alive() -> dict:
+    """Hourly: renew Canva and Google sign-ins. A broken one is reported to the owner at once (not mid-design);
+    a network hiccup changes nothing."""
+    from ..adapters import canva, google_oauth
+    out = {}
+    for name, fn in (("canva", canva.keep_alive), ("google", google_oauth.keep_alive)):
+        try:
+            out[name] = fn()
+        except Exception as e:  # noqa: BLE001 - recorded, never breaks the budget check
+            out[name] = f"greška: {str(e)[:120]}"
+    return out
+
+
 def budget_check(**_) -> dict:
     st = budget.status()
     last = db.setting("budget_last_level", "normal")
@@ -30,6 +43,7 @@ def budget_check(**_) -> dict:
                     lvl, "/budget")
         db.set_setting("budget_last_level", st["level"])
     db.exec("update budget_reservations set status = 'released', settled_at = now() where status = 'held' and created_at < now() - interval '2 hours'")
+    keep_connections_alive()
     # old login counters (every failed login from any address leaves a row) are removed once they can no longer matter
     db.exec("""delete from login_attempts where window_start < now() - interval '1 day'
                and (locked_until is null or locked_until < now())""")
