@@ -94,6 +94,11 @@ def trend_scan(*, trigger: str = "workflow", user_id: str | None = None, quick: 
 def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user_id: str | None = None,
                is_test: bool = False, execution_id: str | None = None) -> dict:
     d = plan_date or today_local()
+    # the weekly and monthly schedules call this same plan; a scheduled run on a day that already has a plan is
+    # skipped, so Mondays and the 1st no longer get two or three plans (owner's review 2026-12-12)
+    if trigger in ("workflow", "schedule") and not is_test and db.val(
+            "select exists(select 1 from editorial_plans where period = 'day' and plan_date = %s)", [d]):
+        return {"skipped": "plan za danas već postoji", "tasks": [], "recommended": []}
     topics = db.all("""select t.id::text, t.headline, c.name_sr category, s.name_sr section, t.angle, t.description,
                               t.relevance_score, t.trend_score, t.seo_score, t.social_score, t.local_score, t.originality_score,
                               t.duplicate_score, t.duplicate_of, t.recommended_date
@@ -128,14 +133,25 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
     out = res.output
     valid_ids = {t["id"] for t in topics}
     tasks = []
+    # Owner rule (2026-12-12): texts are written only for topics the owner picked. By default the Editor-in-Chief only
+    # RECOMMENDS (note on the topic, topic stays 'nominated' for the owner); `production.auto_select_topics` = true
+    # restores the old automatic selection.
+    auto = bool(prod.get("auto_select_topics", False))
+    recommended = []
     with db.tx() as c:
         plan = c.execute("""insert into editorial_plans(period, plan_date, summary, notes, run_id, is_test)
                             values ('day', %s, %s, %s, %s, %s) returning id""",
                          [d, out.get("summary", ""), {"category_balance": out.get("category_balance_note"),
-                                                      "bottlenecks": out.get("bottlenecks", []), "rejected": out.get("rejected", [])},
+                                                      "bottlenecks": out.get("bottlenecks", []), "rejected": out.get("rejected", []),
+                                                      "auto_select": auto},
                           res.run_id, res.simulated]).fetchone()
         for i, s in enumerate(out.get("selected", [])[:per_day]):
             if s["topic_id"] not in valid_ids:
+                continue
+            if not auto:
+                c.execute("""update topics set decision_note = %s where id = %s and status = 'nominated'""",
+                          ["Preporuka urednice: " + (s.get("reason") or ""), s["topic_id"]])
+                recommended.append(s["topic_id"])
                 continue
             t = c.execute("update topics set status = 'selected', decided_by_kind = 'agent', decision_note = %s where id = %s returning category_id, section_id",
                           [s.get("reason", ""), s["topic_id"]]).fetchone()
@@ -152,7 +168,7 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
                              "section_id": str(t["section_id"]) if t["section_id"] else None},
                             s.get("priority", 3), due, res.simulated]).fetchone()
             tasks.append(str(tk["id"]))
-        for r in out.get("rejected", []):
+        for r in out.get("rejected", []) if auto else []:   # without auto-select every topic stays for the owner
             if r["topic_id"] in valid_ids:
                 c.execute("update topics set status = 'deferred', decided_by_kind = 'agent', decision_note = %s where id = %s and status = 'nominated'",
                           [r.get("reason", ""), r["topic_id"]])
@@ -166,7 +182,11 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
                            p["rationale"], res.run_id])
     ensure_horoscope_task(d + timedelta(days=1))
     newsroom.close_directives([x["id"] for x in directives], str(plan["id"]))
-    return {"run_id": res.run_id, "plan_id": str(plan["id"]), "tasks": tasks, "simulated": res.simulated}
+    if recommended and not res.simulated:
+        db.notify("Teme čekaju tvoj izbor", f"Vesna preporučuje {len(recommended)} od {len(topics)} predloženih tema. "
+                  "Pisanje počinje tek kad ih izabereš.", "info", "/redakcija")
+    return {"run_id": res.run_id, "plan_id": str(plan["id"]), "tasks": tasks, "recommended": recommended,
+            "simulated": res.simulated}
 
 
 def ensure_horoscope_task(day: date, period: str = "daily") -> str | None:

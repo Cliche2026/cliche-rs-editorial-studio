@@ -157,8 +157,9 @@ def test_provider_setup_error_settles_run_and_reservation(live, monkeypatch):
     monkeypatch.setattr(runtime, "get_provider", lambda name: (_ for _ in ()).throw(RuntimeError("nema ključa")))
     with pytest.raises(RuntimeError):
         runtime.run_agent(AGENT, task={"t": "provider"}, trigger="test")
-    run = db.one("select r.* from agent_runs r join agents a on a.id = r.agent_id where a.key = %s order by r.started_at desc limit 1", [AGENT])
-    assert run["status"] == "failed" and "nema ključa" in run["error"]
+    run = db.one("""select r.* from agent_runs r join agents a on a.id = r.agent_id
+                     where a.key = %s and r.error like '%%nema ključa%%' order by r.created_at desc limit 1""", [AGENT])
+    assert run and run["status"] == "failed"
     assert db.val("select count(*) from budget_reservations where run_id = %s and status = 'held'", [run["id"]]) == 0
 
 

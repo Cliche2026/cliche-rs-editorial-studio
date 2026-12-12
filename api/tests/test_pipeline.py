@@ -9,11 +9,22 @@ from app.agents import handlers as h
 from app.services import pipeline, publishing
 
 
+def owner_picks(recommended: list[str]) -> list[str]:
+    """What the owner does in Teme / Redakcija: picks topics, which creates the writer tasks."""
+    from app.routers.content import TopicDecision, topic_decision
+    owner = db.one("select * from app_users where role = 'owner' order by created_at limit 1")
+    return [topic_decision(t, TopicDecision(status="selected"), owner)["task_id"] for t in recommended]
+
+
 def test_full_pipeline(owner):
     r = h.trend_scan(fetch=False)
     assert r["simulated"] and len(r["topics"]) >= 6
     plan = h.daily_plan()
-    assert plan["tasks"], plan
+    # the Editor-in-Chief only recommends: nothing is written until the owner picks (owner rule 2026-12-12)
+    assert plan["recommended"] and not plan["tasks"], plan
+    assert db.val("select count(*) from topics where id = any(%s::uuid[]) and status = 'nominated'", [plan["recommended"]]) \
+        == len(plan["recommended"])
+    assert owner_picks(plan["recommended"])
     log = pipeline.tick(rounds=6)
     errors = [x for x in log["tasks"] + log["advance"] if not x["ok"]]
     assert not errors, errors
@@ -198,3 +209,39 @@ def test_repeatedly_failing_step_goes_to_owner(monkeypatch):
     # no mid-way decision: QC is skipped, the package is finished and says why
     assert db.val("select state::text from articles where id = %s", [aid]) != "needs_human_decision"
     assert "Kontrola kvaliteta" in db.val("select meta->>'stuck_reason' from articles where id = %s", [aid])
+
+
+def test_text_for_a_topic_the_owner_did_not_pick_is_not_written():
+    t = db.one("insert into topics(headline, status, decided_by_kind) values ('Tema agenta', 'selected', 'agent') returning id")
+    tk = db.one("""insert into tasks(topic_id, agent_key, kind, brief, priority, assigned_by, due_at)
+                   values (%s, 'content_writer', 'article', '{}', 1, 'agent', now()) returning id""", [t["id"]])
+    pipeline.run_tasks(limit=20)
+    task = db.one("select status, last_error, article_id from tasks where id = %s", [tk["id"]])
+    assert task["status"] == "cancelled" and "vlasnik" in task["last_error"] and task["article_id"] is None
+
+
+def test_weekly_and_monthly_schedule_do_not_plan_the_same_day_again():
+    from app.services import actions
+    first = actions.run("daily_plan", trigger="schedule")["result"]
+    again = actions.run("daily_plan", trigger="schedule")["result"]     # e.g. Monday 08:00 weekly plan after 07:15
+    assert "skipped" in again and not again["tasks"]
+    assert first.get("skipped") or first.get("plan_id")
+
+
+def test_migration_removes_weekly_and_monthly_plan_from_existing_server():
+    import pathlib
+    a = db.one("select * from agents where key = 'editor_in_chief'")
+    v = db.one("select * from agent_versions where id = %s", [a["active_version_id"]])
+    old = [{"cron": "15 7 * * *", "task": "daily_plan", "label": "Dnevni plan"},
+           {"cron": "0 8 * * 1", "task": "weekly_plan", "label": "Nedeljni plan"},
+           {"cron": "0 9 1 * *", "task": "monthly_plan", "label": "Mesečni plan"}]
+    n = db.val("select max(version_no) + 1 from agent_versions where agent_id = %s", [a["id"]])
+    nv = db.one("""insert into agent_versions(agent_id, version_no, instructions, provider, model, schedule)
+                   values (%s, %s, %s, %s, %s, %s) returning id""",
+                [a["id"], n, v["instructions"], v["provider"], v["model"], __import__("psycopg").types.json.Jsonb(old)])
+    db.exec("update agents set active_version_id = %s where id = %s", [nv["id"], a["id"]])
+    db.exec(pathlib.Path(__file__).parents[2].joinpath("db/migrations/014_owner_picks_topics.sql").read_text())
+    sched = db.val("""select v.schedule from agents a join agent_versions v on v.id = a.active_version_id
+                      where a.key = 'editor_in_chief'""")
+    assert [e["task"] for e in sched] == ["daily_plan"]
+    db.exec("update agents set active_version_id = %s where id = %s", [v["id"], a["id"]])

@@ -81,7 +81,6 @@ ACTIONS = {
 # schedule entries name a task; map it to an action
 SCHEDULE_TASKS = {
     ("editor_in_chief", "daily_plan"): "daily_plan", ("editor_in_chief", "daily_review"): "daily_review",
-    ("editor_in_chief", "weekly_plan"): "daily_plan", ("editor_in_chief", "monthly_plan"): "daily_plan",
     ("trend_intelligence", "scan"): "trend_scan", ("trend_intelligence", "scan_quick"): "trend_quick",
     ("horoscope", "horoscope_daily"): "horoscope_daily", ("horoscope", "horoscope_weekly"): "horoscope_weekly",
     ("horoscope", "horoscope_monthly"): "horoscope_monthly", ("web_publisher", "publish_due"): "publish_due",
