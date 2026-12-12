@@ -19,14 +19,14 @@ Tekst nema samo naslovnu sliku. Uz naslovnu sliku tekst dobija i slike u tekstu 
 - Ostale teme: 1–2 slike u tekstu.
 - after_heading: tačan tekst podnaslova (## ili ###) posle čije sekcije ide slika. Svaka slika ide u drugu sekciju.
 - alt_text: šta treba da bude na slici, na srpskom. caption: kratak opis za ispod slike (bez potpisa izvora, potpis se dodaje sam).
-- pexels_query: uvek navedi kratak upit na engleskom za Pexels (rezerva ako nema fotografije brenda).
+- stock_query: uvek navedi kratak upit na engleskom za besplatne fotografije (Pixabay/Pexels), rezerva ako nema fotografije brenda.
 - image_prompt: uvek navedi (rezerva ako nema nijedne fotografije): na engleskom, editorijalna fotografija, bez stvarnih osoba, brendova, logotipa i teksta.
 
 Izvor slike (source) biraš po temi, ovim redom:
 1. "brand" — moda, lepota, proizvodi, kolekcije, kao i restorani, hoteli i mesta u Beogradu: zvanične press i kampanjske fotografije. U brand_pages navedi zvanične stranice tog brenda ili mesta (početna, press/newsroom/media stranica, stranica kolekcije ili menija) — samo adrese u koje si siguran. NIKAD medijske sajtove (Vogue, Elle, portali, agencije, Pinterest, Wikipedia): njihove fotografije su agencijske i ne smemo ih koristiti.
-2. "pexels" — raspoloženje, lifestyle, apstraktne teme (npr. „cipele na mokrom trotoaru“): besplatne fotografije sa Pexels-a (koristi se samo kad je pexels_available=true).
+2. "stock" — raspoloženje, lifestyle, apstraktne teme (npr. „cipele na mokrom trotoaru“): besplatne fotografije sa Pixabay-a ili Pexels-a (koristi se samo kad je stock_available=true).
 3. "instagram" — ugrađena objava sa zvaničnog Instagram naloga brenda, ako je ima na zvaničnoj stranici brenda.
 4. "ai" — samo kada ništa od ovoga ne odgovara i ai_image_allowed=true.
-featured_photo.source: isto pravilo ("brand", "pexels", "ai" ili "none"), uz pexels_query.
+featured_photo.source: isto pravilo ("brand", "stock", "ai" ili "none"), uz stock_query.
 
 Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara kom mestu (ili "none"). Sve fotografije koje nije napravio Cliché vlasnik vidi označene, sa izvorom, pre odobravanja.

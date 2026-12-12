@@ -412,6 +412,12 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             ok = r.status_code == 200
             set_status(key, "connected" if ok else "error", None if ok else r.text[:200])
             return {"ok": ok, "me": r.json()}
+        if key == "pixabay":
+            r = httpx.get("https://pixabay.com/api/", params={"key": secret("PIXABAY_API_KEY") or "", "q": "fashion", "per_page": 3},
+                          timeout=20)
+            ok = r.status_code == 200
+            set_status(key, "connected" if ok else "error", None if ok else r.text[:200])
+            return {"ok": ok, "remaining_this_minute": r.headers.get("X-RateLimit-Remaining")}
         if key == "pexels":
             r = httpx.get("https://api.pexels.com/v1/search", params={"query": "fashion", "per_page": 1},
                           headers={"Authorization": secret("PEXELS_API_KEY") or ""}, timeout=20)

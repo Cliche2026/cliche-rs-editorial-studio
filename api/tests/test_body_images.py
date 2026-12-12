@@ -179,29 +179,52 @@ def test_unreadable_photos_are_skipped_and_missing_ones_reported(monkeypatch):
     assert note and "nije napravljena" in note
 
 
-def test_pexels_photos_credit_the_photographer(monkeypatch):
+def test_free_library_photos_credit_the_author(monkeypatch):
     aid = _article("moda")
-    plan = {**PLAN, "featured_photo": {"source": "pexels", "pexels_query": "wet street shoes"}, "brand_pages": [],
-            "body_images": [{"after_heading": "Laneni prsluk kao osnova", "source": "pexels", "pexels_query": "linen vest",
+    plan = {**PLAN, "featured_photo": {"source": "stock", "stock_query": "wet street shoes"}, "brand_pages": [],
+            "body_images": [{"after_heading": "Laneni prsluk kao osnova", "source": "stock", "stock_query": "linen vest",
                              "alt_text": "Lan", "image_prompt": "linen"}]}
     _brand_setup(monkeypatch, {}, plan)
-    monkeypatch.setattr(h, "_pexels_key", lambda: "kljuc")
+    monkeypatch.setattr(h, "_stock", lambda: ("pixabay", "kljuc"))
     calls = []
 
-    def search(q, key, per_page=4, orientation="landscape"):
-        calls.append(q)
-        return [{"kind": "image", "stock": "pexels", "image_url": f"https://images.pexels.com/{q}-{i}.jpeg?w=2000",
-                 "preview_url": f"https://images.pexels.com/{q}-{i}-m.jpeg", "page_url": f"https://www.pexels.com/photo/{q}-{i}/",
-                 "host": "pexels.com", "publisher": "Ana Foto / Pexels", "alt": "", "width": 4000, "brand_page": False}
+    def search(provider, q, key):
+        calls.append((provider, q))
+        return [{"kind": "image", "stock": "pixabay", "image_url": f"https://pixabay.com/get/{q}-{i}_1280.jpg",
+                 "preview_url": f"https://pixabay.com/get/{q}-{i}_640.jpg", "page_url": f"https://pixabay.com/photos/{q}-{i}/",
+                 "host": "pixabay.com", "publisher": "ana_foto / Pixabay", "alt": "", "width": 4000, "brand_page": False}
                 for i in range(2)]
-    monkeypatch.setattr(images, "pexels_search", search)
+    monkeypatch.setattr(images, "stock_search", search)
     monkeypatch.setattr(images, "fetch_preview", lambda url: images.thumbnail(_jpeg()))
     h.design(aid, move_state=False)
-    assert calls == ["wet street shoes", "linen vest"]
+    assert calls == [("pixabay", "wet street shoes"), ("pixabay", "linen vest")]
     feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
     row = db.one("select * from visual_assets where article_id = %s and active and format = 'web_inline'", [aid])
-    assert feat["credit"] == "Foto: Ana Foto / Pexels" and "pexels.com/photo/wet street shoes-0" in feat["source_page_url"]
-    assert row["origin"] == "stock_photo" and row["credit"] == "Foto: Ana Foto / Pexels" and "Pexels licenca" in row["license"]
+    assert feat["credit"] == "Foto: ana_foto / Pixabay" and feat["source_page_url"] == "https://pixabay.com/photos/wet street shoes-0/"
+    assert row["origin"] == "stock_photo" and row["credit"] == "Foto: ana_foto / Pixabay"
+    assert "Pixabay licenca" in row["license"] and "preuzeta na naš server" in row["license"]
+    assert storage.read(row["storage_path"])[:2] == b"\xff\xd8"   # our own copy, never a hotlink
+
+
+def test_pixabay_search_is_cached_24h_and_uses_large_images(monkeypatch):
+    import httpx
+    hits = {"hits": [{"largeImageURL": "https://pixabay.com/get/a_1280.jpg", "webformatURL": "https://pixabay.com/get/a_640.jpg",
+                      "pageURL": "https://pixabay.com/photos/a-1/", "user": "marko", "user_id": 7, "imageWidth": 5000, "tags": "street, rain"},
+                     {"largeImageURL": "https://pixabay.com/get/b_1280.jpg", "pageURL": "https://pixabay.com/photos/b-2/",
+                      "user": "x", "user_id": 8, "imageWidth": 600}]}
+    n = []
+
+    class R:
+        status_code = 200
+        def json(self):
+            return hits
+    monkeypatch.setattr(httpx, "get", lambda url, params, **k: (n.append(params), R())[1])
+    q = f"rain street {id(n)}"
+    a = images.pixabay_search(q, "kljuc")
+    b = images.pixabay_search(q, "kljuc")
+    assert len(n) == 1 and n[0]["key"] == "kljuc" and n[0]["safesearch"] == "true"   # second search served from cache
+    assert a == b and len(a) == 1   # the 600 px photo is too small
+    assert a[0]["image_url"].endswith("_1280.jpg") and a[0]["publisher"] == "marko / Pixabay"
 
 
 def test_ai_quality_low_in_text_medium_featured_and_cost_per_quality(monkeypatch):

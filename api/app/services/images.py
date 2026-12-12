@@ -2,7 +2,7 @@
 text, like the older cliche.rs fashion pieces), including photos taken from a brand's own website or Instagram.
 
 * Sources, in the owner's order (2026-12-12): the official pages of the brand / place the text is about (press and
-  campaign photos), then Pexels (free licence, photographer credited), then AI. Nothing is ever taken from media
+  campaign photos), then a free library — Pixabay (or Pexels), downloaded to our server, author credited — then AI. Nothing is ever taken from media
   sites (their photos are usually agency photos: "Foto: Vogue" gives no right to use them).
 * The Designer looks at small previews of the candidates before choosing; nothing here invents a URL.
 * Every download goes through the same public-internet check as RSS (no private network, pinned IP, limited size)
@@ -227,6 +227,56 @@ def pexels_search(query: str, key: str, per_page: int = 4, orientation: str = "l
     return out
 
 
+# ------------------------------------------------------------------ Pixabay (pixabay.com/api/docs, checked 2026-12-12)
+# Free for commercial use. API terms: searches cached 24 h, no permanent hotlinking (we download the photo to our server
+# and upload it to WordPress), show where the photo comes from (credit "Foto: <author> / Pixabay" with link), no
+# systematic mass downloads (we search a few queries per text), 100 requests / 60 s per key.
+PIXABAY_API = "https://pixabay.com/api/"
+CACHE_HOURS = 24
+
+
+def _cached(name: str, params: dict, fetch) -> dict:
+    import json
+    import time
+
+    from . import storage
+    key = hashlib.sha256((name + json.dumps(params, sort_keys=True)).encode()).hexdigest()
+    rel = f"cache/{name}/{key}.json"
+    p = storage.resolve(rel)
+    if p and time.time() - p.stat().st_mtime < CACHE_HOURS * 3600:
+        return json.loads(p.read_text())
+    data = fetch()
+    storage.save(rel, json.dumps(data).encode())
+    return data
+
+
+def pixabay_search(query: str, key: str, per_page: int = 4) -> list[dict]:
+    params = {"q": query[:100], "image_type": "photo", "orientation": "horizontal", "safesearch": "true",
+              "min_width": MIN_WIDTH, "per_page": max(3, per_page), "order": "popular"}
+
+    def fetch() -> dict:
+        r = httpx.get(PIXABAY_API, params={**params, "key": key}, headers={"User-Agent": UA},
+                      timeout=get_settings().http_timeout / 2)
+        if r.status_code >= 400:
+            raise ImageRejected(f"Pixabay {r.status_code}")
+        return r.json()
+    out = []
+    for hit in _cached("pixabay", params, fetch).get("hits", [])[:per_page]:
+        big = hit.get("largeImageURL")   # up to 1280 px; fullHD/original need approved full API access
+        if not big or (hit.get("imageWidth") or 0) < MIN_WIDTH:
+            continue
+        author = hit.get("user") or "Pixabay"
+        out.append({"kind": "image", "stock": "pixabay", "image_url": big, "preview_url": hit.get("webformatURL") or hit.get("previewURL"),
+                    "page_url": hit.get("pageURL"), "host": "pixabay.com", "publisher": f"{author} / Pixabay",
+                    "photographer_url": f"https://pixabay.com/users/{author}-{hit.get('user_id')}/" if hit.get("user_id") else None,
+                    "page_title": "", "alt": (hit.get("tags") or "")[:200], "width": hit.get("imageWidth"), "brand_page": False})
+    return out
+
+
+def stock_search(provider: str, query: str, key: str) -> list[dict]:
+    return pixabay_search(query, key) if provider == "pixabay" else pexels_search(query, key)
+
+
 def thumbnail(data: bytes, width: int = 384) -> bytes:
     """Small JPEG preview for the Designer to look at (cheap in tokens)."""
     img = Image.open(io.BytesIO(data))
@@ -276,6 +326,9 @@ def credit_for(c: dict) -> str:
 
 
 def license_for(c: dict) -> str:
+    if c.get("stock") == "pixabay":
+        return (f"Pixabay licenca (besplatno, i za komercijalnu upotrebu), {c.get('page_url')}. "
+                f"Slika je preuzeta na naš server (Pixabay ne dozvoljava trajno linkovanje); autor se potpisuje uz sliku.")
     if c.get("stock") == "pexels":
         return (f"Pexels licenca (besplatno, i za komercijalnu upotrebu), {c.get('page_url')}. "
                 f"Potpis fotografa se objavljuje uz sliku.")

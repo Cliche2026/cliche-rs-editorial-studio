@@ -84,6 +84,8 @@ INTEGRATIONS = [
     ("gsc", "Google Search Console (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"site_url": "sc-domain:cliche.rs"}),
     ("wp_archive", "cliche.rs arhiva (javni REST, čitanje)", False, [], {"base_url": "https://cliche.rs", "per_page": 100}),
     # free photos (licence allows commercial use; photographer credited). Free key: 200 requests/hour, 20,000/month
+    # free photos, downloaded to our server (no hotlinking), author credited. 100 requests/min; searches cached 24 h
+    ("pixabay", "Pixabay — besplatne fotografije", False, ["PIXABAY_API_KEY"], {"base_url": "https://pixabay.com/api/"}),
     ("pexels", "Pexels — besplatne fotografije", False, ["PEXELS_API_KEY"], {"base_url": "https://api.pexels.com/v1"}),
     ("telegram", "Telegram obaveštenja", False, ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"], {}),
     ("n8n", "n8n orkestracija", False, ["STUDIO_SERVICE_TOKEN"], {}),
@@ -202,7 +204,7 @@ PRICES = [
 # a new version with the current instructions file and output schema becomes active, keeping the model settings of
 # the active version; the previous version stays in the history for rollback (Agenti → Verzije).
 AGENT_UPGRADES = [
-    ("designer", "Slike u tekstu (1–3): brend/mesto → Pexels → AI, pregled slika pre izbora — 2026-12-12"),
+    ("designer", "Slike u tekstu (1–3): brend/mesto → Pixabay/Pexels → AI, pregled slika pre izbora — 2026-12-12"),
 ]
 
 

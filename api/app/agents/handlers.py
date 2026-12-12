@@ -514,16 +514,21 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
 
 
 def _research_enabled() -> bool:
-    """Reading brand pages and Pexels happens only when the Designer really runs (not in simulation/test mode)
+    """Reading brand pages and free photo libraries happens only when the Designer really runs (not in simulation/test mode)
     and the owner has not switched it off (Podešavanja → production.image_research)."""
     prov = db.val("""select v.provider from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
     return bool(prov) and not resolve_provider(prov)[1] and db.setting("production", {}).get("image_research", True) is not False
 
 
-def _pexels_key() -> str | None:
-    """Pexels is used when its key is on the server (studio.sh secret PEXELS_API_KEY) and the owner set it to Uživo."""
+def _stock() -> tuple[str, str] | None:
+    """Free photo library in use: Pixabay first, then Pexels. Each is used when its key is on the server
+    (studio.sh secret PIXABAY_API_KEY / PEXELS_API_KEY) and the owner set the integration to Uživo."""
     from ..config import get_settings
-    return get_settings().secret("PEXELS_API_KEY") if is_live("pexels") else None
+    for name, env in (("pixabay", "PIXABAY_API_KEY"), ("pexels", "PEXELS_API_KEY")):
+        key = get_settings().secret(env)
+        if key and is_live(name):
+            return name, key
+    return None
 
 
 def _article_hosts(v: dict) -> set[str]:
@@ -571,7 +576,7 @@ MAX_PREVIEWS = 16
 
 
 def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list[str]) -> tuple[dict[str, dict], dict[str, list[str]]]:
-    """Candidates per slot, in the owner's order: official brand/place pages, then Pexels. Returns (candidates by id,
+    """Candidates per slot, in the owner's order: official brand/place pages, then the free library (Pixabay/Pexels). Returns (candidates by id,
     candidate ids per slot). Each image candidate gets a small preview for the Designer to look at."""
     by_id: dict[str, dict] = {}
     per_slot: dict[str, list[str]] = {s["slot"]: [] for s in slots}
@@ -583,7 +588,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         problems += bp
         for c in brand:
             by_id[c["id"]] = c
-    key = _pexels_key()
+    stock = _stock()
     previews = 0
     for s in slots:
         ids: list[str] = []
@@ -591,24 +596,24 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             ids = [c["id"] for c in brand if c["kind"] == "instagram"]
         if s["source"] == "brand":
             ids = [c["id"] for c in brand if c["kind"] == "image"]
-        if s["source"] in ("brand", "pexels") and not ids and key and s.get("pexels_query"):
+        if s["source"] in ("brand", "stock") and not ids and stock and s.get("stock_query"):
             try:
-                found = images.pexels_search(s["pexels_query"], key, orientation="landscape")
+                found = images.stock_search(stock[0], s["stock_query"], stock[1])
             except Exception as e:  # noqa: BLE001
-                problems.append(f"Pexels ({s['pexels_query']}): {str(e)[:100]}")
+                problems.append(f"{stock[0]} ({s['stock_query']}): {str(e)[:100]}")
                 found = []
             for i, c in enumerate(found):
-                c["id"] = f"p{s['slot']}{i + 1}"
+                c["id"] = f"s{s['slot']}{i + 1}"
                 by_id[c["id"]] = c
                 ids.append(c["id"])
-        elif s["source"] in ("brand", "pexels") and not ids and not key and s["source"] == "pexels":
-            problems.append("Pexels nije povezan (ključ PEXELS_API_KEY i režim Uživo)")
+        elif s["source"] == "stock" and not stock:
+            problems.append("Besplatne fotografije nisu povezane (PIXABAY_API_KEY i režim Uživo)")
         per_slot[s["slot"]] = ids
-    for c in by_id.values():  # previews: brand photos are downloaded once (kept for later), Pexels sends a small size
+    for c in by_id.values():  # previews: brand photos are downloaded once (kept for later), libraries send a small size
         if c["kind"] != "image" or previews >= MAX_PREVIEWS or c.get("preview"):
             continue
         try:
-            if c.get("stock") == "pexels":
+            if c.get("stock"):
                 c["preview"] = images.fetch_preview(c["preview_url"])
             else:
                 c["data"], c["w"], c["h"] = images.download_image(c["image_url"])
@@ -671,7 +676,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     """move_state=False: the owner's rule (2026-12-11) — the visual is made from the first draft while QC and revisions
     run, without waiting for them; the article's pipeline state is left alone.
     Owner's rules 2026-12-12: besides the featured image the text gets 1–3 photos (fashion/beauty 2–3). Sources in order:
-    official brand/place pages (press photos), Pexels, AI (featured medium quality, text photos low). Never media sites.
+    official brand/place pages (press photos), Pixabay/Pexels, AI (featured medium quality, text photos low). Never media sites.
     The Designer sees small previews before choosing. Every photo not made by Cliché is credited and marked."""
     a = db.one("select * from articles where id = %s", [article_id])
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
@@ -687,7 +692,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     research = a["kind"] == "article" and _research_enabled()
     res = run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level,
                                       "body_images_wanted": "2-3" if fashion else "1-2",
-                                      "pexels_available": bool(research and _pexels_key())},
+                                      "stock_available": bool(research and _stock())},
                     trigger=trigger, user_id=user_id, task_kind="visuals", knowledge_query="vizuelni identitet",
                     mock_context={"article": art}, workflow_execution_id=execution_id)
     o = res.output
@@ -696,11 +701,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     fp = o.get("featured_photo") or {}
     slots: list[dict] = []
     if a["kind"] == "article":
-        if fp.get("source") in ("brand", "pexels"):
-            slots.append({"slot": "featured", "source": fp["source"], "pexels_query": fp.get("pexels_query"),
+        if fp.get("source") in ("brand", "stock"):
+            slots.append({"slot": "featured", "source": fp["source"], "stock_query": fp.get("stock_query"),
                           "where": "naslovna slika (kartica sa naslovom)", "want": o.get("alt_text", "")})
         for n, bi in enumerate((o.get("body_images") or [])[:images.MAX_INLINE]):
-            slots.append({"slot": str(n + 1), "source": bi.get("source"), "pexels_query": bi.get("pexels_query"),
+            slots.append({"slot": str(n + 1), "source": bi.get("source"), "stock_query": bi.get("stock_query"),
                           "where": f"posle sekcije „{bi.get('after_heading', '')}“", "want": bi.get("alt_text", ""), "n": n, "bi": bi})
     by_id, per_slot = _collect(slots, o, v, research, problems)
     picks = _pick(slots, by_id, per_slot, art, trigger=trigger, user_id=user_id, execution_id=execution_id, problems=problems)
@@ -742,7 +747,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                 continue
             except Exception as e:  # noqa: BLE001
                 problems.append(f"{c.get('host')}: {str(e)[:100]}")
-        # nothing fitting from the brand or Pexels: AI, last
+        # nothing fitting from the brand or the free library: AI, last
         if not _ai_ok(level):
             notes.append(f"Slika posle „{heading}“ nije napravljena: nema odgovarajuće fotografije, a dnevni limit AI slika je dostignut.")
             continue

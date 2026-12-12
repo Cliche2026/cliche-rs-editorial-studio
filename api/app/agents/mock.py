@@ -197,7 +197,7 @@ def _design(ctx: dict) -> dict:
             "image_prompt": f"Editorial magazine photograph, soft natural light, ivory and champagne tones, theme: {title}",
             "use_ai_image": False, "carousel_slides": slides,
             "featured_photo": {"source": "ai"}, "brand_pages": [],
-            "body_images": [{"after_heading": b[3:].strip(), "source": "ai", "pexels_query": b[3:].strip(),
+            "body_images": [{"after_heading": b[3:].strip(), "source": "ai", "stock_query": b[3:].strip(),
                              "image_prompt": f"Editorial photograph illustrating: {b[3:].strip()}",
                              "alt_text": f"Ilustracija: {b[3:].strip()}", "caption": ""}
                             for n, b in enumerate(body[:3 if fashion else 2])],
