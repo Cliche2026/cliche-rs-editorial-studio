@@ -9,7 +9,7 @@
 #   bash deploy/studio.sh autoupdate on|off  every 5 min: install automatically when a new version is APPROVED
 #   bash deploy/studio.sh secure             once: own database users (no superuser) and n8n without access to keys
 #   bash deploy/studio.sh reset-content      empty test articles/topics/visuals/approvals (asks to type OBRIŠI)
-#   bash deploy/studio.sh status | logs | errors | backup
+#   bash deploy/studio.sh status | connections | logs | errors | backup | n8n-reload
 # Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -173,6 +173,32 @@ update)
   echo "Ažurirano." ;;
 status)
   "${DC[@]}" ps ;;
+connections|veze)
+  # what each connection looks like right now: no secret values are printed, only names, dates and states
+  echo "Verzija: $(git describe --tags --always 2>/dev/null) | $(git log --oneline -1)"
+  "${DC[@]}" exec -T api python -c "
+import os, time
+from app import db
+from app.adapters.base import secrets_dir
+for r in db.all(\"select key, mode::text, status, last_error, last_check_at from integrations order by key\"):
+    t = r['last_check_at'].strftime('%d.%m %H:%M') if r['last_check_at'] else '-'
+    print(f\"{r['key']:12} {r['mode']:5} {r['status'] or '-':20} {t}  {(r['last_error'] or '')[:90]}\")
+d = secrets_dir()
+print('Sačuvane prijave (', d, '):')
+for n in sorted(os.listdir(d)) if d.exists() else []:
+    if not n.startswith('.'):
+        print('  ', n, time.strftime('%d.%m %H:%M', time.localtime(os.path.getmtime(d / n))))
+r = db.one(\"select count(*) n, max(started_at) last from workflow_executions where started_at > now() - interval '24 hours'\")
+print('n8n pozivi u 24h:', r['n'], 'poslednji:', r['last'])
+"
+  if [ "$("${DC[@]}" exec -T db psql -U studio -d n8n -tAc "select count(*) from credentials_entity where id = 'clicheStudioCred'" 2>/dev/null | tr -d '[:space:]')" = "1" ]; then
+    echo "n8n pristup Studiju: postoji"
+  else
+    echo "n8n pristup Studiju: NEDOSTAJE -> pokreni: bash deploy/studio.sh n8n-reload"
+  fi ;;
+n8n-reload)
+  import_workflows
+  echo "n8n tokovi i pristup Studiju su ponovo učitani." ;;
 update-if-new)
   # used by the auto-update timer: installs only a newer APPROVED version (tag), and only while nothing is publishing
   exec 9>/var/lock/cliche-studio-update; flock -n 9 || exit 0

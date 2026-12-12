@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 import httpx
 
 from ..config import get_settings
-from .base import DefiniteFailure, secret, set_status, write_rotating_secret
+from .base import DefiniteFailure, connection_lost, secret, set_status, write_rotating_secret
 
 AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -69,6 +69,7 @@ def finish_oauth(code: str, state: str) -> None:
         raise DefiniteFailure("Google did not return a refresh token; remove the app's access in your Google account and connect again")
     granted = set(tok.get("scope", "").split())
     write_rotating_secret("GOOGLE_OAUTH_REFRESH_TOKEN", tok["refresh_token"])
+    write_rotating_secret("GOOGLE_OAUTH_CONNECTED_AT", str(int(time.time())))
     _token.update(access=tok["access_token"], exp=time.time() + int(tok.get("expires_in", 3600)) - 60)
     for key, scope in (("ga4", SCOPES[0]), ("gsc", SCOPES[1])):
         set_status(key, "connected" if scope in granted else "error", None if scope in granted else "scope not granted")
@@ -77,11 +78,39 @@ def finish_oauth(code: str, state: str) -> None:
 def access_token() -> str:
     if _token.get("access") and _token.get("exp", 0) > time.time():
         return _token["access"]
-    r = httpx.post(TOKEN_URL, data={
-        "grant_type": "refresh_token", "refresh_token": secret("GOOGLE_OAUTH_REFRESH_TOKEN"),
-        "client_id": secret("GOOGLE_OAUTH_CLIENT_ID"), "client_secret": secret("GOOGLE_OAUTH_CLIENT_SECRET")}, timeout=30)
+    try:
+        r = httpx.post(TOKEN_URL, data={
+            "grant_type": "refresh_token", "refresh_token": secret("GOOGLE_OAUTH_REFRESH_TOKEN"),
+            "client_id": secret("GOOGLE_OAUTH_CLIENT_ID"), "client_secret": secret("GOOGLE_OAUTH_CLIENT_SECRET")}, timeout=30)
+    except httpx.HTTPError as e:
+        raise DefiniteFailure(f"google refresh nije uspeo (mreža): {e}") from e
+    if r.status_code in (400, 401) and "invalid_grant" in r.text:
+        since = secret("GOOGLE_OAUTH_CONNECTED_AT")
+        days = (time.time() - int(since)) / 86400 if since and since.isdigit() else None
+        hint = (" Prijava je trajala oko 7 dana: Google OAuth ekran je verovatno u režimu 'Testing'. "
+                "U Google Cloud → OAuth consent screen klikni 'Publish app', pa poveži ponovo.") \
+            if days is not None and 6 <= days <= 8 else ""
+        for key in ("ga4", "gsc"):
+            connection_lost(key, "Googleom (Analytics / Search Console)", r.text[:150] + hint)
+        raise DefiniteFailure(f"google refresh {r.status_code}: veza istekla.{hint}")
     if r.status_code >= 400:
-        raise DefiniteFailure(f"google refresh {r.status_code}: {r.text[:200]}")
+        raise DefiniteFailure(f"google refresh {r.status_code}: privremena greška")
     tok = r.json()
     _token.update(access=tok["access_token"], exp=time.time() + int(tok.get("expires_in", 3600)) - 60)
+    if tok.get("refresh_token"):          # Google may hand out a new one; keep the newest
+        write_rotating_secret("GOOGLE_OAUTH_REFRESH_TOKEN", tok["refresh_token"])
     return _token["access"]
+
+
+def keep_alive() -> str:
+    from .base import integration
+    if not secret("GOOGLE_OAUTH_REFRESH_TOKEN") or secret("GOOGLE_SERVICE_ACCOUNT_JSON") or \
+            not any(integration(k)["mode"] == "live" for k in ("ga4", "gsc")):
+        return "skip"
+    _token.clear()
+    access_token()
+    for key in ("ga4", "gsc"):
+        db_status = integration(key).get("status")
+        if db_status == "error" and integration(key)["mode"] == "live":
+            set_status(key, "connected")
+    return "ok"

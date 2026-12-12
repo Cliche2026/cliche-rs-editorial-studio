@@ -1,5 +1,6 @@
 """Common adapter plumbing: integration mode, config, secrets, outcome classification."""
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 
 from .. import db
@@ -48,22 +49,52 @@ def is_live(key: str) -> bool:
     return i["mode"] == "live" and (not i["is_publishing"] or i["live_authorized_at"] is not None)
 
 
+def secrets_dir() -> Path:
+    return Path(get_settings().storage_dir).parent / "secrets"
+
+
 def secret(name: str) -> str | None:
-    """Env first; then a file in STUDIO_SECRETS_DIR (used for tokens that rotate, e.g. Canva refresh tokens)."""
-    v = get_settings().secret(name)
-    if v:
-        return v
-    d = Path(get_settings().storage_dir).parent / "secrets"
-    p = d / name
-    return p.read_text().strip() if p.exists() else None
+    """A rotating token saved by the Studio (file in the secrets volume) wins over the environment: an older copy
+    in .env must never replace a token that has already been rotated (that would end the connection). Then env."""
+    p = secrets_dir() / name
+    if p.exists():
+        v = p.read_text().strip()
+        if v:
+            return v
+    return get_settings().secret(name)
 
 
 def write_rotating_secret(name: str, value: str) -> None:
-    d = Path(get_settings().storage_dir).parent / "secrets"
+    """Atomic and durable: write a temp file, flush it to disk, then rename. A crash or a full disk mid-write can
+    never leave a half-written refresh token (a lost refresh token means reconnecting by hand)."""
+    d = secrets_dir()
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    p = d / name
-    p.write_text(value)
-    p.chmod(0o600)
+    tmp = d / f".{name}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, value.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, d / name)
+
+
+def connection_lost(key: str, label: str, detail: str) -> None:
+    """The saved sign-in no longer works (revoked or expired): mark it and tell the owner once, with what to do."""
+    was = db.val("select status from integrations where key = %s", [key])
+    set_status(key, "error", f"veza istekla: {detail}"[:300])
+    if was != "error":
+        notify_owner(f"Veza sa {label} je prekinuta",
+                     f"{label} više ne prihvata sačuvanu prijavu ({detail[:120]}). "
+                     "Podešavanja → Integracije → poveži ponovo.", "error", "/settings")
+
+
+def notify_owner(title: str, body: str, level: str, link: str | None) -> None:
+    from . import notify
+    try:
+        notify.send(title, body, level, link)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def missing_secrets(key: str) -> list[str]:

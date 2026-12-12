@@ -29,7 +29,7 @@ def test_every_rotating_secret_name_is_written_through_the_helper():
     written = set(re.findall(r'write_rotating_secret\("([A-Z_]+)"', src))
     assert {"CANVA_REFRESH_TOKEN", "GOOGLE_OAUTH_REFRESH_TOKEN"} <= written
     # no other place writes token files directly
-    assert src.count("p.write_text(value)") == 1
+    assert src.count("os.replace(tmp, d / name)") == 1 and "p.write_text(value)" not in src
 
 
 def test_keys_live_in_env_file_that_updates_never_touch():
