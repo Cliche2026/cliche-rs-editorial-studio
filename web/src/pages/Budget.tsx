@@ -47,7 +47,7 @@ export default function Budget() {
             <button className="btn btn-primary btn-sm" disabled={!form} onClick={() => x.run(async () => { await put("/api/budget/settings", f); setForm(null); qc.invalidateQueries(); })}>Sačuvaj</button></div>}
         </Card>
         <Card title="Obim proizvodnje">
-          <div className="grid grid-cols-2 gap-3">{[["articles_per_day", "Tekstova dnevno"], ["topics_per_scan", "Tema po skeniranju"], ["ig_posts_per_day", "IG objava dnevno"], ["stories_per_day", "Stories dnevno"], ["fb_posts_per_day", "FB objava dnevno"], ["ai_images_per_day", "AI slika dnevno"]].map(([k, l]) =>
+          <div className="grid grid-cols-2 gap-3">{[["articles_per_day", "Tekstova dnevno"], ["topics_per_scan", "Tema po skeniranju"], ["ig_posts_per_day", "IG objava dnevno"], ["stories_per_day", "Stories dnevno"], ["fb_posts_per_day", "FB objava dnevno"]].map(([k, l]) =>
             <div key={k}><label className="label">{l}</label><input className="input" type="number" min={0} value={p[k]} disabled={u.role !== "owner"} onChange={e => setProd({ ...p, [k]: Number(e.target.value) })} /></div>)}</div>
           {u.role === "owner" && <button className="btn btn-primary btn-sm mt-3" disabled={!prod} onClick={() => x.run(async () => { await put("/api/settings/production", { value: p }); setProd(null); qc.invalidateQueries(); })}>Sačuvaj</button>}
         </Card>

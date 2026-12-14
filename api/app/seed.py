@@ -33,7 +33,7 @@ SECTIONS = [
 # key, number, name_sr, name_en, role_sr, provider, model, temperature, max_tokens, budget eur, daily limit, status, commercial, schedule
 AGENTS = [
     ("editor_in_chief", 1, "Glavni urednik", "Editor-in-Chief", "Vodi tim, pravi planove i dodeljuje zadatke",
-     "openai", "gpt-6.1-terra", 0.5, 6000, 2.5, 6, "enabled", False,
+     "openai", "gpt-6.1-terra", 0.5, 6000, 2.5, 6, "disabled", False,
      [{"cron": "15 7 * * *", "task": "daily_plan", "label": "Dnevni plan"},
       {"cron": "0 20 * * *", "task": "daily_review", "label": "Večernji pregled"}]),
     ("trend_intelligence", 2, "Trendovi i tržišni uvid", "Trend & Market Intelligence",
@@ -99,10 +99,9 @@ SETTINGS = {
     "publishing_paused": False,
     "paused_channels": [],
     "agents_paused": False,
-    "editors_can_approve": False,
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
-                   "fb_posts_per_day": 2, "ai_images_per_day": 2, "horoscope_daily": True},
+                   "fb_posts_per_day": 2, "horoscope_daily": True},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
                "fixed_monthly": [{"name": "VPS (n8n + API)", "eur": 7.0}, {"name": "Off-site backup", "eur": 0.5}],
                "batch_where_possible": True},

@@ -16,7 +16,7 @@ from .config import get_settings
 # Client Owner = editorial authority. Technical Administrator = system configuration.
 # The two are deliberately separated: an admin cannot approve or publish content.
 PERMISSIONS: dict[str, set[str]] = {
-    "owner": {"read", "edit_content", "approve", "schedule", "publish_control", "budget", "agents", "agents_run",
+    "owner": {"read", "edit_content", "pick_topics", "approve", "schedule", "publish_control", "budget", "agents", "agents_run",
               "kb", "sources", "settings", "users", "integrations_view", "go_live", "feedback"},
     "admin": {"read", "agents", "agents_run", "kb", "sources", "settings", "integrations", "integrations_view",
               "users", "feedback"},
@@ -93,11 +93,8 @@ def current_user(authorization: str = Header(default="")) -> dict:
 
 def require(perm: str) -> Callable:
     def dep(user: dict = Depends(current_user)) -> dict:
+        # Owner 2026-12-14: only the owner picks topics and approves. Nobody else, no setting changes that.
         if perm not in PERMISSIONS[user["role"]]:
-            if perm == "approve" and user["role"] == "editor" and db.setting("editors_can_approve", False):
-                if get_settings().require_owner_2fa and not user["totp_enabled"]:  # approving always needs 2FA
-                    raise HTTPException(403, "editor_2fa_required")
-                return user
             raise HTTPException(403, f"permission_required:{perm}")
         if perm in ("approve", "go_live", "budget") and user["role"] == "owner" \
                 and get_settings().require_owner_2fa and not user["totp_enabled"]:
