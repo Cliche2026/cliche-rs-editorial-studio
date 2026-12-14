@@ -97,7 +97,9 @@ SETTINGS = {
     "agents_paused": False,
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
-                   "fb_posts_per_day": 2, "horoscope_daily": True},
+                   "fb_posts_per_day": 2, "horoscope_daily": True,
+                   # owner 2026-12-14: 3–4 photos per text; AI makes what brand and free photos don't cover
+                   "ai_model_featured": "gpt-image-2.6-sunburst", "ai_model_inline": "gpt-image-2.6-flare"},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
                "fixed_monthly": [{"name": "VPS (n8n + API)", "eur": 7.0}, {"name": "Off-site backup", "eur": 0.5}],
                "batch_where_possible": True},
@@ -204,6 +206,7 @@ PRICES = [
 # the active version; the previous version stays in the history for rollback (Agenti → Verzije).
 AGENT_UPGRADES = [
     ("designer", "Slike u tekstu (1–3): brend/mesto → Pixabay/Pexels → AI, pregled slika pre izbora — 2026-12-12"),
+    ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
 ]
 
 

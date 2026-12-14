@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
@@ -33,8 +34,15 @@ MAX_PIXELS = 60_000_000
 MAX_PAGES = 6
 MAX_CANDIDATES = 14
 MAX_INLINE = 3
+PER_PAGE = 6             # photos taken from one page (share image, structured data, the largest photos)
+FOLLOW_PER_PAGE = 2      # press / lookbook / campaign pages followed from one brand page, same site only
 INSTAGRAM_POST = re.compile(r"https?://(?:www\.)?instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:p|reel)/([A-Za-z0-9_-]{5,40})")
 SKIP_IMG = re.compile(r"logo|icon|sprite|avatar|favicon|placeholder|blank|pixel|badge|banner-ad|/ads?/", re.I)
+# owner 2026-12-14: a brand's home page rarely carries its best photos; its press room, lookbook and campaign pages do
+PRESS_PATH = re.compile(r"/(?:[a-z]{2}(?:[-_][a-z]{2})?/)?(?:press|presse|media|newsroom|news-room|lookbook|look-book|"
+                        r"campaigns?|kampanj\w*|kolekcij\w*|collections?|editorial|gallery|galerij\w*|stampa|štampa)(?:[/?#-]|$)",
+                        re.I)
+SKIP_LINK = re.compile(r"\.(?:pdf|zip|docx?|xlsx?|pptx?|mp4|mov)(?:$|\?)|mailto:|tel:|/login|/account|/cart|/checkout", re.I)
 
 
 class ImageRejected(Exception):
@@ -62,14 +70,47 @@ def _get(url: str, accept: str, limit: int, max_redirects: int = 5) -> tuple[byt
 
 
 # ------------------------------------------------------------------ page parsing
+def _largest(srcset: str, src: str = "", width: int = 0) -> tuple[str, int]:
+    """The widest entry of a srcset ("a.jpg 800w, b.jpg 1600w"), or the plain src."""
+    for part in (srcset or "").split(","):
+        bits = part.strip().split()
+        if len(bits) == 2 and bits[1].endswith("w") and bits[1][:-1].isdigit() and int(bits[1][:-1]) >= width:
+            width, src = int(bits[1][:-1]), bits[0]
+    return src, width
+
+
+def _ld_images(node, out: list[str], depth: int = 0, is_image: bool = False) -> None:
+    """Image URLs in schema.org structured data (Product, ImageObject, Article, CreativeWork…): shops and press rooms
+    put their large product and campaign photos there, often when the visible page loads them with JavaScript.
+    Logos (of the brand, publisher, author) are skipped."""
+    if depth > 6 or len(out) >= 12:
+        return
+    if isinstance(node, str):
+        if is_image and node.strip():
+            out.append(node.strip())
+    elif isinstance(node, list):
+        for x in node:
+            _ld_images(x, out, depth + 1, is_image)
+    elif isinstance(node, dict):
+        image_object = node.get("@type") == "ImageObject"
+        for k, v in node.items():
+            if k in ("image", "images", "contentUrl") or (k == "url" and (is_image or image_object)):
+                _ld_images(v, out, depth + 1, True)
+            elif isinstance(v, (dict, list)) and k not in ("logo", "brand", "author", "publisher", "review", "aggregateRating"):
+                _ld_images(v, out, depth + 1)
+
+
 class _PageParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.meta: dict[str, str] = {}
         self.imgs: list[dict] = []
         self.links: list[str] = []
+        self.ld_images: list[str] = []
         self.title = ""
         self._in_title = False
+        self._in_ld = False
+        self._ld = ""
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -77,16 +118,21 @@ class _PageParser(HTMLParser):
             k = (a.get("property") or a.get("name") or "").lower()
             if k in ("og:image", "og:image:secure_url", "twitter:image", "og:site_name", "og:title", "og:image:alt") and a.get("content"):
                 self.meta.setdefault(k, a["content"].strip())
+        elif tag == "link" and "image_src" in a.get("rel", "").lower() and a.get("href"):
+            self.meta.setdefault("image_src", a["href"].strip())
         elif tag == "img" and len(self.imgs) < 80:
             src = a.get("src") or a.get("data-src") or a.get("data-lazy-src") or ""
-            best_w = int(a["width"]) if a.get("width", "").isdigit() else 0
-            srcset = a.get("srcset") or a.get("data-srcset") or ""
-            for part in srcset.split(","):
-                bits = part.strip().split()
-                if len(bits) == 2 and bits[1].endswith("w") and bits[1][:-1].isdigit() and int(bits[1][:-1]) >= best_w:
-                    best_w, src = int(bits[1][:-1]), bits[0]
+            src, best_w = _largest(a.get("srcset") or a.get("data-srcset") or "", src,
+                                   int(a["width"]) if a.get("width", "").isdigit() else 0)
             if src and not src.startswith("data:"):
                 self.imgs.append({"src": src, "width": best_w, "alt": a.get("alt", "")[:200]})
+        elif tag == "source" and len(self.imgs) < 80 and not a.get("type", "image/").startswith(("video", "audio")):
+            # <picture><source srcset="… 2000w"> carries the large versions on most fashion sites
+            src, best_w = _largest(a.get("srcset") or a.get("data-srcset") or "")
+            if src and not src.startswith("data:"):
+                self.imgs.append({"src": src, "width": best_w, "alt": ""})
+        elif tag == "script" and "ld+json" in a.get("type", "").lower():
+            self._in_ld, self._ld = True, ""
         elif tag == "a" and a.get("href"):
             self.links.append(a["href"])
         elif tag == "title":
@@ -95,20 +141,53 @@ class _PageParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "title":
             self._in_title = False
+        elif tag == "script" and self._in_ld:
+            self._in_ld = False
+            try:
+                _ld_images(json.loads(self._ld), self.ld_images)
+            except ValueError:
+                pass
 
     def handle_data(self, data: str) -> None:
         if self._in_title and len(self.title) < 200:
             self.title += data.strip()
+        if self._in_ld and len(self._ld) < 200_000:
+            self._ld += data
 
 
-def page_candidates(page_url: str, *, brand: bool = False) -> list[dict]:
-    """Images worth considering on one page: its share image (og:image, usually a campaign/press photo),
-    large photos in the page, and Instagram post links (embedded, never downloaded)."""
+def _site(host: str) -> str:
+    """press.brend.com and www.brend.com are the same site (last two labels)."""
+    return ".".join(_base_host(host).split(".")[-2:])
+
+
+def press_links(links: list[str], page_url: str, limit: int = FOLLOW_PER_PAGE) -> list[str]:
+    """Press room, lookbook, campaign and collection pages linked from a brand page, on the brand's own site only."""
+    site = _site(urlsplit(page_url).hostname or "")
+    out: list[str] = []
+    for href in links:
+        u = urljoin(page_url, href.strip()).split("#")[0]
+        parts = urlsplit(u)
+        if (parts.scheme not in ("http", "https") or _site(parts.hostname or "") != site or SKIP_LINK.search(u)
+                or not PRESS_PATH.search(parts.path + ("?" + parts.query if parts.query else ""))
+                or u.rstrip("/") == page_url.rstrip("/") or u in out):
+            continue
+        out.append(u)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def page_candidates(page_url: str, *, brand: bool = False, follow: list[str] | None = None) -> list[dict]:
+    """Images worth considering on one page: its share image (og:image, usually a campaign/press photo), the photos in its
+    structured data, large photos in the page, and Instagram post links (embedded, never downloaded).
+    follow (optional list) receives the brand's press/lookbook/campaign pages linked from this page."""
     body, ctype, final = _get(page_url, "text/html,application/xhtml+xml", MAX_PAGE_BYTES)
     if "html" not in ctype.lower():
         return []
     p = _PageParser()
     p.feed(body.decode("utf-8", "replace"))
+    if follow is not None:
+        follow += press_links(p.links, final)
     host = (urlsplit(final).hostname or "").removeprefix("www.")
     publisher = p.meta.get("og:site_name") or host
     base = {"page_url": final, "host": host, "publisher": publisher[:80], "page_title": (p.meta.get("og:title") or p.title)[:160],
@@ -123,15 +202,20 @@ def page_candidates(page_url: str, *, brand: bool = False) -> list[dict]:
         seen.add(url)
         out.append({**base, "kind": kind, "image_url": url, "alt": alt, "width": width})
 
-    for k in ("og:image:secure_url", "og:image", "twitter:image"):
+    for k in ("og:image:secure_url", "og:image", "twitter:image", "image_src"):
         if p.meta.get(k):
             add("image", p.meta[k], p.meta.get("og:image:alt", ""))
             break
+    for src in p.ld_images:   # width unknown here: download_image() still refuses anything under MIN_WIDTH
+        if len(out) >= PER_PAGE // 2:
+            break
+        if not SKIP_IMG.search(src):
+            add("image", src)
     for im in sorted(p.imgs, key=lambda x: -x["width"]):
+        if len(out) >= PER_PAGE:
+            break
         if im["width"] >= MIN_WIDTH and not SKIP_IMG.search(im["src"]):
             add("image", im["src"], im["alt"], im["width"])
-        if len(out) >= 4:
-            break
     for href in p.links:
         m = INSTAGRAM_POST.match(href)
         if m:
@@ -174,25 +258,32 @@ def is_media(url: str, extra: set[str] | None = None) -> bool:
 
 
 def gather_candidates(brand_urls: list[str], *, exclude_hosts: set[str] | None = None) -> tuple[list[dict], list[str]]:
-    """Photos from the official pages of the brand/place (ids b1, b2…) and problems. Pages of media sites, agencies and
-    platforms are refused, and so are photos hosted there. Never raises: a page that can't be read is skipped."""
+    """Photos from the official pages of the brand/place (ids b1, b2…) and problems. The pages the Designer named are read
+    first, then the press/lookbook/campaign pages they link to on the same site (MAX_PAGES in all). Pages of media sites,
+    agencies and platforms are refused, and so are photos hosted there. Never raises: a page that can't be read is skipped."""
     cands: list[dict] = []
     problems: list[str] = []
     seen_pages: set[str] = set()
     hosts = media_hosts() | (exclude_hosts or set())
-    for url in brand_urls[:3]:
+    queue = [(u, True) for u in brand_urls[:4]]   # (url, named by the Designer); followed press pages are added after them
+    while queue:
+        url, named = queue.pop(0)
         if len(seen_pages) >= MAX_PAGES or len(cands) >= MAX_CANDIDATES:
             break
         if not isinstance(url, str) or not url.startswith(("https://", "http://")) or url in seen_pages:
             continue
         if "instagram.com" in url or is_media(url, hosts):
-            problems.append(f"{urlsplit(url).hostname}: medijski sajt ili platforma, slike se odatle ne preuzimaju")
+            if named:
+                problems.append(f"{urlsplit(url).hostname}: medijski sajt ili platforma, slike se odatle ne preuzimaju")
             continue
         seen_pages.add(url)
+        follow: list[str] | None = [] if named else None
         try:
-            cands += [c for c in page_candidates(url, brand=True) if c["kind"] == "instagram" or not is_media(c["image_url"], hosts)]
+            cands += [c for c in page_candidates(url, brand=True, follow=follow)
+                      if c["kind"] == "instagram" or not is_media(c["image_url"], hosts)]
         except Exception as e:  # noqa: BLE001 - research is best effort
             problems.append(f"{urlsplit(url).hostname}: {str(e)[:120]}")
+        queue += [(u, False) for u in (follow or []) if u not in seen_pages]
     uniq, seen = [], set()
     for c in cands:
         if c["image_url"] not in seen:
@@ -334,6 +425,41 @@ def license_for(c: dict) -> str:
                 f"Potpis fotografa se objavljuje uz sliku.")
     return (f"Tuđa fotografija — zvanična stranica brenda/mesta {c.get('page_url')}. "
             f"Objavljuje se samo sa potpisom izvora; vlasnik proverava pre odobravanja.")
+
+
+# ------------------------------------------------------------------ AI photos: Cliché house style (owner 2026-12-14)
+# The Designer writes what is in the picture; the look is fixed here, so every AI photo on cliche.rs reads as one
+# magazine whatever model wrote the prompt. Palettes match services/renderer.PALETTES.
+PALETTE_LOOK = {
+    "ivory": "soft diffused daylight, warm ivory, cream and off-white tones, gentle shadows, airy and calm",
+    "noir": "low-key light, deep blacks and rich shadows, one warm highlight, cinematic contrast, night-time elegance",
+    "champagne": "golden-hour warmth, champagne, sand and soft gold tones, a subtle glow",
+    "blush": "soft rosy light, blush pink, nude and dusty-rose tones, delicate and romantic",
+    "sage": "fresh natural light, sage green, linen and stone tones, organic textures, botanical calm",
+}
+STYLE_LOOK = {
+    "editorial_photo": ("high-end fashion and lifestyle magazine editorial photograph, medium-format camera, 85mm lens, "
+                        "shallow depth of field, natural skin texture, refined styling, considered composition"),
+    "still_life": ("luxury still-life photograph on a styled set, sculpted soft light, precise reflections, "
+                   "tactile materials, clean background with depth"),
+    "illustration": "refined editorial illustration for a fashion magazine, restrained palette, gouache and fine line",
+    "graphic": "minimal editorial graphic composition, geometric shapes, paper and fabric textures, generous negative space",
+}
+HOUSE_RULES = ("Professional magazine-quality image for Cliché, a Belgrade fashion and lifestyle magazine; subtle film grain, "
+               "true-to-life colour grading, nothing cluttered or kitsch. Absolutely no text, letters, numbers, captions, "
+               "watermarks, logos or brand marks anywhere in the image. Any people are fictional models, never a recognisable "
+               "real person or celebrity; no recognisable branded products. Natural anatomy and hands.")
+ROLE_LOOK = {   # featured: the web card shows it in a near-square panel and social cards crop it again
+    "featured": "Square composition, main subject centred and well clear of the edges.",
+    "inline": "Landscape composition for an article column, one clear subject, calm background.",
+}
+
+
+def ai_prompt(prompt: str, *, palette: str | None = None, style: str | None = None, role: str = "inline") -> str:
+    """The Designer's scene description plus the Cliché look for its palette and style."""
+    scene = re.sub(r"\s+", " ", (prompt or "").strip()).rstrip(".")[:1200] or "A quiet, elegant lifestyle scene"
+    look = [STYLE_LOOK.get(style or "", STYLE_LOOK["editorial_photo"]), PALETTE_LOOK.get(palette or "", PALETTE_LOOK["ivory"])]
+    return f"{scene}. Look: {'; '.join(look)}. {ROLE_LOOK.get(role, ROLE_LOOK['inline'])} {HOUSE_RULES}"
 
 
 # ------------------------------------------------------------------ placing images in the text

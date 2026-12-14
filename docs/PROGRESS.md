@@ -114,6 +114,25 @@ uploaded to WordPress), credit "Foto: <author> / Pixabay" with link, largeImageU
 - WordPress: each photo uploaded to media, placed at the end of its section (`images.compose`, same as the preview),
   `<figcaption>` caption + linked source. Featured 1600×900. Missing photos → `articles.meta.visual_note`.
 
+## Professional photos, 3–4 per text (2026-12-14, migration 018)
+Owner: every text gets 3–4 photos (featured + 2–3 in the text; fashion/beauty 3 in the text), professional quality; the
+Designer makes a photo itself when no fitting brand or free photo is found.
+- No daily AI cap (removed in migration 017); only a blocked monthly budget stops AI. At the economy level AI images
+  are always low quality. A text with fewer than 3 photos gets `meta.visual_note` for the owner.
+- At least 2 photos in the text: if the Designer plans fewer, `_missing_bodies` adds AI photos for sections without one.
+- Models: GPT Image 2.6 — featured `gpt-image-2.6-sunburst` (1024×1024: the card shows a near-square panel), text
+  `gpt-image-2.6-flare` (1536×1024). `production.ai_model_featured` / `ai_model_inline` (gpt-image-* only). gpt-image-2
+  is deprecated (shutdown 2027-02-10). `model_prices` rows `<model>` (token prices) and `<model>:low|medium|high`
+  (reservation ESTIMATES 0.02 / 0.08 / 0.25 USD); recorded cost from the usage tokens. A retryable error is retried once.
+- House style (`images.ai_prompt`): the Designer writes the scene (English, 40–80 words); code adds the look of the
+  palette (`PALETTE_LOOK`) and `visual_style` (editorial_photo, still_life, illustration, graphic), framing per role and
+  the rules (no text/logos/brands, no real people). Schema: `featured_photo.image_prompt|visual_style`,
+  `body_images[].visual_style`, `brand_pages` up to 4. No minItems (horoscopes share the schema).
+- Brand pages: structured data (JSON-LD Product/ImageObject images, logos skipped), `<picture><source srcset>`,
+  `link rel=image_src`, up to 6 photos a page; press/newsroom/lookbook/campaign/collection pages linked from a named page
+  are followed on the same site (`press_links`, 2 per page, MAX_PAGES 6).
+- Designer instructions upgraded once on existing servers (AGENT_UPGRADES, note "Profesionalne slike …").
+
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,
 n8n import + publish of WF00–WF05, timers firing (WF00, WF02 ran on schedule), WF10 full day via n8n (8 signed calls OK), nightly backup OK.

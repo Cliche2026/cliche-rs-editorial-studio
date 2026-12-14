@@ -97,6 +97,9 @@ QC = {
     "required": ["scores", "issues", "risk_level", "recommendation", "summary"],
 }
 
+# how an AI photo is made (services/images.STYLE_LOOK); the palette sets its light and colours
+VISUAL_STYLE = {"type": "string", "enum": ["editorial_photo", "still_life", "illustration", "graphic"]}
+
 DESIGN = {
     "type": "object",
     "properties": {
@@ -107,16 +110,20 @@ DESIGN = {
                             "properties": {"title": S, "text": S}, "required": ["title"]}},
         "story_frames": {"type": "array", "items": {"type": "object",
                          "properties": {"title": S, "text": S}, "required": ["title"]}},
-        # photo inside the featured card. Owner's order: brand (official pages of the brand/place), stock (Pixabay/Pexels), ai
+        # photo inside the featured card. Owner's order: brand (official pages of the brand/place), stock (Pixabay/Pexels), ai.
+        # image_prompt here (or the top-level one) is always written: it is the AI fallback when nothing fitting is found
         "featured_photo": {"type": "object", "properties": {
-            "source": {"type": "string", "enum": ["brand", "stock", "ai", "none"]}, "stock_query": S}, "required": ["source"]},
-        # official pages of the brand / place the text is about (home, press/newsroom, collection page); never media sites
-        "brand_pages": {"type": "array", "items": S, "maxItems": 3},
-        # 1–3 photos in the text; each closes the section whose heading it names
+            "source": {"type": "string", "enum": ["brand", "stock", "ai", "none"]}, "stock_query": S,
+            "image_prompt": S, "visual_style": VISUAL_STYLE}, "required": ["source"]},
+        # official pages of the brand / place the text is about (home, press/newsroom, lookbook); never media sites.
+        # Press, lookbook and campaign pages linked from them on the same site are read too.
+        "brand_pages": {"type": "array", "items": S, "maxItems": 4},
+        # owner 2026-12-14: 2–3 photos in the text (3–4 with the featured one); each closes the section whose heading it names.
+        # No minItems: the same schema serves horoscopes, which have no photos in the text; design() adds missing ones.
         "body_images": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {
             "after_heading": S,
             "source": {"type": "string", "enum": ["brand", "stock", "instagram", "ai"]},
-            "stock_query": S, "image_prompt": S, "alt_text": S, "caption": S},
+            "stock_query": S, "image_prompt": S, "visual_style": VISUAL_STYLE, "alt_text": S, "caption": S},
             "required": ["after_heading", "source", "alt_text"]}},
     },
     "required": ["overlay_title", "kicker", "alt_text", "palette", "use_ai_image", "body_images"],

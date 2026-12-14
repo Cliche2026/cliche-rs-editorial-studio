@@ -195,10 +195,11 @@ def _design(ctx: dict) -> dict:
     return {"overlay_title": _cut(title, 60), "kicker": (a.get("category") or "CLICHÉ").upper(),
             "alt_text": f"Ilustracija uz tekst: {title}", "mood": "elegantno, mirno", "palette": pal,
             "image_prompt": f"Editorial magazine photograph, soft natural light, ivory and champagne tones, theme: {title}",
-            "use_ai_image": False, "carousel_slides": slides,
-            "featured_photo": {"source": "ai"}, "brand_pages": [],
+            "use_ai_image": True, "carousel_slides": slides,
+            "featured_photo": {"source": "ai", "visual_style": "editorial_photo",
+                               "image_prompt": f"Editorial magazine photograph, theme: {title}"}, "brand_pages": [],
             "body_images": [{"after_heading": b[3:].strip(), "source": "ai", "stock_query": b[3:].strip(),
-                             "image_prompt": f"Editorial photograph illustrating: {b[3:].strip()}",
+                             "image_prompt": f"Editorial photograph illustrating: {b[3:].strip()}", "visual_style": "still_life",
                              "alt_text": f"Ilustracija: {b[3:].strip()}", "caption": ""}
                             for n, b in enumerate(body[:3 if fashion else 2])],
             "story_frames": [{"title": title[:50], "text": a.get("subtitle", "")[:80]}, {"title": "Pročitaj na cliche.rs", "text": ""}]}
