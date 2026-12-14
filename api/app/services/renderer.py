@@ -158,6 +158,9 @@ def render(template: dict, content: dict, photo: bytes | None = None, report: di
         ly = H - m - lf.size if not ia or ia[3] < 0.95 else m
         if ia and ia[0] == 0 and ia[2] < 1:  # web layout: logo on the text side
             lx, ly = x0, H - m - lf.size
+        if L.get("logo_at"):  # fixed place (TikTok: inside the area the app's own buttons and caption leave free)
+            ly = int(L["logo_at"][1] * H)
+            lx = (L["logo_at"][0] * W - d.textlength(logo, font=lf) / 2) if center else int(L["logo_at"][0] * W)
         d.text((lx, ly), logo, font=lf, fill=_hex(pal["fg"]))
     if L.get("page_numbers") and content.get("total"):
         pf = font("sans", int(H * 0.022))

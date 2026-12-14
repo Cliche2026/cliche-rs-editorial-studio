@@ -55,7 +55,7 @@ AGENTS = [
     ("web_publisher", 7, "Objavljivanje na sajt", "WordPress Publishing", "Objavljuje samo odobren sadržaj",
      "none", "none", 0, 0, 0, 50, "enabled", False,
      [{"cron": "*/5 * * * *", "task": "publish_due", "label": "Objava zakazanog"}]),
-    ("social_media", 8, "Menadžer društvenih mreža", "Social Media Manager", "Objave za Instagram i Facebook",
+    ("social_media", 8, "Menadžer društvenih mreža", "Social Media Manager", "Objave za Instagram, Facebook i TikTok",
      "openai", "gpt-6.1-terra", 0.8, 4000, 1.5, 10, "enabled", False, []),
     ("growth_analytics", 9, "Rast i analitika", "Growth & Analytics", "Analiza rezultata i preporuke",
      "openai", "gpt-6-luna", 0.3, 4000, 1.0, 4, "enabled", False,
@@ -78,8 +78,14 @@ INTEGRATIONS = [
       "yoast_fields_via": "cliche-studio-helper plugin (needs authorisation)"}),
     ("meta", "Meta — Instagram i Facebook", True, ["META_PAGE_TOKEN"],
      {"graph_version": "v24.0", "page_id": None, "ig_user_id": None}),
+    # TikTok Content Posting API (photo posts). Unaudited apps may post only privately; "MEDIA_UPLOAD" sends the post to
+    # the Cliché account's TikTok inbox, where the owner adds a sound and posts it in the app; "DIRECT_POST" posts at once.
+    ("tiktok", "TikTok — objave (Content Posting API)", True,
+     ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REFRESH_TOKEN"],
+     {"post_mode": "MEDIA_UPLOAD", "privacy_level": "PUBLIC_TO_EVERYONE",
+      "auto_add_music": True, "username": None}),
     ("canva", "Canva Connect API", False, ["CANVA_CLIENT_ID", "CANVA_CLIENT_SECRET", "CANVA_REFRESH_TOKEN"],
-     {"brand_kit": None, "use_for_formats": ["ig_post", "ig_carousel", "ig_story", "fb_post", "horoscope_ig"]}),
+     {"brand_kit": None, "use_for_formats": ["ig_post", "ig_carousel", "ig_story", "fb_post", "horoscope_ig", "tiktok_photo"]}),
     ("ga4", "Google Analytics 4 (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"property_id": None}),
     ("gsc", "Google Search Console (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"site_url": "sc-domain:cliche.rs"}),
     ("wp_archive", "cliche.rs arhiva (javni REST, čitanje)", False, [], {"base_url": "https://cliche.rs", "per_page": 100}),
@@ -98,7 +104,7 @@ SETTINGS = {
     "editors_can_approve": False,
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
-                   "fb_posts_per_day": 2, "ai_images_per_day": 2, "horoscope_daily": True},
+                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "ai_images_per_day": 2, "horoscope_daily": True},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
                "fixed_monthly": [{"name": "VPS (n8n + API)", "eur": 7.0}, {"name": "Off-site backup", "eur": 0.5}],
                "batch_where_possible": True},
@@ -155,6 +161,10 @@ def _layout(kind: str) -> dict:
     if kind == "ig_story":
         return {**base, "image_area": [0, 0, 1, 0.55], "text_area": [0.1, 0.6, 0.9, 0.9], "kicker_size": 0.022,
                 "title_size": 0.05, "body_size": 0.03, "align": "center", "swipe_hint": "Pročitaj na cliche.rs"}
+    if kind == "tiktok_photo":
+        # TikTok covers the bottom ~20 % (caption, sound) and the right edge (buttons): text and logo stay clear of both
+        return {**base, "image_area": [0, 0, 1, 0.5], "text_area": [0.09, 0.535, 0.83, 0.775], "kicker_size": 0.02,
+                "title_size": 0.04, "body_size": 0.026, "align": "center", "logo_at": [0.46, 0.785]}
     if kind == "horoscope_ig":
         return {**base, "image_area": None, "text_area": [0.1, 0.18, 0.9, 0.9], "kicker_size": 0.03,
                 "title_size": 0.08, "body_size": 0.034, "align": "center", "zodiac_glyph": True}
@@ -170,9 +180,12 @@ TEMPLATES = [
     ("horoscope_ig", "Horoskop — Instagram kartica", "horoscope_ig", 1080, 1350),
     ("horoscope_story", "Horoskop — Story", "ig_story", 1080, 1920),
     ("sponsored_ig", "Sponzorisani sadržaj — Instagram", "sponsored_ig", 1080, 1350),
+    ("tiktok_photo", "TikTok foto slajd 9:16", "tiktok_photo", 1080, 1920),
 ]
 
 # Canva brand templates made in the owner's Canva account (folder "Cliché Studio šabloni") on 2026-12-11.
+# Formats still drawn by the internal renderer until their Canva brand template is made and approved by the owner.
+CANVA_PENDING = {"tiktok_photo"}
 # Data fields: KICKER, TITLE, IMAGE on all; BODY also on ig_carousel, ig_story, horoscope_ig, horoscope_story.
 # Used only when the Canva integration is live; otherwise the internal renderer draws the same layouts.
 CANVA_BRAND_TEMPLATES = {
@@ -205,6 +218,7 @@ PRICES = [
 # the active version; the previous version stays in the history for rollback (Agenti → Verzije).
 AGENT_UPGRADES = [
     ("designer", "Slike u tekstu (1–3): brend/mesto → Pixabay/Pexels → AI, pregled slika pre izbora — 2026-12-12"),
+    ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
 ]
 
 

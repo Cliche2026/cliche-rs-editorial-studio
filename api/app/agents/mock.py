@@ -214,6 +214,11 @@ def _social(ctx: dict) -> dict:
                                               {"title": "Kako da ga usvojite", "text": ""}, {"title": "Ceo tekst na cliche.rs", "text": ""}]},
             "instagram_story": {"frames": [{"title": title[:50], "text": "Novo na Cliché"}, {"title": "Pročitaj više", "text": ""}]},
             "facebook": {"text": f"{T}{title}. {a.get('subtitle', '')} Pročitajte ceo tekst na cliche.rs."},
+            "tiktok": {"title": _cut(title, 80), "caption": f"{T}{title} — tri stvari koje treba da znate. Ceo tekst je na cliche.rs (link u profilu).",
+                       "hashtags": ["cliche", "beograd", "fyp", (a.get("category") or "trend").lower().replace(" ", "").replace("'", "")],
+                       "slides": [{"title": _cut(title, 60), "text": ""}, {"title": "Prvo", "text": "Šta se promenilo"},
+                                  {"title": "Drugo", "text": "Kako da probate"}, {"title": "Ceo tekst na cliche.rs", "text": "Link je u profilu"}],
+                       "video_concept": T + "Ruke, proizvod i tekst na ekranu: tri brza kadra po 3 sekunde, trend zvuk."},
             "reel_concept": T + "Brzi pregled tri ključna saveta iz teksta, 15 sekundi."}
 
 

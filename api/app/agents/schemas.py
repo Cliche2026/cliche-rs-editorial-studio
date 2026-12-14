@@ -135,6 +135,12 @@ SOCIAL = {
             "frames": {"type": "array", "items": {"type": "object", "properties": {"title": S, "text": S}, "required": ["title"]}}},
             "required": ["frames"]},
         "facebook": {"type": "object", "properties": {"text": S}, "required": ["text"]},
+        # TikTok photo post: 3–6 vertical 9:16 slides + description; video_concept is only an idea (never posted)
+        "tiktok": {"type": "object", "properties": {
+            "title": S, "caption": S, "hashtags": STR_ARR,
+            "slides": {"type": "array", "items": {"type": "object", "properties": {"title": S, "text": S}, "required": ["title"]}},
+            "video_concept": S},
+            "required": ["caption", "hashtags", "slides"]},
         "reel_concept": S,
     },
     "required": ["instagram_feed", "instagram_story", "facebook"],
