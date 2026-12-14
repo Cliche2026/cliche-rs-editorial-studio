@@ -10,6 +10,7 @@
 #   bash deploy/studio.sh secure             once: own database users (no superuser) and n8n without access to keys
 #   bash deploy/studio.sh reset-content      empty test articles/topics/visuals/approvals (asks to type OBRIŠI)
 #   bash deploy/studio.sh status | connections | logs | errors | backup | n8n-reload
+#   bash deploy/studio.sh poreklo [dana]    ko je pokrenuo svaki paket u Odobravanju (samo čita)
 # Everything starts in TEST mode: no AI calls, nothing is published. Live mode is switched on by the owner in the Studio.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -229,6 +230,8 @@ for r in db.all(\"select created_at, title, body from notifications where level 
 for r in db.all(\"select status, last_error from tasks where last_error is not null and status <> 'done' order by updated_at desc limit 5\"):
     print('zadatak', r['status'], '|', r['last_error'])
 " ;;
+poreklo)
+  "${DC[@]}" exec -T api python -m app.origin_report "${2:-4}" ;;
 reset-content)
   # needs the database owner (TRUNCATE): a one-off container with the owner login, not the running API
   "${DC[@]}" run --rm migrate python -m app.reset_content ;;

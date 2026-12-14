@@ -22,6 +22,8 @@ def database():
     db.reset_pool()
     migrate(os.environ["DATABASE_URL"])
     seed("owner@test.rs", "Lozinka-123", "Vlasnik")
+    # the Editor-in-Chief is switched off on the server (owner 14.12., migration 017); her plan code is still tested
+    db.exec("update agents set status = 'enabled' where key = 'editor_in_chief'")
     from app.security import hash_password
     db.exec("insert into app_users(email, name, password_hash, role) values ('admin@test.rs','Admin',%s,'admin')", [hash_password("Lozinka-123")])
     db.exec("insert into app_users(email, name, password_hash, role) values ('editor@test.rs','Urednik',%s,'editor')", [hash_password("Lozinka-123")])
