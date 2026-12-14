@@ -73,7 +73,12 @@ export function ApprovalDetail() {
                 ? (assetId) => confirm("Ukloniti ovu sliku iz teksta?") && act(`/api/articles/${id}/assets/${assetId}/remove`) : undefined} /></div>
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
-          {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}</div>}
+          {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
+            {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
+              <img src={data.reel_cover_url} alt="Naslovna za Reel" className="w-48 rounded-lg border border-[var(--color-line)]" />
+              {art.meta?.reel_concept && <p className="text-sm mt-3">{art.meta.reel_concept}</p>}
+              <p className="text-xs text-[var(--color-muted)] mt-2">Reel se ne objavljuje automatski (nema videa). Ovu naslovnu, sa naslovom teksta na dnu, koristiš kad ga postavljaš.</p>
+              <a href={data.reel_cover_url} download className="btn btn-ghost btn-sm mt-3">Preuzmi naslovnu</a></Card>}</div>}
           {tab === "seo" && <Card>
             <dl className="grid sm:grid-cols-[160px_1fr] gap-x-4 gap-y-3 text-sm">
               <dt className="text-[var(--color-muted)]">SEO naslov</dt><dd>{v.seo_title} <span className="text-xs text-[var(--color-muted)]">({v.seo_title?.length})</span></dd>

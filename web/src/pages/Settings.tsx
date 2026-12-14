@@ -169,6 +169,12 @@ function Integrations() {
                 {i.key === "canva" && tech && <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => {
                   const res: any = await api("/api/integrations/canva/connect"); location.href = res.url;
                 })}>Poveži Canva nalog</button>}
+                {i.key === "linkbio" && <button className="btn btn-ghost btn-sm" disabled={x.busy} onClick={() => x.run(async () => {
+                  const res = await api("/api/integrations/linkbio/links"); setResult({ ...result, [i.key]: res });
+                })}>Poslednji linkovi</button>}
+                {i.key === "linkbio" && tech && <button className="btn btn-ghost btn-sm" disabled={x.busy} onClick={() => x.run(async () => {
+                  const res = await post("/api/integrations/linkbio/retry"); setResult({ ...result, [i.key]: res }); refresh();
+                })}>Ponovo pošalji neuspele</button>}
                 {(i.key === "ga4" || i.key === "gsc") && tech && <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => {
                   const res: any = await api("/api/integrations/google/connect"); location.href = res.url;
                 })}>Poveži Google nalog</button>}

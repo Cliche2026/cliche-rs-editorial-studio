@@ -238,7 +238,8 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
     return {"article": a, "version": v, "versions": versions, "reviews": reviews, "assets": assets, "social": social,
             "body_parts": body_parts(v["body_md"] if v else "", assets),
             "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
-            "current_hash": current_hash, "topic": topic}
+            "current_hash": current_hash, "topic": topic,
+            "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None}
 
 
 @router.get("/articles/{aid}/versions/{vid}")

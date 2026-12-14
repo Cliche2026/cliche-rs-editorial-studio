@@ -110,7 +110,7 @@ def publish(job: dict, payload: dict) -> PublishResult:
     if existing:
         return PublishResult(str(existing["id"]), existing.get("link"), {"reconciled_existing": True})
     headers = _auth()
-    featured_id = None
+    featured_id, featured_url = None, ""
     try:
         with httpx.Client(timeout=get_settings().http_timeout, headers=headers) as c:
             assets = payload.get("assets") or []
@@ -132,7 +132,8 @@ def publish(job: dict, payload: dict) -> PublishResult:
                 return {"id": m["id"], "source_url": m.get("source_url", "")}
 
             if prim:
-                featured_id = upload(prim, payload["slug"])["id"]
+                fm = upload(prim, payload["slug"])
+                featured_id, featured_url = fm["id"], fm["source_url"]
             media = {str(a["id"]): upload(a, f"{payload['slug']}-{n + 1}") for n, a in enumerate(inline) if a.get("format") == "web_inline"}
             lead = (f"*{payload['subtitle']}*\n\n" if payload.get("subtitle") else "") + payload.get("intro", "")
             body = {"title": payload["headline"].replace("[TEST] ", ""),
@@ -158,7 +159,7 @@ def publish(job: dict, payload: dict) -> PublishResult:
     if r.status_code >= 400:
         raise DefiniteFailure(f"post create {r.status_code}: {r.text[:300]}")
     p = r.json()
-    return PublishResult(str(p["id"]), p.get("link"), {"status": p.get("status")})
+    return PublishResult(str(p["id"]), p.get("link"), {"status": p.get("status"), "featured_image_url": featured_url})
 
 
 def reconcile(job: dict) -> PublishResult | None:

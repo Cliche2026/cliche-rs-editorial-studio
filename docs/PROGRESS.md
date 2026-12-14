@@ -94,6 +94,9 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-1
 Owner: featured image + 1–3 photos in the text (fashion/beauty 2–3, others 1–2), larger images. Source order by topic
 (owner's review of PR 10): official pages of the brand/place (press photos) → free library → AI. Never media sites.
 Free library: Pixabay (`PIXABAY_API_KEY`, integration "pixabay" Uživo; Pexels stopped issuing keys, kept as fallback).
+
+Instagram layouts (owner 2026-12-14): feed images = Cliché logo top + category bottom (no title); Reel / short video cover 9:16 = logo top + title bottom (Approvals → Mreže, download; Reels are not auto-published); Story = logo top, category, title, cliche.rs, "Link u bio". Drawn by the internal renderer (`style: "ig"` layouts, IG_TEMPLATE_UPGRADES in seed.py; a Canva template ID there switches a format back to Canva). Real logo: put a transparent `brand/logo.png`, else a "cliché." wordmark is drawn.
+Lnk.Bio (migration 016, table bio_links): when an article is published on the site, its link is added at the top of the bio page (Private App, client_credentials). Integration "linkbio": test = recorded only; keep_last 0 = keep all. Failed adds: Podešavanja → Lnk.Bio → "Ponovo pošalji neuspele".
 Pixabay terms (checked 2026-12-12): searches cached 24 h (storage cache/pixabay), no hotlinking (photos downloaded and
 uploaded to WordPress), credit "Foto: <author> / Pixabay" with link, largeImageURL ≤ 1280 px, 100 requests/min.
 - Designer call 1 (plan): `featured_photo`, `brand_pages`, `body_images` (after_heading, source brand|stock|instagram|ai,

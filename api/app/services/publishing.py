@@ -303,6 +303,10 @@ def process_job(job_id: str, worker: str = "api") -> dict:
     db.exec("select complete_publication_job(%s, %s, %s, %s)", [job_id, res.external_id, res.url, Jsonb(res.response)])
     if job["mode"] == "live":
         notify.send("Objavljeno", f"{job['channel']}: {res.url or res.external_id}", "success", "/publishing")
+    if job["channel"] == "website" and job.get("article_id"):
+        from ..adapters import linkbio  # the new article goes to the top of the Instagram bio link page
+        linkbio.article_published(str(job["article_id"]), (gate["payload"] or {}).get("headline", ""), res.url, job["mode"],
+                                  (res.response or {}).get("featured_image_url") or None)
     return {"ok": True, "external_id": res.external_id, "url": res.url, "mode": job["mode"]}
 
 
