@@ -32,15 +32,6 @@ Ceger ide uz sve kombinacije."""
 c = TestClient(app)
 
 
-@pytest.fixture(autouse=True)
-def _ai_limit():
-    """The quality test makes real-looking AI photos; they must not use up the daily AI limit of other tests."""
-    before = db.setting("production", {})
-    db.exec("update settings set value = value || '{\"ai_images_per_day\": 1000}'::jsonb where key = 'production'")
-    yield
-    db.exec("update settings set value = %s where key = 'production'", [Jsonb(before)])
-
-
 def _jpeg(w=1400, h=900, color=(200, 180, 150)) -> bytes:
     b = io.BytesIO()
     Image.new("RGB", (w, h), color).save(b, "JPEG")

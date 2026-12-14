@@ -109,7 +109,7 @@ export default function Newsroom() {
 
   const n = people.length;
   const dateLabel = new Date().toLocaleDateString("sr-Latn-RS", { weekday: "long", day: "numeric", month: "long" });
-  const canRun = can(u, "edit_content");
+  const canRun = can(u, "pick_topics");   // only the owner holds the meeting and picks topics
   return (
     <Page kicker="Redakcija" title={phase === "idle" ? "Kolegijum" : phase === "topics" ? "Sastanak: izbor tema" : phase === "working" ? "Ekipa radi" : "Prezentacija"} actions={<>
       <select className="input !w-auto !py-1.5 !rounded-full text-sm" value={hours} onChange={e => setHours(Number(e.target.value))} title="Period za izveštaje">
@@ -292,7 +292,7 @@ function AssignCard({ p, people, onPick, cats, done }: { p: Person; people: Pers
   const a = p.assign;
   if (!a) return null;
   const writes = a.kind !== "action";
-  const allowed = !writes || can(u, "edit_content");
+  const allowed = !writes || can(u, a.kind === "article" ? "pick_topics" : "edit_content");
   const submit = () => x.run(async () => {
     await post("/api/newsroom/assign", { agent_key: p.key, text, run_now: now, category_id: cat || null, target_words: a.kind === "article" ? 1000 : null });
     setText(""); setNow(false);

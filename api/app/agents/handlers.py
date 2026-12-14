@@ -133,10 +133,9 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
     out = res.output
     valid_ids = {t["id"] for t in topics}
     tasks = []
-    # Owner rule (2026-12-12): texts are written only for topics the owner picked. By default the Editor-in-Chief only
-    # RECOMMENDS (note on the topic, topic stays 'nominated' for the owner); `production.auto_select_topics` = true
-    # restores the old automatic selection.
-    auto = bool(prod.get("auto_select_topics", False))
+    # Owner rules (2026-12-12, 2026-12-14): texts are written only for topics the owner picked; nobody else picks, no
+    # setting turns automatic selection back on. The Editor-in-Chief (switched off on 14.12.) could only RECOMMEND.
+    auto = False
     recommended = []
     with db.tx() as c:
         plan = c.execute("""insert into editorial_plans(period, plan_date, summary, notes, run_id, is_test)
@@ -259,11 +258,11 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     topic = db.one("select * from topics where id = %s", [t["topic_id"]]) if t["topic_id"] else None
     cat = db.one("select * from categories where id = %s", [t["category_id"]]) if t["category_id"] else None
     article = db.one("select * from articles where id = %s", [t["article_id"]]) if t["article_id"] else None
-    # Owner rule (2026-12-12), checked again right where writing starts, whatever started this call: a NEW text is
-    # written only for a task the owner gave or a topic a person picked. Revisions of existing texts are not affected.
-    if (t["kind"] == "article" and not article and t["assigned_by"] != "owner"
-            and not (topic and topic["decided_by_kind"] == "user")
-            and not db.setting("production", {}).get("auto_select_topics", False)):
+    # Owner rules (2026-12-12, 2026-12-14), checked again right where writing starts, whatever started this call: a NEW
+    # text is written only for a task the owner gave or a topic the owner picked. Revisions of existing texts go on.
+    picked_by_owner = bool(topic and topic["decided_by_kind"] == "user" and db.val(
+        "select role::text = 'owner' from app_users where id = %s", [topic["decided_by"]]))
+    if t["kind"] == "article" and not article and not (t["assigned_by"] == "owner" and (not topic or picked_by_owner)):
         db.exec("""update tasks set status = 'cancelled', last_error = 'otkazano: temu nije izabrao vlasnik' where id = %s""",
                 [task_id])
         return {"skipped": "temu nije izabrao vlasnik", "task_id": task_id}
@@ -547,7 +546,9 @@ def _article_hosts(v: dict) -> set[str]:
 
 
 def _ai_ok(level: str) -> bool:
-    return level == "normal" and _ai_images_today() < int(db.setting("production", {}).get("ai_images_per_day", 2))
+    """Owner 2026-12-14: when no fitting photo is found the Designer makes one herself, every time. No daily cap;
+    only the monthly budget stops it (a blocked budget refuses the reservation in _ai_image)."""
+    return level != "blocked"
 
 
 def _ai_quality(which: str) -> str:
@@ -727,8 +728,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                 photo_source = c
             except Exception as e:  # noqa: BLE001
                 problems.append(f"naslovna: {c.get('host')}: {str(e)[:100]}")
-        if photo is None and fp.get("source") != "none" and ai_allowed:
-            photo, photo_origin = _ai_image(o.get("image_prompt", ""), res.run_id, "1024x1536", _ai_quality("featured"))
+        if photo is None and ai_allowed:   # no photo found or none planned: the Designer makes it (owner 14.12.)
+            prompt = o.get("image_prompt") or f"Editorial magazine photograph for the article: {v['headline']}"
+            photo, photo_origin = _ai_image(prompt, res.run_id, "1024x1536", _ai_quality("featured"))
+            if photo is None:
+                notes.append("Naslovna fotografija nije napravljena (AI slika nije uspela ili je mesečni budžet potrošen).")
         if photo is None:
             photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
     db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [article_id])
@@ -757,11 +761,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                 problems.append(f"{c.get('host')}: {str(e)[:100]}")
         # nothing fitting from the brand or the free library: AI, last
         if not _ai_ok(level):
-            notes.append(f"Slika posle „{heading}“ nije napravljena: nema odgovarajuće fotografije, a dnevni limit AI slika je dostignut.")
+            notes.append(f"Slika posle „{heading}“ nije napravljena: nema odgovarajuće fotografije, a mesečni budžet je potrošen.")
             continue
         data, origin = _ai_image(bi.get("image_prompt") or f"Editorial photograph: {heading}", res.run_id, "1536x1024", _ai_quality("inline"))
         if data is None:
-            notes.append(f"Slika posle „{heading}“ nije napravljena (AI slika nije uspela).")
+            notes.append(f"Slika posle „{heading}“ nije napravljena (AI slika nije uspela ili je mesečni budžet potrošen).")
             continue
         data, w, h = images.normalize(data)
         inline.append(_save_inline(article_id, n, data, w, h, origin=origin or "placeholder", alt=alt, caption=caption,
