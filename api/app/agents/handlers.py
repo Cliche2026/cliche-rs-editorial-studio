@@ -1,6 +1,7 @@
 """Domain logic of each agent: what it reads, the model call (via runtime.run_agent) and what it writes.
 Agents never call each other; they read and write the shared database, and the pipeline/n8n moves work along."""
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -10,7 +11,7 @@ from ..adapters import notify
 from ..adapters.base import is_live
 from ..services import budget, checks, dedupe, ephemeris, images, renderer, rss, storage
 from .mock import slugify
-from .providers import get_provider, resolve_provider
+from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
 
 TZ = ZoneInfo("Europe/Belgrade")
@@ -550,17 +551,35 @@ def _article_hosts(v: dict) -> set[str]:
     return {(urlsplit(u).hostname or "").lower().removeprefix("www.") for u in urls} - {""}
 
 
+# Owner 2026-12-14: every text gets 3–4 photos (featured + 2–3 in the text). Brand and free photos come first; AI fills
+# what is still missing (no daily cap since migration 017; only the monthly budget stops it).
+MIN_INLINE = 2
+FEATURED_SIZE = "1024x1024"   # the web card shows the photo in a near-square panel (58% of 1600x900); social cards reuse it
+INLINE_SIZE = "1536x1024"
+# GPT Image 2.6 (OpenAI, 2026-11-04): Sunburst has the most detail (~50 s), Flare is close to it in ~10 s. gpt-image-2 is
+# deprecated (shutdown 2027-02-10). The owner can change them: settings production.ai_model_featured / ai_model_inline.
+AI_MODELS = {"featured": "gpt-image-2.6-sunburst", "inline": "gpt-image-2.6-flare"}
+
+
 def _ai_ok(level: str) -> bool:
     """Owner 2026-12-14: when no fitting photo is found the Designer makes one herself, every time. No daily cap;
-    only the monthly budget stops it (a blocked budget refuses the reservation in _ai_image)."""
+    only the monthly budget stops it (a blocked budget refuses the reservation in _ai_image). At the economy level
+    the images are always low quality (see _ai_quality)."""
     return level != "blocked"
 
 
-def _ai_quality(which: str) -> str:
-    """Owner 2026-12-12: featured image medium, photos in the text low (≈ 8x cheaper)."""
+def _ai_quality(which: str, level: str = "normal") -> str:
+    """Owner 2026-12-12: featured image medium, photos in the text low (≈ 8x cheaper). Economy budget: low everywhere."""
+    if level == "economy":
+        return "low"
     p = db.setting("production", {})
     q = p.get("ai_quality_featured", "medium") if which == "featured" else p.get("ai_quality_inline", "low")
     return q if q in ("low", "medium", "high") else "medium"
+
+
+def _ai_model(which: str) -> str:
+    m = db.setting("production", {}).get(f"ai_model_{which}") or AI_MODELS[which]
+    return m if isinstance(m, str) and m.startswith("gpt-image") else AI_MODELS[which]
 
 
 def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin: str, alt: str, caption: str, placement: str,
@@ -657,7 +676,10 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
             "uputstvo": ("Pogledaj priložene slike. Za svako mesto izaberi candidate_id fotografije koja zaista prikazuje ono o "
                          "čemu je to mesto (naslov sekcije, opis), u Cliché stilu. Ako nijedna ne odgovara, vrati 'none'. "
                          "Ne biraj istu sliku dvaput. Ne biraj slike sa logotipom ili tekstom preko slike, kolaže, "
-                         "proizvode na belom bez atmosfere za naslovnu, mutne ili male slike."),
+                         "proizvode na belom bez atmosfere za naslovnu, mutne ili male slike. Prednost imaju kampanjske i "
+                         "editorijalne fotografije sa atmosferom i dobrim svetlom. Naslovna se seče na skoro kvadratni "
+                         "isečak sa sredine: glavni motiv mora biti u sredini. Ako nijedna nije dovoljno dobra, 'none' je "
+                         "bolji izbor od slabe slike: tada sliku pravi AI u Cliché stilu."),
             "tekst": {"headline": art["headline"], "category": art["category"]},
             "mesta": [{"slot": s["slot"], "gde": s["where"], "sta_treba": s["want"], "kandidati": per_slot[s["slot"]]}
                       for s in slots if per_slot[s["slot"]]]}
@@ -677,6 +699,23 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
             out[s["slot"]] = choice
             used.add(choice)
     return out
+
+
+def _missing_bodies(bodies: list[dict], headings: list[str], base_prompt: str, notes: list[str]) -> list[dict]:
+    """Owner 2026-12-14: at least MIN_INLINE photos in the text. When the Designer planned fewer, the missing ones go to
+    sections it left without a photo (or are spread over the text), made by AI from the featured photo's scene."""
+    if len(bodies) >= MIN_INLINE:
+        return []
+    used = {images._norm(b.get("after_heading") or "") for b in bodies}
+    free = [hd for hd in headings if images._norm(hd) not in used]
+    extra = []
+    while len(bodies) + len(extra) < MIN_INLINE:
+        hd = free.pop(0) if free else ""
+        extra.append({"after_heading": hd, "source": "ai", "alt_text": hd or "Ilustracija uz tekst", "visual_style": "still_life",
+                      "image_prompt": f"{base_prompt}. A close, quiet detail" + (f" for the section: {hd}" if hd else "")})
+    notes.append(f"Dizajner je predložio {len(bodies)} {'sliku' if len(bodies) == 1 else 'slika'} u tekstu; "
+                 f"dodato još {len(extra)} da tekst ima 3–4 slike.")
+    return extra
 
 
 def _materialize(c: dict) -> tuple[bytes, int, int]:
@@ -705,7 +744,8 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     ai_allowed = _ai_ok(level)
     research = a["kind"] == "article" and _research_enabled()
     res = run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level,
-                                      "body_images_wanted": "2-3" if fashion else "1-2",
+                                      # owner 2026-12-14: 3–4 photos per text (featured + body images)
+                                      "body_images_wanted": "3" if fashion else "2-3", "total_images_wanted": "3-4",
                                       "stock_available": bool(research and _stock())},
                     trigger=trigger, user_id=user_id, task_kind="visuals", knowledge_query="vizuelni identitet",
                     mock_context={"article": art}, workflow_execution_id=execution_id)
@@ -713,12 +753,15 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     problems: list[str] = []
     notes: list[str] = []
     fp = o.get("featured_photo") or {}
+    base_prompt = fp.get("image_prompt") or o.get("image_prompt") or ""
     slots: list[dict] = []
     if a["kind"] == "article":
         if fp.get("source") in ("brand", "stock"):
             slots.append({"slot": "featured", "source": fp["source"], "stock_query": fp.get("stock_query"),
                           "where": "naslovna slika (kartica sa naslovom)", "want": o.get("alt_text", "")})
-        for n, bi in enumerate((o.get("body_images") or [])[:images.MAX_INLINE]):
+        bodies = [b for b in (o.get("body_images") or []) if isinstance(b, dict)][:images.MAX_INLINE]
+        bodies += _missing_bodies(bodies, art["headings"], base_prompt or art["visual_brief"] or art["headline"], notes)
+        for n, bi in enumerate(bodies):
             slots.append({"slot": str(n + 1), "source": bi.get("source"), "stock_query": bi.get("stock_query"),
                           "where": f"posle sekcije „{bi.get('after_heading', '')}“", "want": bi.get("alt_text", ""), "n": n, "bi": bi})
     by_id, per_slot = _collect(slots, o, v, research, problems)
@@ -734,8 +777,10 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             except Exception as e:  # noqa: BLE001
                 problems.append(f"naslovna: {c.get('host')}: {str(e)[:100]}")
         if photo is None and ai_allowed:   # no photo found or none planned: the Designer makes it (owner 14.12.)
-            prompt = o.get("image_prompt") or f"Editorial magazine photograph for the article: {v['headline']}"
-            photo, photo_origin = _ai_image(prompt, res.run_id, "1024x1536", _ai_quality("featured"))
+            prompt = base_prompt or f"Editorial magazine photograph for the article: {v['headline']}"
+            photo, photo_origin = _ai_image(prompt, res.run_id, FEATURED_SIZE, _ai_quality("featured", level),
+                                            model=_ai_model("featured"), palette=o.get("palette"),
+                                            style=fp.get("visual_style"), role="featured")
             if photo is None:
                 notes.append("Naslovna fotografija nije napravljena (AI slika nije uspela ili je mesečni budžet potrošen).")
         if photo is None:
@@ -768,7 +813,10 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         if not _ai_ok(level):
             notes.append(f"Slika posle „{heading}“ nije napravljena: nema odgovarajuće fotografije, a mesečni budžet je potrošen.")
             continue
-        data, origin = _ai_image(bi.get("image_prompt") or f"Editorial photograph: {heading}", res.run_id, "1536x1024", _ai_quality("inline"))
+        prompt = bi.get("image_prompt") or (f"{base_prompt}. A detail for the section: {heading}" if base_prompt
+                                            else f"Editorial photograph for the section: {heading}")
+        data, origin = _ai_image(prompt, res.run_id, INLINE_SIZE, _ai_quality("inline", level), model=_ai_model("inline"),
+                                 palette=o.get("palette"), style=bi.get("visual_style"), role="inline")
         if data is None:
             notes.append(f"Slika posle „{heading}“ nije napravljena (AI slika nije uspela ili je mesečni budžet potrošen).")
             continue
@@ -776,6 +824,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         inline.append(_save_inline(article_id, n, data, w, h, origin=origin or "placeholder", alt=alt, caption=caption,
                                    placement=heading, run_id=res.run_id))
 
+    if a["kind"] == "article" and (made := (1 if photo is not None else 0) + len(inline)) < 3:
+        notes.append(f"Tekst ima {made} {({0: 'slika', 1: 'sliku'}).get(made, 'slike')}, a cilj je 3–4: "
+                     "dodaj fotografiju pre odobravanja.")
     spec = {**o, "photo_asset": None, "has_photo": photo is not None, "made_for_headline": v["headline"],
             "body_images_made": len(inline), "third_party_images": sum(1 for x in inline if x["third_party"]) + (1 if photo_source else 0),
             "picks": picks, "image_research_problems": problems[:8]}
@@ -797,15 +848,17 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     return {"run_id": res.run_id, "asset_id": str(asset["id"]), "inline_asset_ids": [str(x["id"]) for x in inline]}
 
 
-def _ai_image(prompt: str, run_id: str, size: str = "1024x1536", quality: str = "medium") -> tuple[bytes | None, str | None]:
-    """Reserved at the price for this quality (Budžet → Cene modela, gpt-image-2:low/medium/high), charged at the
-    tokens OpenAI reports (gpt-image-2 token prices) when the answer carries usage."""
+def _ai_image(prompt: str, run_id: str, size: str = INLINE_SIZE, quality: str = "medium", *, model: str = AI_MODELS["inline"],
+              palette: str | None = None, style: str | None = None, role: str = "inline") -> tuple[bytes | None, str | None]:
+    """Reserved at the price for this model and quality (Budžet → Cene modela, e.g. gpt-image-2.6-flare:low), charged at
+    the tokens OpenAI reports (the model's token prices) when the answer carries usage. The Designer's scene gets the
+    Cliché look for its palette and style (images.ai_prompt). A temporary provider error is retried once."""
     prov, simulated = resolve_provider("openai")
-    qprice = budget.price_for("openai", f"gpt-image-2:{quality}")
-    tokens = budget.price_for("openai", "gpt-image-2")
+    qprice = budget.price_for("openai", f"{model}:{quality}")
+    tokens = budget.price_for("openai", model)
     if not simulated and not (qprice and qprice.get("per_image_usd")):
         # same rule as text models: no price, no paid call (review 2)
-        notify.send("AI slika nije generisana", f"Cena za gpt-image-2:{quality} nije uneta u Budžet → Cene modela.", "warning", "/budget")
+        notify.send("AI slika nije generisana", f"Cena za {model}:{quality} nije uneta u Budžet → Cene modela.", "warning", "/budget")
         return None, None
     est = 0.0 if simulated else budget.usd_to_eur(float(qprice["per_image_usd"]))
     agent = db.one("select * from agents where key = 'designer'")
@@ -814,18 +867,28 @@ def _ai_image(prompt: str, run_id: str, size: str = "1024x1536", quality: str = 
     except budget.BudgetBlocked:
         return None, None
     usage: dict = {}
-    try:
-        data = get_provider(prov).image(prompt + ". No text, no logos, no real people.", size, quality=quality, usage=usage)
-    except Exception as e:
+    full_prompt = images.ai_prompt(prompt, palette=palette, style=style, role=role)
+    data = None
+    for attempt in (1, 2):
+        try:
+            data = get_provider(prov).image(full_prompt, size, model=model, quality=quality, usage=usage)
+            break
+        except ProviderError as e:
+            if attempt == 1 and e.retryable:
+                time.sleep(3)
+                continue
+            err = e
+        except Exception as e:  # noqa: BLE001
+            err = e
         budget.release(res_id)
-        notify.send("AI slika nije generisana", str(e)[:300], "warning")
+        notify.send("AI slika nije generisana", f"{model}: {str(err)[:300]}", "warning")
         return None, None
     cost = est
     if not simulated and tokens and usage.get("output_tokens"):
         cost = budget.usd_to_eur((float(usage.get("input_tokens") or 0) * float(tokens["input_per_m_usd"])
                                   + float(usage["output_tokens"]) * float(tokens["output_per_m_usd"])) / 1_000_000)
     budget.record_cost(run_id=run_id, agent_key="designer", provider="openai" if not simulated else "mock",
-                       model=f"gpt-image-2:{quality}", kind="image",
+                       model=f"{model}:{quality}", kind="image",
                        units={"images": 1, "size": size, "quality": quality, **{k: usage[k] for k in ("input_tokens", "output_tokens") if k in usage}},
                        est=est, cost=cost, is_test=simulated)
     budget.settle(res_id)

@@ -151,7 +151,7 @@ class OpenAIProvider:
                                 output_tokens=out_tok) from e
         return Completion(parsed, text, in_tok, out_tok, "openai", model, raw={"id": data.get("id")})
 
-    def image(self, prompt: str, size: str = "1024x1536", model: str = "gpt-image-2", quality: str = "medium",
+    def image(self, prompt: str, size: str = "1536x1024", model: str = "gpt-image-2.6-flare", quality: str = "medium",
               usage: dict | None = None) -> bytes:
         data = self._post("/images/generations", {"model": model, "prompt": prompt, "size": size, "quality": quality, "n": 1})
         if usage is not None:  # billed tokens, so the Budget records what OpenAI really charged

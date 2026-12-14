@@ -83,16 +83,17 @@ def test_designer_makes_inline_photos_in_test_mode():
     assert db.val("select article_publish_hash(%s)", [vid]) != before
 
 
-def test_other_categories_get_fewer_photos():
+def test_other_categories_get_at_least_three_photos_in_all():
     aid = _article("zdravlje" if db.val("select 1 from categories where slug = 'zdravlje'") else "lifestyle")
     h.design(aid, move_state=False)
     assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 2
+    assert db.val("select count(*) from visual_assets where article_id = %s and active and is_primary", [aid]) == 1
 
 
 def _brand_setup(monkeypatch, pages: dict, plan: dict):
     from app.agents import mock
     monkeypatch.setattr(h, "_research_enabled", lambda: True)
-    monkeypatch.setattr(images, "page_candidates", lambda url, brand=False: [dict(x) for x in pages.get(url, [])])
+    monkeypatch.setattr(images, "page_candidates", lambda url, brand=False, follow=None: [dict(x) for x in pages.get(url, [])])
     monkeypatch.setattr(images, "download_image", lambda url: (_jpeg(), 1400, 900))
     orig = mock.GENERATORS["designer"]
     monkeypatch.setitem(mock.GENERATORS, "designer", lambda ctx: orig(ctx) if ctx.get("pick") else plan)
@@ -190,7 +191,8 @@ def test_free_library_photos_credit_the_author(monkeypatch):
     h.design(aid, move_state=False)
     assert calls == [("pixabay", "wet street shoes"), ("pixabay", "linen vest")]
     feat = db.one("select * from visual_assets where article_id = %s and active and is_primary", [aid])
-    row = db.one("select * from visual_assets where article_id = %s and active and format = 'web_inline'", [aid])
+    row, added = db.all("select * from visual_assets where article_id = %s and active and format = 'web_inline' order by sort", [aid])
+    assert added["placement"] == "Suknja sa printom keramike" and not added["third_party"]   # 2nd photo added (owner 2026-12-14)
     assert feat["credit"] == "Foto: ana_foto / Pixabay" and feat["source_page_url"] == "https://pixabay.com/photos/wet street shoes-0/"
     assert row["origin"] == "stock_photo" and row["credit"] == "Foto: ana_foto / Pixabay"
     assert "Pixabay licenca" in row["license"] and "preuzeta na naš server" in row["license"]
@@ -220,11 +222,13 @@ def test_pixabay_search_is_cached_24h_and_uses_large_images(monkeypatch):
 
 def test_ai_quality_low_in_text_medium_featured_and_cost_per_quality(monkeypatch):
     from app.agents import providers
-    seen = []
+    seen, models, prompts = [], [], []
 
     class Img(providers.MockProvider):
-        def image(self, prompt, size="1024x1536", quality="medium", usage=None, **_):
+        def image(self, prompt, size="1024x1536", quality="medium", usage=None, model=None, **_):
             seen.append((size, quality))
+            models.append(model)
+            prompts.append(prompt)
             if usage is not None:
                 usage.update({"input_tokens": 100, "output_tokens": 300})
             return super().image(prompt, size)
@@ -238,11 +242,15 @@ def test_ai_quality_low_in_text_medium_featured_and_cost_per_quality(monkeypatch
     monkeypatch.setattr(h.budget, "record_cost", lambda **k: ev.append(k) if k.get("kind") == "image" else None)
     aid = _article("moda")
     h.design(aid, move_state=False)
-    assert seen[0] == ("1024x1536", "medium") and set(seen[1:]) == {("1536x1024", "low")}
-    assert {e["model"] for e in ev} == {"gpt-image-2:medium", "gpt-image-2:low"}
-    low = next(e for e in ev if e["model"] == "gpt-image-2:low")
+    assert seen[0] == ("1024x1024", "medium") and set(seen[1:]) == {("1536x1024", "low")}
+    assert {e["model"] for e in ev} == {"gpt-image-2.6-sunburst:medium", "gpt-image-2.6-flare:low"}
+    low = next(e for e in ev if e["model"] == "gpt-image-2.6-flare:low")
     # charged at the tokens OpenAI reported (100 in x $5 + 300 out x $30 per 1M), not at the per-image estimate
     assert 0 < low["cost"] < low["est"] and low["units"]["output_tokens"] == 300
+    assert models[0] == "gpt-image-2.6-sunburst" and set(models[1:]) == {"gpt-image-2.6-flare"}
+    # the Designer's scene plus the Cliché look: palette light, framing for the card, no text or logos
+    assert "Square composition" in prompts[0] and "Landscape composition" in prompts[1]
+    assert all("no text" in p and "Cliché" in p for p in prompts)
 
 
 def test_media_pages_are_never_used():
@@ -279,7 +287,8 @@ def test_seed_upgrades_designer_once():
     seed()
     seed()
     v = db.one("""select v.* from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
-    assert "body_images" in v["output_schema"]["properties"] and "Slike u tekstu" in v["instructions"]
+    assert "body_images" in v["output_schema"]["properties"] and "3–4 slike" in v["instructions"]
+    assert "visual_style" in v["output_schema"]["properties"]["featured_photo"]["properties"]
     db.exec("""insert into agent_versions(agent_id, version_no, instructions, provider, model, output_schema, change_note)
                select a.id, 99, 'staro', v.provider, v.model, '{"type":"object"}', 'test: stara verzija'
                from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
@@ -287,7 +296,7 @@ def test_seed_upgrades_designer_once():
     seed()   # existing server with an old designer: upgraded once, model settings kept
     seed()
     v = db.one("""select v.* from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
-    assert "body_images" in v["output_schema"]["properties"] and v["version_no"] == 100
+    assert "body_images" in v["output_schema"]["properties"] and v["version_no"] == 100 and "image_prompt" in v["instructions"]
     assert db.val("""select count(*) from agent_versions v join agents a on a.id = v.agent_id
                      where a.key = 'designer' and v.change_note like 'Slike u tekstu%%'""") == 1
 

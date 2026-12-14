@@ -51,7 +51,7 @@ AGENTS = [
     ("quality_control", 5, "Kontrola kvaliteta i SEO", "Quality Control & SEO", "Proverava tačnost, jezik i SEO",
      "openai", "gpt-6.1-terra", 0.2, 4000, 4.5, 20, "enabled", False, []),
     ("designer", 6, "Art direktor i dizajner", "Art Director & Designer", "Vizuali za sajt i mreže",
-     "openai", "gpt-6-luna", 0.6, 2000, 4.0, 24, "enabled", False, []),
+     "openai", "gpt-6-luna", 0.6, 2000, 12.0, 60, "enabled", False, []),
     ("web_publisher", 7, "Objavljivanje na sajt", "WordPress Publishing", "Objavljuje samo odobren sadržaj",
      "none", "none", 0, 0, 0, 50, "enabled", False,
      [{"cron": "*/5 * * * *", "task": "publish_due", "label": "Objava zakazanog"}]),
@@ -107,7 +107,9 @@ SETTINGS = {
     "agents_paused": False,
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
-                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": True},
+                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": True,
+                   # owner 2026-12-14: 3–4 photos per text; AI makes what brand and free photos don't cover
+                   "ai_model_featured": "gpt-image-2.6-sunburst", "ai_model_inline": "gpt-image-2.6-flare"},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
                "fixed_monthly": [{"name": "VPS (n8n + API)", "eur": 7.0}, {"name": "Off-site backup", "eur": 0.5}],
                "batch_where_possible": True},
@@ -257,6 +259,7 @@ AGENT_UPGRADES = [
     ("designer", "Instagram: logo gore, kategorija dole; Reel naslov dole; Story sa linkom — 2026-12-14"),
     ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
     ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
+    ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
 ]
 
 
