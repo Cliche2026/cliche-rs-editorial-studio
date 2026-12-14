@@ -13,6 +13,7 @@ from ..services import budget, checks, dedupe, ephemeris, images, renderer, rss,
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
+from .schemas import HOROSCOPE_WEEKLY
 
 TZ = ZoneInfo("Europe/Belgrade")
 
@@ -335,14 +336,100 @@ def _j(x):
 
 # ======================================================================== 04 Horoscope
 PERIOD_SR = {"daily": "Dnevni", "weekly": "Nedeljni", "monthly": "Mesečni", "yearly": "Godišnji", "love": "Ljubavni"}
+# Owner 2026-12-14: the weekly horoscope is humorous, built around a theme current on cliche.rs, with humorous AI visuals
+# in one of three styles a week (rotated). Daily and monthly keep the elegant format.
+WEEKLY_STYLES = ("zivotinje", "ilustracija", "ljudi")
+MONTHS_SR = ["januar", "februar", "mart", "april", "maj", "jun", "jul", "avgust", "septembar", "oktobar", "novembar", "decembar"]
+MAX_SIGN_VISUALS = 3     # cover + 3 sign cards + 6 cards with all signs = 10, Instagram's carousel limit
 
 
-def _horoscope_body(o: dict, signs: list[dict]) -> str:
+def _horoscope_body(o: dict, signs: list[dict], weekly: bool = False) -> str:
+    if weekly:
+        return _horoscope_weekly_body(o, signs)
     names = {s["key"]: s["name_sr"] for s in signs}
     return (o.get("astro_context") or "") + "\n\n" + "\n\n".join(
         f"## {names[k]}\n\n**Opšte:** {v['general']}\n\n**Ljubav:** {v['love']}\n\n**Posao:** {v['career']}\n\n"
         f"**Blagostanje:** {v['wellbeing']}\n\n*{v['inspiration']}*" for k, v in o["signs"].items() if k in names) + \
         f"\n\n---\n\n*{o['disclaimer']}*"
+
+
+def _spotlight_heading(names: dict, s: dict) -> str:
+    return f"{names.get(s['sign'], s['sign'])}: {s.get('title', '').strip()}".rstrip(": ")
+
+
+def _horoscope_weekly_body(o: dict, signs: list[dict]) -> str:
+    """Theme first (the signs in focus), then every sign with its take on the theme and a punchline."""
+    names = {s["key"]: s["name_sr"] for s in signs}
+    th = o.get("theme") or {}
+    parts = [o.get("astro_context") or ""]
+    if o.get("spotlight"):
+        parts.append(f"## {th.get('title') or 'U fokusu ove nedelje'}")
+        parts += [f"### {_spotlight_heading(names, s)}\n\n{s.get('text', '')}" for s in o["spotlight"] if s.get("sign") in names]
+    parts.append("## Svih 12 znakova ove nedelje")
+    for k, v in o["signs"].items():
+        if k in names:
+            take = f"\n\n**{th.get('title', 'Tema nedelje')}:** {v['theme_take']}" if v.get("theme_take") else ""
+            parts.append(f"### {names[k]}\n\n{v.get('general', '')}{take}\n\n*{v.get('punchline', '')}*")
+    if th.get("related_url"):
+        parts.append(f"Inspiracija za ovu nedelju: [{th.get('site_topic') or 'pročitaj na Cliché'}]({th['related_url']})")
+    return "\n\n".join(p for p in parts if p.strip()) + f"\n\n---\n\n*{o['disclaimer']}*"
+
+
+def _site_topics(day: date) -> list[dict]:
+    """What cliche.rs is about right now, for the weekly theme: the most-read pages of the last 7 days (GA4), the newest
+    published posts, texts in production and the topics the owner picked in the last two weeks. Titles only."""
+    since = day - timedelta(days=14)
+    out: list[dict] = []
+    for r in db.all("""select coalesce(max(w.title), m.dimension_value) title, max(w.url) url, sum(m.value) views
+                       from analytics_metrics m left join wp_archive w on not w.is_simulated and w.url like '%%' || m.dimension_value
+                       where m.source = 'ga4' and m.metric = 'pageviews' and m.dimension = 'page' and not m.is_simulated
+                         and m.date >= %s and length(m.dimension_value) > 1
+                       group by m.dimension_value order by views desc limit 8""", [day - timedelta(days=10)]):
+        out.append({"kind": "najčitanije", "title": r["title"], "url": r["url"]})
+    for r in db.all("""select title, url, categories from wp_archive where not is_simulated and published_at >= %s
+                       order by published_at desc limit 10""", [since]):
+        out.append({"kind": "objavljeno", "title": r["title"], "url": r["url"], "categories": r["categories"]})
+    for r in db.all("""select v.headline title, c.name_sr category from articles a join article_versions v on v.id = a.current_version_id
+                       left join categories c on c.id = a.category_id
+                       where a.kind = 'article' and not a.is_test and a.created_at >= %s and a.state not in ('rejected', 'failed')
+                       order by a.created_at desc limit 10""", [since]):
+        out.append({"kind": "u pripremi", "title": r["title"], "category": r["category"]})
+    for r in db.all("""select t.headline title, c.name_sr category from topics t left join categories c on c.id = t.category_id
+                       where t.status in ('selected', 'used') and not t.is_test and t.created_at >= %s
+                       order by t.created_at desc limit 8""", [since]):
+        out.append({"kind": "izabrana tema", "title": r["title"], "category": r["category"]})
+    return out
+
+
+def _recent_weekly() -> list[dict]:
+    return db.all("""select v.extra->'theme'->>'title' theme, v.extra->>'visual_style' style from articles a
+                     join article_versions v on v.id = a.current_version_id
+                     where a.kind = 'horoscope' and v.extra->>'period' = 'weekly' and v.extra ? 'theme'
+                     order by a.created_at desc limit 6""")
+
+
+def _clean_weekly(o: dict, site: list[dict]) -> dict:
+    """Keep only what the Studio can use: a cliche.rs link the agent was given, valid signs, one cover and at most
+    MAX_SIGN_VISUALS sign images (one per sign)."""
+    th = dict(o.get("theme") or {})
+    urls = {t.get("url") for t in site if t.get("url")}
+    if th.get("related_url") not in urls:
+        th.pop("related_url", None)
+    spot = [s for s in (o.get("spotlight") or []) if isinstance(s, dict) and s.get("sign") in o.get("signs", {})][:4]
+    cover, signs_v, seen = None, [], set()
+    for vis in o.get("visuals") or []:
+        if not isinstance(vis, dict) or not vis.get("image_prompt"):
+            continue
+        if vis.get("slot") == "cover" and cover is None:
+            cover = vis
+        elif vis.get("slot") == "sign" and vis.get("sign") in o.get("signs", {}) and vis["sign"] not in seen \
+                and len(signs_v) < MAX_SIGN_VISUALS:
+            seen.add(vis["sign"])
+            signs_v.append(vis)
+    if cover is None and signs_v:   # the first image becomes the cover rather than leaving the card without a photo
+        cover = {**signs_v.pop(0), "slot": "cover"}
+    style = o.get("visual_style") if o.get("visual_style") in WEEKLY_STYLES else WEEKLY_STYLES[0]
+    return {**o, "theme": th, "spotlight": spot, "visuals": ([cover] if cover else []) + signs_v, "visual_style": style}
 
 
 def produce_horoscope(period: str, day: date, *, task_id: str | None = None, trigger: str = "workflow",
@@ -359,16 +446,30 @@ def produce_horoscope(period: str, day: date, *, task_id: str | None = None, tri
     signs = db.all("select key, name_sr, date_range, element, modality, ruler, traits from zodiac_signs order by ord")
     task = {"period": period, "date": day.isoformat(), "label": PERIOD_SR.get(period, period), "signs_reference": signs,
             "ephemeris": eph, "avoid_repeating": [r["g"] for r in recent if r["g"]]}
-    res = run_agent("horoscope", task=task, trigger=trigger, user_id=user_id, is_test=is_test, task_id=task_id,
+    weekly = period == "weekly"
+    site: list[dict] = []
+    if weekly:   # owner 2026-12-14: humorous, themed on what is current on cliche.rs (the site topics come as data)
+        site = _site_topics(day)
+        prev = _recent_weekly()
+        last = prev[0]["style"] if prev and prev[0]["style"] in WEEKLY_STYLES else WEEKLY_STYLES[-1]
+        task.update({"format": "šaljivi tematski nedeljni horoskop", "week": f"{day.isoformat()} – {(day + timedelta(days=6)).isoformat()}",
+                     "month": MONTHS_SR[day.month - 1], "recent_weekly": prev,
+                     "visual_style_suggestion": WEEKLY_STYLES[(WEEKLY_STYLES.index(last) + 1) % len(WEEKLY_STYLES)],
+                     "max_sign_visuals": MAX_SIGN_VISUALS})
+    res = run_agent("horoscope", task=task, external=site or None, trigger=trigger, user_id=user_id, is_test=is_test, task_id=task_id,
                     task_kind="horoscope_daily" if period == "daily" else "horoscope", priority=1,
-                    knowledge_query="horoskop ton", mock_context={"period": period, "date": day.isoformat(), "ephemeris": eph},
+                    knowledge_query="horoskop ton", mock_context={"period": period, "date": day.isoformat(), "ephemeris": eph, "site_topics": site},
                     idempotency_key=None if (force or is_test) else f"horoscope:{period}:{day.isoformat()}",
-                    workflow_execution_id=execution_id)
+                    workflow_execution_id=execution_id, schema_override=HOROSCOPE_WEEKLY if weekly else None)
+    o = _clean_weekly(res.output, site) if weekly else res.output
     if is_test:
-        return {"run_id": res.run_id, "preview": res.output}
-    o = res.output
-    body = _horoscope_body(o, signs)
+        return {"run_id": res.run_id, "preview": o}
+    body = _horoscope_body(o, signs, weekly)
     cat = db.one("select id from categories where slug = 'horoskop'")
+    extra = {"period": period, "date": day.isoformat(), "signs": o["signs"], "disclaimer": o["disclaimer"],
+             "ephemeris": {"moon": eph["moon"], "retrograde": eph["retrograde"], "upcoming": eph["upcoming_moon_phases"]}}
+    if weekly:
+        extra.update({k: o.get(k) for k in ("theme", "spotlight", "visual_style", "visuals")})
     with db.tx() as c:
         a = c.execute("""insert into articles(kind, title, category_id, task_id, state, is_test)
                          values ('horoscope', %s, %s, %s, 'writing', %s) returning id""",
@@ -378,10 +479,9 @@ def produce_horoscope(period: str, day: date, *, task_id: str | None = None, tri
                      values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                   [a["id"], res.run_id, o["headline"], o.get("intro", ""), body, cat["id"] if cat else None,
                    ["horoskop", PERIOD_SR.get(period, "").lower()], o.get("seo_title") or o["headline"][:60],
-                   o.get("meta_description", ""), slugify(o.get("slug") or o["headline"]),
-                   _j({"period": period, "date": day.isoformat(), "signs": o["signs"], "disclaimer": o["disclaimer"],
-                       "ephemeris": {"moon": eph["moon"], "retrograde": eph["retrograde"], "upcoming": eph["upcoming_moon_phases"]}}),
-                   o.get("social_teaser", ""), "Horoskop kartice po znacima"])
+                   o.get("meta_description", ""), slugify(o.get("slug") or o["headline"]), _j(extra),
+                   o.get("social_teaser", ""),
+                   f"Šaljivi nedeljni horoskop, tema: {o['theme'].get('title', '')}" if weekly else "Horoskop kartice po znacima"])
         c.execute("update articles set state = 'qc_review' where id = %s", [a["id"]])
         if task_id:
             c.execute("update tasks set status = 'done', article_id = %s where id = %s", [a["id"], task_id])
@@ -409,10 +509,16 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     qc_cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else None
     payload["internal_link_candidates"] = internal_link_candidates((topic or {}).get("headline") or v["headline"], qc_cat)
     payload["sources_with_excerpts"] = with_source_excerpts(v["sources"] or [])
+    note = ("Ocene daj na skali 0–100. Interni linkovi smeju biti samo iz internal_link_candidates; "
+            "ako lista postoji a tekst nema link, predloži konkretan link iz nje.")
+    if a["kind"] == "horoscope" and (v["extra"] or {}).get("period") == "weekly":
+        # owner 2026-12-14: the weekly horoscope is meant to be funny; QC judges the humour and its taste, not seriousness
+        note += (" Ovo je nedeljni horoskop koji je namerno šaljiv i tematski (odluka vlasnika): ocenjuj da li je duhovit, "
+                 "sa ukusom i bez uvreda, a ne traži ozbiljan ton. Šale ne smeju da se rugaju izgledu, zdravlju, grupama ljudi "
+                 "ni stvarnim osobama.")
     res = run_agent("quality_control", task={"article": payload,
                                              "automatic_checks_failed": [d for d in det if not d["ok"]],
-                                             "note": "Ocene daj na skali 0–100. Interni linkovi smeju biti samo iz internal_link_candidates; "
-                                                     "ako lista postoji a tekst nema link, predloži konkretan link iz nje.",
+                                             "note": note,
                                              "revision_count": a["revision_count"]},
                     external=v["sources"], trigger=trigger, user_id=user_id, task_kind="qc", priority=2,
                     knowledge_query="pravopis stil Cliché", mock_context={"version": payload, "checks": det},
@@ -463,6 +569,7 @@ def revise_horoscope(article_id: str) -> dict:
     """Horoscope revisions are regenerated by the Horoscope agent with QC feedback (same article, new version)."""
     a = db.one("select a.*, v.extra from articles a join article_versions v on v.id = a.current_version_id where a.id = %s", [article_id])
     day = date.fromisoformat(a["extra"]["date"])
+    weekly = a["extra"]["period"] == "weekly"
     res = produce_horoscope(a["extra"]["period"], day, force=True, is_test=True)
     o = res["preview"]
     signs = db.all("select key, name_sr from zodiac_signs order by ord")
@@ -472,12 +579,15 @@ def revise_horoscope(article_id: str) -> dict:
             return {"article_id": article_id, "skipped": "already handled"}
         cur = c.execute("select * from article_versions where id = %s", [a["current_version_id"]]).fetchone()
         extra = {**cur["extra"], "signs": o["signs"], "disclaimer": o["disclaimer"]}
+        if weekly:   # a revised weekly may change its theme: headline, intro and visuals follow the new text
+            extra.update({k: o.get(k) for k in ("theme", "spotlight", "visual_style", "visuals")})
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, intro, body_md,
-                     category_id, tags, seo_title, meta_description, slug, extra, social_angle, change_note)
-                     values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Revizija')""",
-                  [article_id, res["run_id"], cur["headline"], cur["intro"], _horoscope_body({**o, "astro_context": o.get("astro_context") or cur["extra"].get("astro_context", "")}, signs),
+                     category_id, tags, seo_title, meta_description, slug, extra, social_angle, visual_brief, change_note)
+                     values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Revizija')""",
+                  [article_id, res["run_id"], o["headline"] if weekly else cur["headline"], o.get("intro") if weekly else cur["intro"],
+                   _horoscope_body({**o, "astro_context": o.get("astro_context") or cur["extra"].get("astro_context", "")}, signs, weekly),
                    cur["category_id"], cur["tags"],
-                   cur["seo_title"], cur["meta_description"], cur["slug"], _j(extra), cur["social_angle"]])
+                   cur["seo_title"], cur["meta_description"], cur["slug"], _j(extra), cur["social_angle"], cur["visual_brief"]])
         c.execute("update articles set state = 'qc_review' where id = %s", [article_id])
     return {"article_id": article_id}
 
@@ -785,6 +895,12 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                 notes.append("Naslovna fotografija nije napravljena (AI slika nije uspela ili je mesečni budžet potrošen).")
         if photo is None:
             photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
+    hw = _weekly_horoscope(a, v)
+    sign_shots: list[tuple[dict, bytes]] = []
+    if hw:   # owner 2026-12-14: the humorous weekly horoscope brings its own image ideas (cover + signs)
+        photo, photo_origin, sign_shots = _horoscope_shots(hw, res.run_id, level, o.get("palette"), notes)
+        if photo is None:
+            photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
     db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [article_id])
     content = {"kicker": o.get("kicker"), "title": o.get("overlay_title") or v["headline"].replace("[TEST] ", ""),
                "palette": o.get("palette", "ivory")}
@@ -824,6 +940,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         inline.append(_save_inline(article_id, n, data, w, h, origin=origin or "placeholder", alt=alt, caption=caption,
                                    placement=heading, run_id=res.run_id))
 
+    if hw:
+        inline += _save_sign_shots(article_id, hw, sign_shots, res.run_id)
+
     if a["kind"] == "article" and (made := (1 if photo is not None else 0) + len(inline)) < 3:
         notes.append(f"Tekst ima {made} {({0: 'slika', 1: 'sliku'}).get(made, 'slike')}, a cilj je 3–4: "
                      "dodaj fotografiju pre odobravanja.")
@@ -846,6 +965,54 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     elif photo_source is not None and (old := storage.resolve(f"assets/{article_id}/photo.png")):
         old.unlink()  # an earlier own photo no longer matches this featured image
     return {"run_id": res.run_id, "asset_id": str(asset["id"]), "inline_asset_ids": [str(x["id"]) for x in inline]}
+
+
+def _weekly_horoscope(a: dict, v: dict) -> dict | None:
+    """The extra of a humorous weekly horoscope that carries image ideas, else None."""
+    ex = v.get("extra") or {}
+    return ex if a["kind"] == "horoscope" and ex.get("period") == "weekly" and ex.get("visuals") else None
+
+
+def _horoscope_shots(hw: dict, run_id: str, level: str, palette: str | None,
+                     notes: list[str]) -> tuple[bytes | None, str | None, list[tuple[dict, bytes]]]:
+    """AI images for the weekly horoscope, in the week's humorous style: the cover (featured photo, Sunburst) and up to
+    MAX_SIGN_VISUALS signs (Flare). All square: they sit under the caption on the meme cards. Same budget rules as articles (no daily cap; the monthly budget stops it)."""
+    style = images.HOROSCOPE_STYLE.get(hw.get("visual_style") or "", "humor_animals")
+    photo, origin, shots = None, None, []
+    for vis in hw["visuals"]:
+        cover = vis.get("slot") == "cover"
+        if not _ai_ok(level):
+            notes.append("Horoskop: " + ("naslovna slika" if cover else f"slika za znak {vis.get('sign')}")
+                         + " nije napravljena (mesečni budžet za AI slike je potrošen).")
+            continue
+        data, org = _ai_image(vis["image_prompt"], run_id, FEATURED_SIZE, _ai_quality("featured", level),
+                              model=_ai_model("featured" if cover else "inline"), palette=palette, style=style, role="featured")
+        if data is None:
+            continue
+        if cover:
+            photo, origin = data, org
+        else:
+            shots.append(({**vis, "origin": org}, data))
+    return photo, origin, shots
+
+
+def _save_sign_shots(article_id: str, hw: dict, shots: list[tuple[dict, bytes]], run_id: str) -> list[dict]:
+    """Sign images go into the text after that sign's section (its spotlight section when it has one) and are kept
+    for the Instagram meme cards (assets/<id>/sign-<key>.png)."""
+    names = {r["key"]: r["name_sr"] for r in db.all("select key, name_sr from zodiac_signs")}
+    spot = {s["sign"]: s for s in hw.get("spotlight") or []}
+    for k in names:   # images of an earlier design must not reach this week's cards
+        if old := storage.resolve(f"assets/{article_id}/sign-{k}.png"):
+            old.unlink()
+    out = []
+    for n, (vis, data) in enumerate(shots):
+        key = vis["sign"]
+        storage.save(f"assets/{article_id}/sign-{key}.png", data)
+        heading = _spotlight_heading(names, spot[key]) if key in spot else names.get(key, key)
+        jpg, w, h = images.normalize(data)
+        out.append(_save_inline(article_id, n, jpg, w, h, origin=vis.get("origin") or "placeholder", alt=vis.get("alt_text", ""),
+                                caption=(vis.get("caption") or "")[:200], placement=heading, run_id=run_id))
+    return out
 
 
 def _ai_image(prompt: str, run_id: str, size: str = INLINE_SIZE, quality: str = "medium", *, model: str = AI_MODELS["inline"],
@@ -935,12 +1102,78 @@ def horoscope_carousel(v: dict) -> tuple[list[dict], list[tuple[str, dict, None]
     return slides, cards
 
 
+def _fit(tpl: dict | None, content: dict, field: str, text: str, photo: bytes | None = None) -> str:
+    """Shorten one text field (at a word, with …) until the card shows all of it."""
+    for limit in range(max(len(text), 60), 39, -20):
+        t = _short(text, limit)
+        report: dict = {}
+        if tpl:
+            renderer.render(tpl, {**content, field: t}, photo, report)
+        if not report.get("overflow"):
+            return t
+    return _short(text, 40)
+
+
+def horoscope_weekly_carousel(v: dict, article_id: str, palette: str) -> tuple[list[dict], list[tuple[str, dict, bytes | None]]]:
+    """Owner 2026-12-14, weekly humorous horoscope: a meme cover (caption above the cover image), a meme card for each sign
+    with its own image, then every sign in short (2 per card). Never more than Instagram's 10 cards."""
+    ex = v["extra"] or {}
+    names = {r["key"]: r["name_sr"] for r in db.all("select key, name_sr from zodiac_signs")}
+    meme = db.one("select * from design_templates where key = 'horoscope_meme'")
+    text_tpl = db.one("select * from design_templates where key = 'horoscope_ig'")
+    headline = v["headline"].replace("[TEST] ", "")
+    vis = ex.get("visuals") or []
+    cover_cap = next((x.get("caption") for x in vis if x.get("slot") == "cover" and x.get("caption")), headline)
+    try:
+        cover_photo = storage.read(f"assets/{article_id}/photo.png")
+    except FileNotFoundError:
+        cover_photo = None
+    slides: list[dict] = []
+    cards: list[tuple[str, dict, bytes | None]] = []
+
+    def meme_card(kicker: str, caption: str, photo: bytes | None, signs: list[str]) -> None:
+        c = {"kicker": kicker, "palette": palette}
+        cap = _fit(meme, c, "title", caption, photo)
+        slides.append({"title": cap, "text": "", "signs": signs})
+        cards.append(("horoscope_meme", {**c, "title": cap}, photo))
+
+    meme_card("NEDELJNI HOROSKOP", cover_cap, cover_photo, [])
+    for x in vis:
+        if x.get("slot") != "sign" or len(cards) >= 1 + MAX_SIGN_VISUALS:
+            continue
+        try:
+            photo = storage.read(f"assets/{article_id}/sign-{x['sign']}.png")
+        except FileNotFoundError:
+            continue   # its image was not made: the sign still appears on the cards below
+        meme_card(names.get(x["sign"], x["sign"]).upper(), x.get("caption") or "", photo, [x["sign"]])
+    signs = list((ex.get("signs") or {}).items())
+    for g in [signs[i:i + SIGNS_PER_CARD] for i in range(0, len(signs), SIGNS_PER_CARD)]:
+        title = " · ".join(names.get(k, k) for k, _ in g)
+        for limit in range(220, 60, -20):
+            body = "\n\n".join(f"{names.get(k, k).upper()}: {_short(s.get('general', ''), limit)}" for k, s in g)
+            report: dict = {}
+            if text_tpl:
+                renderer.render(text_tpl, {"kicker": "HOROSKOP", "title": title, "body": body, "palette": palette}, None, report)
+            if not report.get("overflow"):
+                break
+        slides.append({"title": title, "text": body, "signs": [k for k, _ in g]})
+        cards.append(("horoscope_ig", {"kicker": "HOROSKOP", "title": title, "body": body, "palette": palette}, None))
+    if len(cards) > IG_CAROUSEL_MAX:
+        raise ValueError(f"horoskop bi imao {len(cards)} kartica, Instagram dozvoljava {IG_CAROUSEL_MAX}")
+    for i, (_, c, _) in enumerate(cards):
+        c.update({"page": i + 1, "total": len(cards)})
+    return slides, cards
+
+
 def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
     a = db.one("select * from articles where id = %s", [article_id])
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
     art = {"headline": v["headline"], "subtitle": v["subtitle"], "intro": v["intro"], "social_angle": v["social_angle"],
            "category": cat["name_sr"] if cat else "", "kind": a["kind"], "url": f"https://cliche.rs/{v['slug']}/"}
+    hw = _weekly_horoscope(a, v)
+    if hw:   # owner 2026-12-14: the weekly horoscope is humorous, and so are its posts
+        art.update({"ton": "šaljiv i duhovit, sa ukusom (nedeljni horoskop)", "tema": (hw.get("theme") or {}).get("title", "")})
     res = run_agent("social_media", task={"article": art, "body_excerpt": v["body_md"][:2500]}, trigger=trigger, user_id=user_id,
                     task_kind="social", knowledge_query="društvene mreže ton", mock_context={"article": art},
                     workflow_execution_id=execution_id)
@@ -967,7 +1200,20 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         db.exec("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, sp["id"]])
         created.append(str(sp["id"]))
 
-    if a["kind"] == "horoscope":
+    if hw:
+        pal = spec.get("palette") or "blush"
+        slides, cards = horoscope_weekly_carousel(v, article_id, pal)
+        post("instagram_carousel", o.get("instagram_carousel", {}).get("caption") or o["instagram_feed"]["caption"],
+             o["instagram_feed"].get("hashtags", []), slides, cards)
+        cover = cards[0]
+        post("instagram_story", "", [], o["instagram_story"]["frames"],
+             [("horoscope_story", {"category": "Horoskop", "title": cover[1]["title"], "palette": pal}, cover[2])])
+        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": pal}, cover[2])])
+        tt = o.get("tiktok") or {}
+        # TikTok gets the same cards as the Instagram carousel (as the daily horoscope does)
+        post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"], tt.get("hashtags") or o["instagram_feed"].get("hashtags", []),
+             slides, cards)
+    elif a["kind"] == "horoscope":
         slides, cards = horoscope_carousel(v)
         post("instagram_carousel", o.get("instagram_carousel", {}).get("caption") or o["instagram_feed"]["caption"],
              o["instagram_feed"].get("hashtags", []), slides, cards)

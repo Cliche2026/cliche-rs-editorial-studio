@@ -80,6 +80,39 @@ HOROSCOPE = {
     "required": ["period", "headline", "intro", "signs", "disclaimer"],
 }
 
+SIGN_KEYS = ["ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac", "jarac", "vodolija", "ribe"]
+SIGN_ENUM = {"type": "string", "enum": SIGN_KEYS}
+SIGN_WEEKLY = {"type": "object", "properties": {"general": S, "theme_take": S, "punchline": S},
+               "required": ["general", "theme_take", "punchline"]}
+# Owner 2026-12-14: the weekly horoscope is humorous and built around a theme that is current on cliche.rs
+# ("ova tri znaka čeka novo upoznavanje", "kom znaku odgovara koji stil"), with humorous AI visuals.
+# Used by produce_horoscope('weekly') as schema_override; daily and monthly keep HOROSCOPE.
+HOROSCOPE_WEEKLY = {
+    "type": "object",
+    "properties": {
+        "period": S, "headline": S, "intro": S, "seo_title": S, "meta_description": S, "slug": S, "astro_context": S,
+        "theme": {"type": "object", "properties": {
+            "title": S,
+            # spotlight: 3–4 signs in focus ("ova tri znaka…"); all_signs: the theme for every sign ("stil za svaki znak")
+            "format": {"type": "string", "enum": ["spotlight", "all_signs"]},
+            "site_topic": S,      # the current cliche.rs topic it plays on (from site_topics), or the season
+            "related_url": S},    # a cliche.rs URL from site_topics, if the theme plays on one text
+            "required": ["title", "format", "site_topic"]},
+        "spotlight": {"type": "array", "maxItems": 4, "items": {"type": "object", "properties": {
+            "sign": SIGN_ENUM, "title": S, "text": S}, "required": ["sign", "title", "text"]}},
+        "signs": {"type": "object", "properties": {k: SIGN_WEEKLY for k in SIGN_KEYS}, "required": SIGN_KEYS},
+        # humour on the visuals: the agent picks one style per week and rotates them
+        "visual_style": {"type": "string", "enum": ["zivotinje", "ilustracija", "ljudi"]},
+        "visuals": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
+            "slot": {"type": "string", "enum": ["cover", "sign"]}, "sign": SIGN_ENUM,
+            "image_prompt": S,   # English scene for the AI image; never text, logos or real people
+            "caption": S,        # Serbian one-liner printed on the card above the image (meme style)
+            "alt_text": S}, "required": ["slot", "image_prompt", "caption", "alt_text"]}},
+        "social_teaser": S, "disclaimer": S,
+    },
+    "required": ["period", "headline", "intro", "theme", "signs", "visual_style", "visuals", "disclaimer"],
+}
+
 QC = {
     "type": "object",
     "properties": {

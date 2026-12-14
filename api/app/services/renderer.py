@@ -347,35 +347,62 @@ def render(template: dict, content: dict, photo: bytes | None = None, report: di
     tw = x1 - x0
     center = L.get("align") == "center"
     y = y0
+    drawing = True
 
     def line(text: str, f, fill, gap: float = 1.25) -> None:
         nonlocal y
         for ln in _wrap(d, text, f, tw):
             if y + f.size > y1:
-                if report is not None:
+                if report is not None and drawing:
                     report["overflow"] = True
                 return
-            x = x0 + (tw - d.textlength(ln, font=f)) / 2 if center else x0
-            d.text((x, y), ln, font=f, fill=fill)
+            if drawing:
+                x = x0 + (tw - d.textlength(ln, font=f)) / 2 if center else x0
+                d.text((x, y), ln, font=f, fill=fill)
             y += int(f.size * gap)
 
-    if L.get("zodiac_glyph") and content.get("sign"):
-        g = font("symbol", int(H * 0.09))
-        glyph = ZODIAC_GLYPHS.get(content["sign"], "✦")
-        d.text((x0 + (tw - d.textlength(glyph, font=g)) / 2 if center else x0, y), glyph, font=g, fill=_hex(pal["accent"]))
-        y += int(H * 0.12)
-    if content.get("kicker"):
-        line(" ".join(content["kicker"].upper()), font("sans", int(H * L.get("kicker_size", 0.03))), _hex(pal["accent"]), 1.6)
-        y += int(H * 0.01)
-    if content.get("title"):
-        line(content["title"], font("serif", int(H * L.get("title_size", 0.06))), _hex(pal["fg"]), 1.15)
-    if content.get("body"):
-        y += int(H * 0.02)
-        bf = font("sans", int(H * L.get("body_size", 0.032)))
-        for i, para in enumerate(p for p in content["body"].split("\n\n") if p.strip()):
-            if i:
-                y += int(bf.size * 0.8)
-            line(para, bf, _hex(pal["muted"]), 1.45)
+    def kicker_line(text: str, f, fill) -> None:
+        """Letter-spaced kicker; words keep a visible gap (_wrap would collapse it into a letter space)."""
+        nonlocal y
+        spaced = "   ".join(" ".join(w) for w in text.upper().split())
+        if d.textlength(spaced, font=f) > tw:
+            line(" ".join(text.upper()), f, fill, 1.6)
+            return
+        if y + f.size > y1:
+            if report is not None and drawing:
+                report["overflow"] = True
+            return
+        if drawing:
+            d.text((x0 + (tw - d.textlength(spaced, font=f)) / 2 if center else x0, y), spaced, font=f, fill=fill)
+        y += int(f.size * 1.6)
+
+    def text_block() -> None:
+        nonlocal y
+        if L.get("zodiac_glyph") and content.get("sign"):
+            g = font("symbol", int(H * 0.09))
+            glyph = ZODIAC_GLYPHS.get(content["sign"], "✦")
+            if drawing:
+                d.text((x0 + (tw - d.textlength(glyph, font=g)) / 2 if center else x0, y), glyph, font=g, fill=_hex(pal["accent"]))
+            y += int(H * 0.12)
+        if content.get("kicker"):
+            kicker_line(content["kicker"], font("sans", int(H * L.get("kicker_size", 0.03))), _hex(pal["accent"]))
+            y += int(H * 0.01)
+        if content.get("title"):
+            line(content["title"], font("serif", int(H * L.get("title_size", 0.06))), _hex(pal["fg"]), 1.15)
+        if content.get("body"):
+            y += int(H * 0.02)
+            bf = font("sans", int(H * L.get("body_size", 0.032)))
+            for i, para in enumerate(p for p in content["body"].split("\n\n") if p.strip()):
+                if i:
+                    y += int(bf.size * 0.8)
+                line(para, bf, _hex(pal["muted"]), 1.45)
+
+    if L.get("valign") == "center":   # measure first, then draw the block centred in its text area
+        drawing = False
+        text_block()
+        used = y - y0
+        y, drawing = y0 + max(0, (y1 - y0 - used) // 2), True
+    text_block()
 
     if L.get("logo", True):
         lf = font("serif", int(min(W, H) * 0.035))

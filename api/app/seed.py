@@ -174,6 +174,9 @@ def _layout(kind: str) -> dict:
         # headline; text ends above TikTok's caption area (bottom ~20 %)
         return {"full_bleed": True, "text_area": [0.1, 0.5, 0.88, 0.79], "kicker_size": 0.03, "title_size": 0.034,
                 "body_size": 0.024}
+    if kind == "horoscope_meme":   # owner 2026-12-14: humorous weekly horoscope, caption above the image (meme style)
+        return {**base, "logo": False, "image_area": [0, 0.3, 1, 1], "text_area": [0.08, 0.05, 0.92, 0.28],
+                "kicker_size": 0.024, "title_size": 0.042, "align": "center", "valign": "center"}
     if kind == "horoscope_ig":
         return {**ig, "photo": False, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022,
                 "title_size": 0.07, "body_size": 0.032, "zodiac_glyph": True}
@@ -194,13 +197,17 @@ TEMPLATES = [
     ("fb_post", "Facebook objava", "fb_post", 1200, 630),
     ("horoscope_ig", "Horoskop — Instagram kartica", "horoscope_ig", 1080, 1350),
     ("horoscope_story", "Horoskop — Story", "ig_story", 1080, 1920),
+    ("horoscope_meme", "Horoskop — šaljiva kartica (tekst iznad slike)", "horoscope_meme", 1080, 1350),
     ("sponsored_ig", "Sponzorisani sadržaj — Instagram", "sponsored_ig", 1080, 1350),
     ("tiktok_photo", "TikTok foto slajd 9:16", "tiktok_photo", 1080, 1920),
 ]
 
 # Canva brand templates made in the owner's Canva account (folder "Cliché Studio šabloni") on 2026-12-11.
 # Formats still drawn by the internal renderer until their Canva brand template is made and approved by the owner.
-CANVA_PENDING = {"tiktok_photo"}
+# Templates drawn only by the internal renderer until the owner makes a Canva brand template for them
+# (horoscope_meme, 2026-12-14: caption above a photo; fields KICKER, TITLE, IMAGE if made in Canva).
+INTERNAL_ONLY_TEMPLATES = {"horoscope_meme"}
+CANVA_PENDING = {"tiktok_photo"} | INTERNAL_ONLY_TEMPLATES
 # Data fields: KICKER, TITLE, IMAGE on all; BODY also on ig_carousel, ig_story, horoscope_ig, horoscope_story.
 # Used only when the Canva integration is live; otherwise the internal renderer draws the same layouts.
 # Instagram formats now take their Canva template from IG_TEMPLATE_UPGRADES (new layout of 2026-12-14).
@@ -260,6 +267,7 @@ AGENT_UPGRADES = [
     ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
     ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
+    ("horoscope", "Šaljivi tematski nedeljni horoskop sa duhovitim vizualima — 2026-12-14"),
 ]
 
 

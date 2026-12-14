@@ -144,6 +144,26 @@ Designer makes a photo itself when no fitting brand or free photo is found.
   are followed on the same site (`press_links`, 2 per page, MAX_PAGES 6).
 - Designer instructions upgraded once on existing servers (AGENT_UPGRADES, note "Profesionalne slike …").
 
+## Humorous weekly horoscope (2026-12-14, builds on "Professional photos")
+Owner: the weekly horoscope (Thursday 14:00, for the next week) becomes humorous and themed on what is current on
+cliche.rs, with humorous visuals; it replaces the classic weekly. Daily and monthly keep the elegant format and schema.
+- `produce_horoscope('weekly')` uses `schemas.HOROSCOPE_WEEKLY` as `schema_override`: `theme` (title, format
+  spotlight|all_signs, site_topic, related_url), `spotlight` (3–4 signs), 12 `signs` {general, theme_take, punchline},
+  `visual_style` (zivotinje|ilustracija|ljudi, rotated: `visual_style_suggestion`), `visuals` (cover + ≤3 signs,
+  English image_prompt, Serbian meme caption). Site topics passed as external data (`_site_topics`): GA4 most-read
+  pages (10 days, titles from wp_archive), published posts and texts in production (14 days), topics the owner picked.
+  `_clean_weekly` keeps only a related_url from those topics, valid signs, one cover and ≤3 sign images.
+- Body: theme section with the spotlight signs (`### Ovan: <title>`), then `## Svih 12 znakova ove nedelje` with each
+  sign's take on the theme and punchline, link to the related cliche.rs text, disclaimer. Revisions keep the format.
+- Visuals (`design`): AI cover (featured, Sunburst) and sign images (Flare), square, style `images.HOROSCOPE_STYLE`
+  (humor_animals / humor_illustration / humor_people), palette look; sign images placed after their section on the web
+  and kept as `assets/<id>/sign-<key>.png`. Same budget rules as articles (no daily cap; only the monthly AI budget stops it).
+- Instagram: `horoscope_weekly_carousel` — meme cover (template `horoscope_meme`, 1080×1350, caption centred in the top
+  panel above the photo; internal renderer only, `INTERNAL_ONLY_TEMPLATES`), a meme card per sign image, then all 12
+  signs 2 per card: ≤10 cards. Story and Facebook use the cover photo. Social agent gets `ton: šaljiv`; QC gets a note
+  to judge humour and taste. Renderer: `valign: center`, kicker words keep a visible gap.
+- Horoscope instructions upgraded once on existing servers (AGENT_UPGRADES "Šaljivi tematski nedeljni horoskop …").
+
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,
 n8n import + publish of WF00–WF05, timers firing (WF00, WF02 ran on schedule), WF10 full day via n8n (8 signed calls OK), nightly backup OK.

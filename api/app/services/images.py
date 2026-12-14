@@ -444,7 +444,16 @@ STYLE_LOOK = {
                    "tactile materials, clean background with depth"),
     "illustration": "refined editorial illustration for a fashion magazine, restrained palette, gouache and fine line",
     "graphic": "minimal editorial graphic composition, geometric shapes, paper and fabric textures, generous negative space",
+    # weekly horoscope (owner 2026-12-14): humorous, deadpan and stylish, never silly-cheap
+    "humor_animals": ("witty fashion-editorial photograph of an animal posing like a model in a styled outfit with one or two "
+                      "telling props, seamless pastel studio backdrop or chic interior, soft daylight, deadpan expression, "
+                      "crisp fur and fabric detail, playful but elegant"),
+    "humor_illustration": ("witty editorial fashion illustration, confident ink lines and gouache texture, playful exaggerated "
+                           "poses, expressive faces, refined palette, magazine humour column"),
+    "humor_people": ("candid, funny lifestyle editorial photograph of fictional models in a comic everyday situation, "
+                     "expressive faces, stylish outfits, warm on-camera flash, slightly chaotic yet chic"),
 }
+HOROSCOPE_STYLE = {"zivotinje": "humor_animals", "ilustracija": "humor_illustration", "ljudi": "humor_people"}
 HOUSE_RULES = ("Professional magazine-quality image for Cliché, a Belgrade fashion and lifestyle magazine; subtle film grain, "
                "true-to-life colour grading, nothing cluttered or kitsch. Absolutely no text, letters, numbers, captions, "
                "watermarks, logos or brand marks anywhere in the image. Any people are fictional models, never a recognisable "
