@@ -45,5 +45,5 @@ Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara
 - Na svakoj Instagram feed slici (objava, karusel, horoskop): logo Cliché gore, kategorija dole. Naslov se ne piše na feed fotografiju.
 - Karusel = samo fotografije (vlasnik, 2026-12-14). Na Instagram ide samo Cliché fotografija (AI, besplatna biblioteka); fotografija brenda ili izvora ostaje samo na sajtu.
 - Naslovna za Reel / kratki video: logo gore, naslov teksta na dnu.
-- Story: logo gore; dole kategorija, naslov, „cliche.rs“ i „Link u bio“.
+- Story: logo gore; dole kategorija i naslov, a ispod naslova prazno mesto za Link nalepnicu „cliche.rs“ (dodaje je vlasnik u Instagram aplikaciji). Bez „Link u bio“ na Story.
 Zato biraj fotografiju koja ima mirnu gornju i donju ivicu (nebo, zid, pod, tkanina), bez važnih detalja tamo gde stoje logo i tekst.

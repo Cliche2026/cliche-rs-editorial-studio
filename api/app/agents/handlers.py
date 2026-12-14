@@ -1017,7 +1017,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
              slides, cards)
     else:
         # owner's rules 2026-12-14: every Instagram image has the Cliché logo at the top and the category at the bottom;
-        # a Story also has the title, cliche.rs and "Link u bio" (the bio link is the Lnk.Bio page)
+        # a Story has the title and free space for the Link sticker "cliche.rs" that the owner adds in the app
         post("instagram_feed", o["instagram_feed"]["caption"], o["instagram_feed"].get("hashtags", []), [],
              [("ig_post", {"category": category, "title": title, "palette": pal}, photo)])
         car = o.get("instagram_carousel") or {}
