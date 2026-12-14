@@ -260,6 +260,8 @@ AGENT_UPGRADES = [
     ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
     ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
+    ("designer", "Karusel samo od fotografija (logo gore, kategorija dole), bez tekstualnih slajdova — 2026-12-14"),
+    ("social_media", "Karusel samo od fotografija; priča ide u opis; hashtagovi bez # — 2026-12-14"),
 ]
 
 

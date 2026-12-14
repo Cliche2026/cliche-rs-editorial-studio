@@ -207,7 +207,7 @@ function Phone({ so }: { so: any }) {
             {so.assets.length > 1 && <><button className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-white/80 text-xs" onClick={() => setI((i + 1) % so.assets.length)}>›</button>
               <div className="absolute bottom-2 inset-x-0 flex justify-center gap-1">{so.assets.map((_: any, n: number) => <span key={n} className={`w-1.5 h-1.5 rounded-full ${n === i ? "bg-[#3797F0]" : "bg-white/80"}`} />)}</div></>}</div>
           {!fb && <div className="px-3 py-2 text-[12px]"><div className="text-base mb-1">♡ ◯ ➤</div><b>cliche.rs</b> <span className="line-clamp-4 inline">{so.caption}</span>
-            <div className="text-[#00376B] mt-1 line-clamp-2">{(so.hashtags || []).map((h: string) => "#" + h).join(" ")}</div></div>}
+            <div className="text-[#00376B] mt-1 line-clamp-2">{(so.hashtags || []).map((h: string) => "#" + h.replace(/^#+/, "")).join(" ")}</div></div>}
           {fb && <div className="px-3 py-2 text-[11px] text-[var(--color-muted)] border-t border-[var(--color-line)]">👍 Sviđa mi se · 💬 Komentar · ↗ Podeli</div>}
         </>}
       </div>
@@ -228,7 +228,7 @@ function TikTokPhone({ so, i, setI }: { so: any; i: number; setI: (n: number) =>
           <div className="absolute left-3 right-12 bottom-3 text-white text-[11px] leading-snug drop-shadow">
             <div className="font-semibold mb-0.5">@cliche.rs</div>
             <div className="line-clamp-3">{so.caption}</div>
-            <div className="font-semibold line-clamp-1">{(so.hashtags || []).map((h: string) => "#" + h.replace(/^#/, "")).join(" ")}</div>
+            <div className="font-semibold line-clamp-1">{(so.hashtags || []).map((h: string) => "#" + h.replace(/^#+/, "")).join(" ")}</div>
             <div className="mt-1 opacity-80">♫ zvuk se bira u TikToku</div></div>
           {n > 1 && <><button className="absolute inset-0" onClick={() => setI((i + 1) % n)} aria-label="sledeći" />
             <div className="absolute bottom-[92px] inset-x-0 flex justify-center gap-1 pointer-events-none">{so.assets.map((_: any, k: number) =>

@@ -211,7 +211,7 @@ function EditModal({ v, id, onClose }: { v: any; id: string; onClose: () => void
 
 export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
   const t = useT(); const u = useUser(); const a = useAsync();
-  const [i, setI] = useState(0); const [edit, setEdit] = useState(false); const [cap, setCap] = useState(s.caption); const [tags, setTags] = useState((s.hashtags || []).join(" "));
+  const [i, setI] = useState(0); const [edit, setEdit] = useState(false); const [cap, setCap] = useState(s.caption); const [tags, setTags] = useState((s.hashtags || []).map((h: string) => "#" + h.replace(/^#+/, "")).join(" "));
   const [when, setWhen] = useState(nextSlot());
   const assets = s.assets || [];
   const story = s.channel === "instagram_story" || s.channel === "tiktok";
@@ -227,10 +227,10 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
       <div className="p-4 text-sm">
         {edit ? <><textarea className="input" rows={6} value={cap} onChange={e => setCap(e.target.value)} />
           <input className="input mt-2" value={tags} onChange={e => setTags(e.target.value)} placeholder="#hashtag #drugi" />
-          <div className="flex gap-2 mt-2"><button className="btn btn-primary btn-sm" onClick={() => a.run(async () => { await patch(`/api/social/${s.id}`, { caption: cap, hashtags: tags.split(/\s+/).map((x: string) => x.replace(/^#/, "")).filter(Boolean) }); setEdit(false); onChange(); })}>{t("save")}</button>
+          <div className="flex gap-2 mt-2"><button className="btn btn-primary btn-sm" onClick={() => a.run(async () => { await patch(`/api/social/${s.id}`, { caption: cap, hashtags: tags.split(/\s+/).map((x: string) => x.replace(/^#+/, "")).filter(Boolean) }); setEdit(false); onChange(); })}>{t("save")}</button>
             <button className="btn btn-ghost btn-sm" onClick={() => setEdit(false)}>{t("cancel")}</button></div></>
           : <><p className="whitespace-pre-wrap">{s.caption || (s.slides || []).map((x: any) => x.title).join(" · ")}</p>
-            <p className="text-[var(--color-champagne-2)] mt-2">{(s.hashtags || []).map((h: string) => "#" + h).join(" ")}</p></>}
+            <p className="text-[var(--color-champagne-2)] mt-2">{(s.hashtags || []).map((h: string) => "#" + h.replace(/^#+/, "")).join(" ")}</p></>}
         <ErrorBox error={a.error} />
         {can(u, "approve") && ["awaiting_approval", "draft"].includes(s.state) && !edit && <div className="mt-3 space-y-2">
           <input type="datetime-local" className="input" value={when} onChange={e => setWhen(e.target.value)} />

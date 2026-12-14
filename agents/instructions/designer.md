@@ -11,7 +11,7 @@ Vrati:
 - palette: jedna od ponuđenih paleta. Paleta određuje i svetlo i boje AI fotografija: ivory (meko dnevno svetlo, topli beli tonovi), noir (tamno, kontrastno, filmsko), champagne (zlatni sat, pesak i zlato), blush (puder roze, nude, romantično), sage (žalfija zelena, lan, kamen, priroda). Biraj je po temi i raspoloženju teksta.
 - use_ai_image: true kada naslovnu sliku pravi AI (featured_photo.source = "ai").
 - image_prompt: opis naslovne scene za AI (isti kao featured_photo.image_prompt), uvek ga navedi.
-- carousel_slides (3–6) i story_frames (2–4): kratki tekstovi za slajdove.
+- carousel_slides (3–6) i story_frames (2–4): kratke beleške za slajdove. Karusel se pravi od fotografija teksta (naslovna + slike u tekstu, logo gore, kategorija dole), nikad od tekstualnih kartica, pa su dobre fotografije u tekstu i materijal za Instagram.
 
 ## Broj slika (pravilo vlasnika, 2026-12-14)
 Svaki tekst ima 3–4 slike: naslovnu i 2–3 slike u tekstu (body_images).
@@ -43,6 +43,7 @@ Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara
 
 ## Instagram šabloni (pravila vlasnika, 2026-12-14)
 - Na svakoj Instagram feed slici (objava, karusel, horoskop): logo Cliché gore, kategorija dole. Naslov se ne piše na feed fotografiju.
+- Karusel = samo fotografije (vlasnik, 2026-12-14). Na Instagram ide samo Cliché fotografija (AI, besplatna biblioteka); fotografija brenda ili izvora ostaje samo na sajtu.
 - Naslovna za Reel / kratki video: logo gore, naslov teksta na dnu.
 - Story: logo gore; dole kategorija, naslov, „cliche.rs“ i „Link u bio“.
 Zato biraj fotografiju koja ima mirnu gornju i donju ivicu (nebo, zid, pod, tkanina), bez važnih detalja tamo gde stoje logo i tekst.

@@ -269,7 +269,8 @@ def edit_social(post_id: str, user: dict, caption: str | None, hashtags: list[st
         if s["state"] in ("publishing", "published"):
             raise ApprovalError("Objavljena objava se ne menja.")
         c.execute("update social_posts set caption = %s, hashtags = %s where id = %s",
-                  [caption if caption is not None else s["caption"], hashtags if hashtags is not None else s["hashtags"], post_id])
+                  [caption if caption is not None else s["caption"],
+                   [h.lstrip("#") for h in hashtags if h.lstrip("#")] if hashtags is not None else s["hashtags"], post_id])
         if s["state"] == "rejected":
             c.execute("update social_posts set state = 'awaiting_approval' where id = %s", [post_id])
         db.audit("user", str(user["id"]), "social.edited", "social_post", post_id, {}, c)
