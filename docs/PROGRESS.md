@@ -118,7 +118,7 @@ uploaded to WordPress), credit "Foto: <author> / Pixabay" with link, largeImageU
 ## TikTok channel (2026-12-14, migration 015)
 - `publish_channel` gets `tiktok`, its own integration `tiktok` (test mode). Teodora (social) writes title, caption, 3–6 hashtags, 3–6 slides and a video idea; Nina's slides use template `tiktok_photo` (1080×1920, text and logo kept out of TikTok's caption/buttons area). Horoscope reuses the 7 carousel cards.
 - Adapter `api/app/adapters/tiktok.py`: photo post (PULL_FROM_URL, JPEG copies), publish_id saved before polling, reconcile by status; FAILED = definite failure, lost answer = unknown (never auto-retried).
-- Canva brand template for `tiktok_photo` not made yet (`seed.CANVA_PENDING`): internal renderer draws it.
+- `tiktok_photo` follows the owner's Canva design "Cliche Tik Tok" (DAG_ys6KHPI, folder "Cliché Studio šabloni"): full-screen photo, cliché. logo on top, white capitals + bold category; slides without a photo are black. Drawn by the internal renderer (layout `full_bleed`); no Canva brand template yet (`seed.CANVA_PENDING`): the connector cannot edit those designs.
 
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,

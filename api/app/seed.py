@@ -162,9 +162,10 @@ def _layout(kind: str) -> dict:
         return {**base, "image_area": [0, 0, 1, 0.55], "text_area": [0.1, 0.6, 0.9, 0.9], "kicker_size": 0.022,
                 "title_size": 0.05, "body_size": 0.03, "align": "center", "swipe_hint": "Pročitaj na cliche.rs"}
     if kind == "tiktok_photo":
-        # TikTok covers the bottom ~20 % (caption, sound) and the right edge (buttons): text and logo stay clear of both
-        return {**base, "image_area": [0, 0, 1, 0.5], "text_area": [0.09, 0.535, 0.83, 0.775], "kicker_size": 0.02,
-                "title_size": 0.04, "body_size": 0.026, "align": "center", "logo_at": [0.46, 0.785]}
+        # the owner's "Cliche Tik Tok" design: full-screen photo, logo on top, white capitals, category under the
+        # headline; text ends above TikTok's caption area (bottom ~20 %)
+        return {"full_bleed": True, "text_area": [0.1, 0.5, 0.88, 0.79], "kicker_size": 0.03, "title_size": 0.034,
+                "body_size": 0.024}
     if kind == "horoscope_ig":
         return {**base, "image_area": None, "text_area": [0.1, 0.18, 0.9, 0.9], "kicker_size": 0.03,
                 "title_size": 0.08, "body_size": 0.034, "align": "center", "zodiac_glyph": True}
