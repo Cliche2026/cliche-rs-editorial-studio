@@ -19,7 +19,7 @@ PALETTES = {
 ZODIAC_GLYPHS = {"ovan": "♈", "bik": "♉", "blizanci": "♊", "rak": "♋", "lav": "♌", "devica": "♍", "vaga": "♎",
                  "skorpija": "♏", "strelac": "♐", "jarac": "♑", "vodolija": "♒", "ribe": "♓"}
 
-_SERIF_CANDIDATES = ["PlayfairDisplay*.ttf", "Cormorant*.ttf", "*Serif*.ttf", "*serif*.otf"]
+_SERIF_CANDIDATES = ["PlayfairDisplay-VF.ttf", "Cormorant*.ttf", "*Serif*.ttf", "*serif*.otf"]
 _SYS_SERIF = ["/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
               "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]
 _SYS_SANS = ["/usr/share/fonts/opentype/inter/Inter-Medium.otf",
@@ -328,6 +328,9 @@ def render(template: dict, content: dict, photo: bytes | None = None, report: di
     Body paragraphs are split on blank lines. report (optional dict) gets overflow=True when some text did not fit."""
     W, H = template["width"], template["height"]
     L = template.get("layout") or {}
+    if L.get("look") == "cliche":   # owner's template review 2026-12-14 (services/cliche_look.py)
+        from . import cliche_look
+        return cliche_look.render(template, content, photo, report)
     if L.get("full_bleed"):
         return _render_full_bleed(W, H, L, content, photo, report)
     if L.get("style") == "ig":

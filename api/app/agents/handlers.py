@@ -926,12 +926,13 @@ def horoscope_carousel(v: dict) -> tuple[list[dict], list[tuple[str, dict, None]
             body = "\n\n".join(f"{names.get(k, k).upper()}: {_short(s.get('general', ''), limit)}" for k, s in g)
             report: dict = {}
             if tpl:
-                renderer.render(tpl, {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir"}, None, report)
+                renderer.render(tpl, {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir",
+                                      "signs": [k for k, _ in g]}, None, report)
             if not report.get("overflow"):
                 break
         slides.append({"title": title, "text": body, "signs": [k for k, _ in g]})
         cards.append(("horoscope_ig", {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir",
-                                       "page": n + 2, "total": total}, None))
+                                       "signs": [k for k, _ in g], "page": n + 2, "total": total}, None))
     return slides, cards
 
 
@@ -1045,7 +1046,10 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
             post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"],
                  tt.get("hashtags") or o["instagram_feed"].get("hashtags", []), tslides,
                  [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""), "body": sl.get("text", ""),
-                                    "palette": pal}, shots[i] if i < len(shots) else None) for i, sl in enumerate(tslides)])
+                                    "palette": pal, "page": i + 1},
+                   # T01 in the owner's review repeats the cover photo when a slide has none of its own
+                   shots[i % len(shots)] if shots else None)
+                  for i, sl in enumerate(tslides)])
     reel = {"reel_concept": o.get("reel_concept", ""), "tiktok_video_concept": (o.get("tiktok") or {}).get("video_concept", "")}
     if a["kind"] != "horoscope":
         try:  # cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it)

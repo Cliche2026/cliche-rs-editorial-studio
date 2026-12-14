@@ -61,6 +61,8 @@ def test_story_image_keeps_space_for_link_sticker_and_has_no_bio_text():
     W, H = im.size
     safe_bottom = tpl["layout"]["safe"][1]
     lo, hi = int(H * (safe_bottom - renderer.STORY_STICKER_SPACE + 0.015)), int(H * safe_bottom)  # glyph overhang
-    bright = [y for y in range(lo, hi) if max(im.getpixel((x, y)) for x in range(0, W, 3)) > 160]
-    assert not bright      # the sticker zone under the title is empty
+    # the sticker zone under the title is empty: one even colour (the ivory panel of the owner's new look), no text
+    ground = im.getpixel((W // 2, lo))
+    ink = [y for y in range(lo, hi) if any(abs(im.getpixel((x, y)) - ground) > 24 for x in range(0, W, 3))]
+    assert not ink
     assert not hasattr(renderer, "STORY_BIO")

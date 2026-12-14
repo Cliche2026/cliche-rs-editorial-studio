@@ -153,9 +153,12 @@ def test_social_package_gets_reel_cover_and_category(monkeypatch):
 
 
 def test_owner_canva_templates_used_for_ig_and_never_without_photo(monkeypatch):
-    assert _tpl("ig_post")["canva_brand_template_id"] == "EAHdvff-zAQ" and _tpl("ig_post")["engine"] == "canva"
+    # owner 2026-12-14 (template review): the Studio draws the new look; his Canva templates keep their IDs and are
+    # used again when a format is switched back to Canva
+    assert _tpl("ig_post")["canva_brand_template_id"] == "EAHdvff-zAQ" and _tpl("ig_post")["engine"] == "internal"
     assert _tpl("ig_story")["canva_brand_template_id"] == "EAHdvegfEIY"
     assert _tpl("ig_reel_cover")["canva_brand_template_id"] == "EAHdvc0SNUY"
+    db.exec("update design_templates set engine = 'canva' where key = 'ig_post'")
     calls = []
     monkeypatch.setattr(h, "is_live", lambda k: True)
     monkeypatch.setattr(h.canva_ad, "autofill_and_export", lambda tid, fields, title, photo, w, h_, agent: calls.append((tid, fields)) or b"png")
@@ -164,3 +167,4 @@ def test_owner_canva_templates_used_for_ig_and_never_without_photo(monkeypatch):
     n = len(calls)
     _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, None)  # sample photo must never ship
     assert origin == "template_render" and len(calls) == n
+    db.exec("update design_templates set engine = 'internal' where key = 'ig_post'")

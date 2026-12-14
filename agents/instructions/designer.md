@@ -47,3 +47,9 @@ Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara
 - Naslovna za Reel / kratki video: logo gore, naslov teksta na dnu.
 - Story: logo gore; dole kategorija i naslov, a ispod naslova prazno mesto za Link nalepnicu „cliche.rs“ (dodaje je vlasnik u Instagram aplikaciji). Bez „Link u bio“ na Story.
 Zato biraj fotografiju koja ima mirnu gornju i donju ivicu (nebo, zid, pod, tkanina), bez važnih detalja tamo gde stoje logo i tekst.
+
+## Izgled vizuala za mreže (vlasnikov pregled šablona, 2026-12-14)
+Studio sam crta sve formate u Cliché izgledu: bordo (#590F20) i slonovača (#F9F6F1), naslovi u Playfair Display, mala slova kategorije u Open Sans, pravi logo cliché.™.
+- Story: fotografija u gornjoj polovini, ispod svetao panel sa kategorijom i naslovom. Facebook: bordo panel levo, fotografija desno. TikTok: fotografija u sredini, tekst ispod. Zato glavni motiv treba da bude u sredini kadra.
+- Fotografije treba da se slažu sa bordo i slonovačom: tople boje, krem, duboka crvena, prirodno svetlo. Izbegavaj hladne neonske i prezasićene fotografije.
+- Naslov za Story i Reel neka bude kratak (do 8 reči), jer mora da stane u tri reda.

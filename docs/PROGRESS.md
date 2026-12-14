@@ -146,6 +146,17 @@ Designer makes a photo itself when no fitting brand or free photo is found.
   are followed on the same site (`press_links`, 2 per page, MAX_PAGES 6).
 - Designer instructions upgraded once on existing servers (AGENT_UPGRADES, note "Profesionalne slike …").
 
+## Social visuals in the owner's template look (2026-12-14, no migration)
+Owner sent a template review made with ChatGPT ("Šabloni za društvene mreže", 24 templates for 8 networks) and asked that
+Nina's social visuals look the same. `services/cliche_look.py` draws them (free, no Canva needed): burgundy `#590F20` and
+ivory `#F9F6F1`, Playfair Display + Open Sans (OFL, brand/fonts), the real logo `brand/logo.png` (from the review's header).
+- Feed / carousel slides = F01 (photo, logo top, category bottom; title stays in the caption: owner's rule), Story = S02
+  (photo, ivory panel, category, title, free space for the Link sticker), Reel cover = V01, TikTok = T01 (cover + numbered
+  tips on alternating panels, the photo repeats when a slide has none), Facebook = L01 (1200x630 burgundy panel + photo),
+  horoscope = H01/H02/H03 (zodiac symbol tiles). A frame without a photo becomes a burgundy text card.
+- `seed._upgrade_cliche_look` switches these formats once to the new layout and to engine `internal`; the owner's Canva
+  template IDs stay stored, so a Canva version of the new look can be switched on per format later.
+
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,
 n8n import + publish of WF00–WF05, timers firing (WF00, WF02 ran on schedule), WF10 full day via n8n (8 signed calls OK), nightly backup OK.
