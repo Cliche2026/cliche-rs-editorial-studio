@@ -27,7 +27,7 @@ def _bright_rows(png: bytes, y0: float, y1: float) -> int:
     W, H = im.size
     rows = 0
     for y in range(int(y0 * H), int(y1 * H)):
-        if max(im.getpixel((x, y)) for x in range(0, W, 3)) > 235:
+        if max(im.getpixel((x, y)) for x in range(0, W, 3)) > 160:  # logo (beige) and text are lighter than the test photo
             rows += 1
     return rows
 
@@ -150,3 +150,17 @@ def test_social_package_gets_reel_cover_and_category(monkeypatch):
     assert feed["category"] == "Moda"
     assert {k for k, _ in seen} >= {"ig_post", "ig_story", "ig_reel_cover"}
     assert all(c["category"] == "Moda" for k, c in seen if k in ("ig_story", "ig_reel_cover"))
+
+
+def test_owner_canva_templates_used_for_ig_and_never_without_photo(monkeypatch):
+    assert _tpl("ig_post")["canva_brand_template_id"] == "EAHdvff-zAQ" and _tpl("ig_post")["engine"] == "canva"
+    assert _tpl("ig_story")["canva_brand_template_id"] == "EAHdvegfEIY"
+    assert _tpl("ig_reel_cover")["canva_brand_template_id"] == "EAHdvc0SNUY"
+    calls = []
+    monkeypatch.setattr(h, "is_live", lambda k: True)
+    monkeypatch.setattr(h.canva_ad, "autofill_and_export", lambda tid, fields, title, photo, w, h_, agent: calls.append((tid, fields)) or b"png")
+    _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, _photo())
+    assert origin == "canva" and calls[-1] == ("EAHdvff-zAQ", {"TITLE": "T", "KICKER": "MODA", "BODY": ""})
+    n = len(calls)
+    _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, None)  # sample photo must never ship
+    assert origin == "template_render" and len(calls) == n

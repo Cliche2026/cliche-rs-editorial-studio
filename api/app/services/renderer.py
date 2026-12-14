@@ -101,6 +101,7 @@ def _cover(photo: Image.Image, w: int, h: int) -> Image.Image:
 
 
 LIGHT = "#FAF7F2"
+BRAND_BEIGE = "#C7B299"  # logo and feed category colour in the owner's Canva designs
 STORY_LINK = "cliche.rs"
 STORY_BIO = "Link u bio"
 
@@ -160,7 +161,7 @@ def _render_ig(template: dict, content: dict, photo: bytes | None, report: dict 
         _shade(img, 0, 0.24, 120, 0)
         _shade(img, 0.42 if bottom != "category" else 0.7, 1, 0, 200)
     fg = LIGHT if on_photo else pal["fg"]
-    accent = LIGHT if on_photo else pal["accent"]
+    accent = BRAND_BEIGE if on_photo and bottom == "category" else LIGHT if on_photo else pal["accent"]
     muted = "#E8E1D6" if on_photo else pal["muted"]
     d = ImageDraw.Draw(img)
     safe_top, safe_bottom = L.get("safe", [0.05, 0.95])
@@ -176,7 +177,7 @@ def _render_ig(template: dict, content: dict, photo: bytes | None, report: dict 
         d.text(((W - d.textlength(ln, font=f)) / 2, y), ln, font=f, fill=_hex(fill))
 
     logo_h = int(H * L.get("logo_size", 0.034))
-    logo_bottom = _draw_logo(img, W / 2, int(H * safe_top), logo_h, fg)
+    logo_bottom = _draw_logo(img, W / 2, int(H * safe_top), logo_h, BRAND_BEIGE if on_photo else fg)
     d = ImageDraw.Draw(img)
     label = content.get("label") or L.get("label")
     if label:

@@ -205,8 +205,9 @@ CANVA_BRAND_TEMPLATES = {
 # still have the older layout (no "style"), together with the Canva brand template made for the new layout
 # (None: the internal renderer draws it until a matching Canva template exists).
 IG_TEMPLATE_UPGRADES = {
-    "ig_post": None, "sponsored_ig": None, "ig_carousel": None, "horoscope_ig": None,
-    "ig_story": None, "horoscope_story": None, "ig_reel_cover": None,
+    # owner's own designs in Canva folder "Cliché Studio šabloni" (2026-12-14), tagged IMAGE / KICKER / TITLE
+    "ig_post": "EAHdvff-zAQ", "sponsored_ig": None, "ig_carousel": None, "horoscope_ig": None,
+    "ig_story": "EAHdvegfEIY", "horoscope_story": None, "ig_reel_cover": "EAHdvc0SNUY",
 }
 
 

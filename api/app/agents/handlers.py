@@ -482,10 +482,14 @@ def _ai_images_today() -> int:
 def _render_png(template_key: str, content: dict, photo: bytes | None) -> tuple[dict, bytes, str]:
     """Canva brand template when Canva is live (only the Designer uses Canva), otherwise the internal renderer."""
     tpl = db.one("select * from design_templates where key = %s and active", [template_key])
-    if tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva"):
+    L = tpl.get("layout") or {}
+    # an Instagram photo template without a photo would keep Canva's sample photo: draw it here instead
+    needs_photo = L.get("style") == "ig" and L.get("photo", True)
+    if tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva") and not (needs_photo and photo is None):
         try:
-            fields = {"TITLE": content.get("title", ""), "KICKER": content.get("category") or content.get("kicker", ""),
-                      "CATEGORY": content.get("category") or content.get("kicker", ""), "BODY": content.get("body", "")}
+            cat = (content.get("category") or content.get("kicker") or "")
+            fields = {"TITLE": content.get("title", ""), "KICKER": cat.upper() if L.get("style") == "ig" else cat,
+                      "BODY": content.get("body", "")}
             return tpl, canva_ad.autofill_and_export(tpl["canva_brand_template_id"], fields, content.get("title", "Cliché"),
                                                      photo, tpl["width"], tpl["height"], agent="designer"), "canva"
         except Exception as e:  # Canva failure falls back to the internal renderer
