@@ -54,7 +54,7 @@ export const STATE_LABELS: Record<string, [string, string]> = {
 };
 export const CHANNEL_LABELS: Record<string, string> = {
   website: "cliche.rs", instagram_feed: "Instagram objava", instagram_carousel: "Instagram karusel",
-  instagram_story: "Instagram Story", facebook: "Facebook",
+  instagram_story: "Instagram Story", facebook: "Facebook", tiktok: "TikTok",
 };
 export function useStateLabel() {
   const { lang } = useContext(LangCtx);

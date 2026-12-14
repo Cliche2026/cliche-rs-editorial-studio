@@ -487,23 +487,28 @@ def _ai_images_today() -> int:
     return db.val("select count(*) from visual_assets where origin = 'ai_generated' and created_at >= date_trunc('day', now())")
 
 
+def _render_png(template_key: str, content: dict, photo: bytes | None) -> tuple[dict, bytes, str]:
+    """Canva brand template when Canva is live (only the Designer uses Canva), otherwise the internal renderer."""
+    tpl = db.one("select * from design_templates where key = %s and active", [template_key])
+    L = tpl.get("layout") or {}
+    # an Instagram photo template without a photo would keep Canva's sample photo: draw it here instead
+    needs_photo = L.get("style") == "ig" and L.get("photo", True)
+    if tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva") and not (needs_photo and photo is None):
+        try:
+            cat = (content.get("category") or content.get("kicker") or "")
+            fields = {"TITLE": content.get("title", ""), "KICKER": cat.upper() if L.get("style") == "ig" else cat,
+                      "BODY": content.get("body", "")}
+            return tpl, canva_ad.autofill_and_export(tpl["canva_brand_template_id"], fields, content.get("title", "Cliché"),
+                                                     photo, tpl["width"], tpl["height"], agent="designer"), "canva"
+        except Exception as e:  # Canva failure falls back to the internal renderer
+            notify.send("Canva nije uspela — korišćen rezervni šablon", str(e)[:300], "warning", "/visuals")
+    return tpl, renderer.render(tpl, content, photo), "template_render"
+
+
 def _render_asset(article_id: str | None, template_key: str, content: dict, photo: bytes | None, alt: str, *,
                   social_post_id: str | None = None, run_id: str | None = None, primary: bool = False,
                   origin_photo: str | None = None, photo_source: dict | None = None) -> dict:
-    tpl = db.one("select * from design_templates where key = %s and active", [template_key])
-    origin = "template_render"
-    data = None
-    if tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva"):
-        try:
-            data = canva_ad.autofill_and_export(tpl["canva_brand_template_id"],
-                                                {"TITLE": content.get("title", ""), "KICKER": content.get("kicker", ""),
-                                                 "BODY": content.get("body", "")}, content.get("title", "Cliché"), photo,
-                                                tpl["width"], tpl["height"], agent="designer")
-            origin = "canva"
-        except Exception as e:  # Canva failure falls back to the internal renderer
-            notify.send("Canva nije uspela — korišćen rezervni šablon", str(e)[:300], "warning", "/visuals")
-    if data is None:
-        data = renderer.render(tpl, content, photo)
+    tpl, data, origin = _render_png(template_key, content, photo)
     if origin_photo == "ai_generated" and origin == "template_render":
         origin = "ai_generated"
     path, h = storage.save(f"assets/{article_id or 'misc'}/{template_key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", data)
@@ -892,6 +897,7 @@ def _ai_image(prompt: str, run_id: str, size: str = INLINE_SIZE, quality: str = 
 
 # ======================================================================== 08 Social
 IG_CAROUSEL_MAX = 10      # Instagram Graph API: "Carousels are limited to 10 images, videos, or a mix of the two."
+TIKTOK_SLIDES_MAX = 6     # TikTok allows up to 35 photos; a short swipe keeps people to the last slide (link in profile)
 SIGNS_PER_CARD = 2        # 12 signs -> 6 cards + cover = 7 (review finding N05: cards[:10] dropped three signs)
 
 
@@ -942,6 +948,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     spec = a["design_spec"] or {}
     pal = spec.get("palette", "ivory")
     kicker = spec.get("kicker") or (cat["name_sr"].upper() if cat else "CLICHÉ")
+    category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
     title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
     photo = None
     try:
@@ -965,25 +972,49 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         post("instagram_carousel", o.get("instagram_carousel", {}).get("caption") or o["instagram_feed"]["caption"],
              o["instagram_feed"].get("hashtags", []), slides, cards)
         post("instagram_story", "", [], o["instagram_story"]["frames"],
-             [("horoscope_story", {"kicker": "HOROSKOP", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)])
+             [("horoscope_story", {"category": "Horoskop", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)])
         post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": "noir"}, None)])
+        tt = o.get("tiktok") or {}
+        # the same cards as the Instagram carousel: every sign stays readable (TikTok shows 4:5 photos as they are)
+        post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"], tt.get("hashtags") or o["instagram_feed"].get("hashtags", []),
+             slides, cards)
     else:
+        # owner's rules 2026-12-14: every Instagram image has the Cliché logo at the top and the category at the bottom;
+        # a Story also has the title, cliche.rs and "Link u bio" (the bio link is the Lnk.Bio page)
         post("instagram_feed", o["instagram_feed"]["caption"], o["instagram_feed"].get("hashtags", []), [],
-             [("ig_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
+             [("ig_post", {"category": category, "title": title, "palette": pal}, photo)])
         car = o.get("instagram_carousel") or {}
         slides = car.get("slides") or spec.get("carousel_slides") or []
         if slides:
             n = len(slides[:7])
             post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), slides[:7],
-                 [("ig_carousel", {"kicker": kicker if i == 0 else "", "title": s.get("title", ""), "body": s.get("text", ""),
+                 [("ig_carousel", {"category": category, "title": s.get("title", ""), "body": s.get("text", ""),
                                    "palette": pal, "page": i + 1, "total": n}, None) for i, s in enumerate(slides[:7])])
         frames = o["instagram_story"]["frames"][:4]
         post("instagram_story", "", [], frames,
-             [("ig_story", {"kicker": kicker, "title": f.get("title", ""), "body": f.get("text", ""), "palette": pal}, photo if i == 0 else None)
+             [("ig_story", {"category": category, "title": title if i == 0 else (f.get("title") or title),
+                            "body": f.get("text", ""), "palette": pal}, photo)
               for i, f in enumerate(frames)])
         post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
-    db.exec("update articles set state = 'awaiting_approval', meta = meta || %s where id = %s",
-            [{"reel_concept": o.get("reel_concept", "")}, article_id])
+        tt = o.get("tiktok") or {}
+        # an older agent version without a TikTok part: the carousel slides (or story frames) become the TikTok slides
+        tslides = (tt.get("slides") or car.get("slides") or frames)[:TIKTOK_SLIDES_MAX]
+        if tslides:
+            tslides = [{**tslides[0], "title": tslides[0].get("title") or title, "post_title": _short(tt.get("title") or title, 90)}] + tslides[1:]
+            post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"],
+                 tt.get("hashtags") or o["instagram_feed"].get("hashtags", []), tslides,
+                 [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""), "body": sl.get("text", ""),
+                                    "palette": pal}, photo if i == 0 else None) for i, sl in enumerate(tslides)])
+    reel = {"reel_concept": o.get("reel_concept", ""), "tiktok_video_concept": (o.get("tiktok") or {}).get("video_concept", "")}
+    if a["kind"] != "horoscope":
+        try:  # cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it)
+            _, png, origin = _render_png("ig_reel_cover", {"category": category, "title": title, "palette": pal}, photo)
+            path, _h = storage.save(f"assets/{article_id}/reel-cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", png)
+            reel["reel_cover"] = {"path": path, "origin": origin}
+        except Exception as e:  # noqa: BLE001  the cover is extra material: it never stops the package
+            reel["reel_cover_error"] = str(e)[:200]
+    db.exec("update articles set state = 'awaiting_approval', meta = (meta - 'reel_cover' - 'reel_cover_error') || %s where id = %s",
+            [reel, article_id])
     notify_when_all_ready()
     return {"run_id": res.run_id, "social_posts": created}
 

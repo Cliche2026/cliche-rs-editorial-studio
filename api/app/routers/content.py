@@ -238,7 +238,8 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
     return {"article": a, "version": v, "versions": versions, "reviews": reviews, "assets": assets, "social": social,
             "body_parts": body_parts(v["body_md"] if v else "", assets),
             "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
-            "current_hash": current_hash, "topic": topic, "origin": article_origin(a)}
+            "current_hash": current_hash, "topic": topic, "origin": article_origin(a),
+            "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None}
 
 
 ASSIGNERS = {"owner": "vlasnik", "agent": "agent (Vesna, automatski izbor)", "quality_control": "kontrola kvaliteta (revizija)"}

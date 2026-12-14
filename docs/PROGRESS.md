@@ -27,6 +27,7 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-1
 | OpenAI (text, images, embeddings) | API key on a Cliché-owned account, spending limit set in OpenAI | prices verified 2026-12-09; first live call needs owner OK |
 | WordPress | dedicated Author user + application password; helper plugin on a **staging copy** first | plugin must not go on live site without explicit OK |
 | Meta (IG + FB) | Meta app, Page + IG Business link, long-lived Page token with publish + insights scopes | |
+| TikTok | App on developers.tiktok.com with Login Kit + Content Posting API (scopes user.info.basic, video.upload, video.publish), redirect `/api/integrations/tiktok/callback`, TIKTOK_CLIENT_KEY/SECRET in .env, then "Poveži TikTok nalog" in Podešavanja; studio domain verified in the TikTok portal (PULL_FROM_URL). Default post_mode MEDIA_UPLOAD = post lands in the TikTok inbox, owner adds sound and posts; DIRECT_POST only after TikTok audits the app (unaudited = private only) | |
 | Canva | App in canva.com/developers/apps ("Anyone on Canva"; team-only needs Enterprise), Canva REST APIs on, scopes listed in Visuals → Canva, redirect `/api/integrations/canva/callback`, client id/secret in .env, MFA on; 8 brand templates already made in the owner's Canva (folder "Cliché Studio šabloni", 2026-12-11; IDs in `api/app/seed.py` CANVA_BRAND_TEMPLATES; fields KICKER, TITLE, IMAGE, plus BODY on carousel/story/horoscope). **Only the Designer agent may call Canva (owner decision 2026-12-10; enforced in adapter + test).** The Claude chat Canva connector cannot be used by the deployed app | Autofill + brand templates are available on Canva Pro per canva.dev (account needs MFA). Programmatic templates are the fallback |
 | GA4 + Search Console | service account JSON, added to GA4 property and GSC | |
 | Telegram (notifications) | bot token + chat id | optional; dashboard notifications work without it |
@@ -94,6 +95,9 @@ Tests: `cd api && ../.venv/bin/python -m pytest -q tests` → 111 passed (2026-1
 Owner: featured image + 1–3 photos in the text (fashion/beauty 2–3, others 1–2), larger images. Source order by topic
 (owner's review of PR 10): official pages of the brand/place (press photos) → free library → AI. Never media sites.
 Free library: Pixabay (`PIXABAY_API_KEY`, integration "pixabay" Uživo; Pexels stopped issuing keys, kept as fallback).
+
+Instagram layouts (owner 2026-12-14): feed images = Cliché logo top + category bottom (no title); Reel / short video cover 9:16 = logo top + title bottom (Approvals → Mreže, download; Reels are not auto-published); Story = logo top, category, title, cliche.rs, "Link u bio". Feed post, Story and Reel cover use Canva brand templates made from the owner's own designs (folder "Cliché Studio šabloni": EAHdvff-zAQ feed, EAHdvegfEIY story, EAHdvc0SNUY reel; fields IMAGE/KICKER/TITLE; IG_TEMPLATE_UPGRADES in seed.py). Without a photo, or when Canva is not live, the internal renderer draws the same layout (`style: "ig"`). Real logo: put a transparent `brand/logo.png`, else a "cliché." wordmark is drawn.
+Lnk.Bio (migration 016, table bio_links): when an article is published on the site, its link is added at the top of the bio page (Private App, client_credentials). Integration "linkbio": test = recorded only; keep_last 0 = keep all. Failed adds: Podešavanja → Lnk.Bio → "Ponovo pošalji neuspele".
 Pixabay terms (checked 2026-12-12): searches cached 24 h (storage cache/pixabay), no hotlinking (photos downloaded and
 uploaded to WordPress), credit "Foto: <author> / Pixabay" with link, largeImageURL ≤ 1280 px, 100 requests/min.
 - Designer call 1 (plan): `featured_photo`, `brand_pages`, `body_images` (after_heading, source brand|stock|instagram|ai,
@@ -113,6 +117,11 @@ uploaded to WordPress), credit "Foto: <author> / Pixabay" with link, largeImageU
   on posts containing one; without it the blockquote is a plain link.
 - WordPress: each photo uploaded to media, placed at the end of its section (`images.compose`, same as the preview),
   `<figcaption>` caption + linked source. Featured 1600×900. Missing photos → `articles.meta.visual_note`.
+
+## TikTok channel (2026-12-14, migration 015)
+- `publish_channel` gets `tiktok`, its own integration `tiktok` (test mode). Teodora (social) writes title, caption, 3–6 hashtags, 3–6 slides and a video idea; Nina's slides use template `tiktok_photo` (1080×1920, text and logo kept out of TikTok's caption/buttons area). Horoscope reuses the 7 carousel cards.
+- Adapter `api/app/adapters/tiktok.py`: photo post (PULL_FROM_URL, JPEG copies), publish_id saved before polling, reconcile by status; FAILED = definite failure, lost answer = unknown (never auto-retried).
+- `tiktok_photo` follows the owner's Canva design "Cliche Tik Tok" (DAG_ys6KHPI, folder "Cliché Studio šabloni"): full-screen photo, cliché. logo on top, white capitals + bold category; slides without a photo are black. Drawn by the internal renderer (layout `full_bleed`); no Canva brand template yet (`seed.CANVA_PENDING`): the connector cannot edit those designs.
 
 ## Professional photos, 3–4 per text (2026-12-14, migration 018)
 Owner: every text gets 3–4 photos (featured + 2–3 in the text; fashion/beauty 3 in the text), professional quality; the

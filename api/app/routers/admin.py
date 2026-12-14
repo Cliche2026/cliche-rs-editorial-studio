@@ -412,6 +412,12 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             ok = r.status_code == 200
             set_status(key, "connected" if ok else "error", None if ok else r.text[:200])
             return {"ok": ok, "me": r.json()}
+        if key == "tiktok":
+            from ..adapters import tiktok
+            info = tiktok.creator_info()
+            set_status(key, "connected")
+            return {"ok": True, "account": info.get("creator_username"), "privacy_options": info.get("privacy_level_options"),
+                    "post_mode": integration("tiktok")["config"].get("post_mode", "MEDIA_UPLOAD")}
         if key == "pixabay":
             r = httpx.get("https://pixabay.com/api/", params={"key": secret("PIXABAY_API_KEY") or "", "q": "fashion", "per_page": 3},
                           timeout=20)
@@ -426,6 +432,9 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             return {"ok": ok, "remaining_this_month": r.headers.get("X-Ratelimit-Remaining")}
         if key == "canva":
             return canva_ad.capabilities()
+        if key == "linkbio":
+            from ..adapters import linkbio
+            return linkbio.check()
         if key == "n8n":
             last = db.one("""select count(*) n, max(started_at) last_at, count(*) filter (where status::text = 'failed') failed
                              from workflow_executions where started_at > now() - interval '24 hours'""")
@@ -444,6 +453,20 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
     return {"ok": True, "note": "no live check for this integration"}
 
 
+@router.get("/integrations/linkbio/links")
+def linkbio_links(user: dict = Depends(require("integrations_view"))):
+    return db.all("""select b.article_id, b.mode, b.state, b.title, b.url, b.error, b.created_at from bio_links b
+                     order by b.created_at desc limit 20""")
+
+
+@router.post("/integrations/linkbio/retry")
+def linkbio_retry(user: dict = Depends(require("integrations_view"))):
+    if user["role"] not in ("owner", "admin"):
+        raise HTTPException(403)
+    from ..adapters import linkbio
+    return {"results": linkbio.retry_failed()}
+
+
 @router.get("/integrations/canva/connect")
 def canva_connect(user: dict = Depends(require("integrations_view"))):
     if user["role"] not in ("owner", "admin"):
@@ -457,6 +480,26 @@ def canva_connect(user: dict = Depends(require("integrations_view"))):
 def canva_callback(code: str, state: str):
     canva_ad.finish_oauth(code, state)
     return RedirectResponse("/settings?canva=connected")
+
+
+@router.get("/integrations/tiktok/connect")
+def tiktok_connect(user: dict = Depends(require("integrations_view"))):
+    from ..adapters import tiktok
+    if user["role"] not in ("owner", "admin"):
+        raise HTTPException(403)
+    if not (secret("TIKTOK_CLIENT_KEY") and secret("TIKTOK_CLIENT_SECRET")):
+        raise HTTPException(400, "missing_secrets:TIKTOK_CLIENT_KEY,TIKTOK_CLIENT_SECRET")
+    db.audit("user", str(user["id"]), "integration.tiktok_connect", "integration", "tiktok", {})
+    return {"url": tiktok.start_oauth()}
+
+
+@router.get("/integrations/tiktok/callback")
+def tiktok_callback(code: str | None = None, state: str = "", error: str | None = None):
+    from ..adapters import tiktok
+    if error or not code:
+        return RedirectResponse("/settings?tiktok=denied")
+    tiktok.finish_oauth(code, state)
+    return RedirectResponse("/settings?tiktok=connected")
 
 
 @router.get("/integrations/google/connect")

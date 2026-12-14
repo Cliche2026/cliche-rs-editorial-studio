@@ -458,7 +458,7 @@ def busy_people(m: dict | None) -> dict[str, list[str]]:
 # ======================================================================== the presentation
 # One window, in order: topics, visuals, on the site, on social, publishing plan, sponsoring proposal, decision.
 # Everything comes from what the team already made: no AI call. Sponsoring is only a proposal: nothing is paid or started.
-CHANNEL_OFFSET_MIN = {"website": 0, "facebook": 15, "instagram_feed": 60, "instagram_carousel": 60, "instagram_story": 180}
+CHANNEL_OFFSET_MIN = {"website": 0, "facebook": 15, "instagram_feed": 60, "instagram_carousel": 60, "instagram_story": 180, "tiktok": 120}
 AUDIENCE = {
     "Lepota": "žene 20–45, Srbija, interesovanja: nega kože, šminka, kozmetika",
     "Moda": "žene 20–40, Beograd i Novi Sad, interesovanja: moda, šoping, modni brendovi",

@@ -55,7 +55,7 @@ AGENTS = [
     ("web_publisher", 7, "Objavljivanje na sajt", "WordPress Publishing", "Objavljuje samo odobren sadržaj",
      "none", "none", 0, 0, 0, 50, "enabled", False,
      [{"cron": "*/5 * * * *", "task": "publish_due", "label": "Objava zakazanog"}]),
-    ("social_media", 8, "Menadžer društvenih mreža", "Social Media Manager", "Objave za Instagram i Facebook",
+    ("social_media", 8, "Menadžer društvenih mreža", "Social Media Manager", "Objave za Instagram, Facebook i TikTok",
      "openai", "gpt-6.1-terra", 0.8, 4000, 1.5, 10, "enabled", False, []),
     ("growth_analytics", 9, "Rast i analitika", "Growth & Analytics", "Analiza rezultata i preporuke",
      "openai", "gpt-6-luna", 0.3, 4000, 1.0, 4, "enabled", False,
@@ -78,8 +78,14 @@ INTEGRATIONS = [
       "yoast_fields_via": "cliche-studio-helper plugin (needs authorisation)"}),
     ("meta", "Meta — Instagram i Facebook", True, ["META_PAGE_TOKEN"],
      {"graph_version": "v24.0", "page_id": None, "ig_user_id": None}),
+    # TikTok Content Posting API (photo posts). Unaudited apps may post only privately; "MEDIA_UPLOAD" sends the post to
+    # the Cliché account's TikTok inbox, where the owner adds a sound and posts it in the app; "DIRECT_POST" posts at once.
+    ("tiktok", "TikTok — objave (Content Posting API)", True,
+     ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REFRESH_TOKEN"],
+     {"post_mode": "MEDIA_UPLOAD", "privacy_level": "PUBLIC_TO_EVERYONE",
+      "auto_add_music": True, "username": None}),
     ("canva", "Canva Connect API", False, ["CANVA_CLIENT_ID", "CANVA_CLIENT_SECRET", "CANVA_REFRESH_TOKEN"],
-     {"brand_kit": None, "use_for_formats": ["ig_post", "ig_carousel", "ig_story", "fb_post", "horoscope_ig"]}),
+     {"brand_kit": None, "use_for_formats": ["ig_post", "ig_carousel", "ig_story", "fb_post", "horoscope_ig", "tiktok_photo"]}),
     ("ga4", "Google Analytics 4 (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"property_id": None}),
     ("gsc", "Google Search Console (čitanje)", False, ["GOOGLE_SERVICE_ACCOUNT_JSON"], {"site_url": "sc-domain:cliche.rs"}),
     ("wp_archive", "cliche.rs arhiva (javni REST, čitanje)", False, [], {"base_url": "https://cliche.rs", "per_page": 100}),
@@ -87,6 +93,10 @@ INTEGRATIONS = [
     # free photos, downloaded to our server (no hotlinking), author credited. 100 requests/min; searches cached 24 h
     ("pixabay", "Pixabay — besplatne fotografije", False, ["PIXABAY_API_KEY"], {"base_url": "https://pixabay.com/api/"}),
     ("pexels", "Pexels — besplatne fotografije", False, ["PEXELS_API_KEY"], {"base_url": "https://api.pexels.com/v1"}),
+    # the Instagram bio link page (owner 2026-12-14): each article live on cliche.rs is added at the top. Private App on
+    # lnk.bio/manage/developers; keep_last 0 = keep every link (only links the Studio added are ever removed)
+    ("linkbio", "Lnk.Bio — link u bio (Instagram)", True, ["LNKBIO_CLIENT_ID", "LNKBIO_CLIENT_SECRET"],
+     {"profile_url": None, "keep_last": 0, "with_image": True, "group_id": None}),
     ("telegram", "Telegram obaveštenja", False, ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"], {}),
     ("n8n", "n8n orkestracija", False, ["STUDIO_SERVICE_TOKEN"], {}),
 ]
@@ -97,7 +107,7 @@ SETTINGS = {
     "agents_paused": False,
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
-                   "fb_posts_per_day": 2, "horoscope_daily": True,
+                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": True,
                    # owner 2026-12-14: 3–4 photos per text; AI makes what brand and free photos don't cover
                    "ai_model_featured": "gpt-image-2.6-sunburst", "ai_model_inline": "gpt-image-2.6-flare"},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
@@ -146,19 +156,32 @@ def _layout(kind: str) -> dict:
     if kind == "web_featured":
         return {**base, "image_area": [0, 0, 0.58, 1], "text_area": [0.62, 0.12, 0.96, 0.88],
                 "kicker_size": 0.032, "title_size": 0.075, "align": "left"}
-    if kind in ("ig_post", "fb_post", "sponsored_ig"):
+    if kind == "fb_post":
         return {**base, "image_area": [0, 0, 1, 0.62], "text_area": [0.08, 0.66, 0.92, 0.95],
-                "kicker_size": 0.028, "title_size": 0.06, "align": "left",
+                "kicker_size": 0.028, "title_size": 0.06, "align": "left"}
+    # Instagram (owner's rules 2026-12-14): every feed image has the Cliché logo at the top and the category at the
+    # bottom; a Reel cover has the article title at the bottom; a Story has logo, category, title, cliche.rs and
+    # "Link u bio". "safe" keeps text inside what the grid crop and the app's buttons leave visible.
+    ig = {"style": "ig", "logo": True}
+    if kind in ("ig_post", "sponsored_ig"):
+        return {**ig, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022, "title_size": 0.062,
                 "label": "SPONZORISANO" if kind == "sponsored_ig" else None}
     if kind == "ig_carousel":
-        return {**base, "image_area": None, "text_area": [0.1, 0.2, 0.9, 0.85], "kicker_size": 0.03,
-                "title_size": 0.07, "body_size": 0.036, "align": "left", "page_numbers": True}
-    if kind == "ig_story":
-        return {**base, "image_area": [0, 0, 1, 0.55], "text_area": [0.1, 0.6, 0.9, 0.9], "kicker_size": 0.022,
-                "title_size": 0.05, "body_size": 0.03, "align": "center", "swipe_hint": "Pročitaj na cliche.rs"}
+        return {**ig, "photo": False, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022,
+                "title_size": 0.062, "body_size": 0.032, "align": "left", "page_numbers": True}
+    if kind == "tiktok_photo":
+        # the owner's "Cliche Tik Tok" design: full-screen photo, logo on top, white capitals, category under the
+        # headline; text ends above TikTok's caption area (bottom ~20 %)
+        return {"full_bleed": True, "text_area": [0.1, 0.5, 0.88, 0.79], "kicker_size": 0.03, "title_size": 0.034,
+                "body_size": 0.024}
     if kind == "horoscope_ig":
-        return {**base, "image_area": None, "text_area": [0.1, 0.18, 0.9, 0.9], "kicker_size": 0.03,
-                "title_size": 0.08, "body_size": 0.034, "align": "center", "zodiac_glyph": True}
+        return {**ig, "photo": False, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022,
+                "title_size": 0.07, "body_size": 0.032, "zodiac_glyph": True}
+    if kind == "ig_story":
+        return {**ig, "bottom": "story", "safe": [0.09, 0.85], "logo_size": 0.024, "kicker_size": 0.018,
+                "title_size": 0.04, "body_size": 0.021}
+    if kind == "ig_reel_cover":
+        return {**ig, "bottom": "title", "safe": [0.14, 0.86], "logo_size": 0.024, "title_size": 0.042}
     return base
 
 
@@ -167,15 +190,20 @@ TEMPLATES = [
     ("ig_post", "Instagram objava 4:5", "ig_post", 1080, 1350),
     ("ig_carousel", "Instagram karusel slajd 4:5", "ig_carousel", 1080, 1350),
     ("ig_story", "Instagram Story 9:16", "ig_story", 1080, 1920),
+    ("ig_reel_cover", "Instagram Reel / kratki video — naslovna 9:16", "ig_reel_cover", 1080, 1920),
     ("fb_post", "Facebook objava", "fb_post", 1200, 630),
     ("horoscope_ig", "Horoskop — Instagram kartica", "horoscope_ig", 1080, 1350),
     ("horoscope_story", "Horoskop — Story", "ig_story", 1080, 1920),
     ("sponsored_ig", "Sponzorisani sadržaj — Instagram", "sponsored_ig", 1080, 1350),
+    ("tiktok_photo", "TikTok foto slajd 9:16", "tiktok_photo", 1080, 1920),
 ]
 
 # Canva brand templates made in the owner's Canva account (folder "Cliché Studio šabloni") on 2026-12-11.
+# Formats still drawn by the internal renderer until their Canva brand template is made and approved by the owner.
+CANVA_PENDING = {"tiktok_photo"}
 # Data fields: KICKER, TITLE, IMAGE on all; BODY also on ig_carousel, ig_story, horoscope_ig, horoscope_story.
 # Used only when the Canva integration is live; otherwise the internal renderer draws the same layouts.
+# Instagram formats now take their Canva template from IG_TEMPLATE_UPGRADES (new layout of 2026-12-14).
 CANVA_BRAND_TEMPLATES = {
     "web_featured": "EAHdaKUXIFs",
     "ig_post": "EAHdaF3NKSc",
@@ -186,6 +214,28 @@ CANVA_BRAND_TEMPLATES = {
     "horoscope_story": "EAHdaJsprfc",
     "sponsored_ig": "EAHdaDyHlpQ",
 }
+
+# Instagram layouts by the owner's rules of 2026-12-14 (logo at the top; category at the bottom of feed images;
+# Reel title at the bottom; Story with category, title, cliche.rs and "Link u bio"). Applied once to servers that
+# still have the older layout (no "style"), together with the Canva brand template made for the new layout
+# (None: the internal renderer draws it until a matching Canva template exists).
+IG_TEMPLATE_UPGRADES = {
+    # owner's own designs in Canva folder "Cliché Studio šabloni" (2026-12-14), tagged IMAGE / KICKER / TITLE
+    "ig_post": "EAHdvff-zAQ", "sponsored_ig": None, "ig_carousel": None, "horoscope_ig": None,
+    "ig_story": "EAHdvegfEIY", "horoscope_story": None, "ig_reel_cover": "EAHdvc0SNUY",
+}
+
+
+def _upgrade_ig_templates(c) -> None:
+    for key, canva_id in IG_TEMPLATE_UPGRADES.items():
+        row = c.execute("select format, layout from design_templates where key = %s", [key]).fetchone()
+        if not row or (row["layout"] or {}).get("style") == "ig":
+            continue
+        c.execute("""update design_templates set layout = %s, canva_brand_template_id = %s, engine = %s,
+                     version = version + 1 where key = %s""",
+                  [Jsonb(_layout(key if key in ("horoscope_ig", "sponsored_ig") else row["format"])), canva_id,
+                   "canva" if canva_id else "internal", key])
+
 
 # Prices verified on developers.openai.com/api/docs/pricing on 2026-12-09 (USD per 1M tokens).
 PRICES = [
@@ -206,6 +256,9 @@ PRICES = [
 # the active version; the previous version stays in the history for rollback (Agenti → Verzije).
 AGENT_UPGRADES = [
     ("designer", "Slike u tekstu (1–3): brend/mesto → Pixabay/Pexels → AI, pregled slika pre izbora — 2026-12-12"),
+    ("designer", "Instagram: logo gore, kategorija dole; Reel naslov dole; Story sa linkom — 2026-12-14"),
+    ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
+    ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
 ]
 
@@ -273,7 +326,7 @@ def seed(owner_email: str | None = None, owner_password: str | None = None, owne
             c.execute("""insert into zodiac_signs values (%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict (key) do nothing""",
                       [key, o, sr, en, rng, el, mod, ruler, Jsonb(traits)])
         for key, name, fmt, w, h in TEMPLATES:
-            canva_id = CANVA_BRAND_TEMPLATES.get(key)
+            canva_id = IG_TEMPLATE_UPGRADES[key] if key in IG_TEMPLATE_UPGRADES else CANVA_BRAND_TEMPLATES.get(key)
             c.execute("""insert into design_templates(key, name, format, width, height, layout, engine, canva_brand_template_id)
                          values (%s,%s,%s,%s,%s,%s,%s,%s)
                          on conflict (key) do update set
@@ -284,6 +337,7 @@ def seed(owner_email: str | None = None, owner_password: str | None = None, owne
                                          then 'canva' else design_templates.engine end""",
                       [key, name, fmt, w, h, Jsonb(_layout(key if key in ("horoscope_ig", "sponsored_ig") else fmt)),
                        "canva" if canva_id else "internal", canva_id])
+        _upgrade_ig_templates(c)
         for prov, model, kind, i_, ci, o_, per_img, tier in PRICES:
             c.execute("""insert into model_prices(provider, model, kind, input_per_m_usd, cached_input_per_m_usd,
                          output_per_m_usd, per_image_usd, tier, verified_at, source_url)

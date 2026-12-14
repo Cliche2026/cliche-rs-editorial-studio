@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, patch, post, put } from "../api";
-import { useT } from "../i18n";
+import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
 import { Card, Empty, ErrorBox, Loading, Page, StateBadge, Tabs, TestBadge, dt, useAsync } from "../components/ui";
 
@@ -47,9 +47,9 @@ function General() {
         <Toggle label="Pauziraj sve agente" hint="Agenti ne pokreću nove zadatke (ručno pokretanje takođe blokirano)."
           on={!!data.agents_paused} disabled={!can(u, "settings")} onChange={v => save("agents_paused", v)} />
         <div className="label mt-3">Pauzirani kanali</div>
-        <div className="flex flex-wrap gap-2">{["wordpress", "instagram", "instagram_story", "facebook"].map(c =>
+        <div className="flex flex-wrap gap-2">{["website", "instagram_feed", "instagram_carousel", "instagram_story", "facebook", "tiktok"].map(c =>
           <label key={c} className="flex items-center gap-1.5 text-sm"><input type="checkbox" disabled={!owner} checked={paused.includes(c)}
-            onChange={e => save("paused_channels", e.target.checked ? [...paused, c] : paused.filter(p => p !== c))} />{c}</label>)}</div>
+            onChange={e => save("paused_channels", e.target.checked ? [...paused, c] : paused.filter(p => p !== c))} />{CHANNEL_LABELS[c]}</label>)}</div>
       </Card>
       <Card title="Pravila odobravanja">
         <p className="text-sm text-[var(--color-muted)] mb-3">Teme bira i pakete odobrava samo vlasnik. Niko drugi, ni urednik ni agent.</p>
@@ -168,6 +168,15 @@ function Integrations() {
                 {i.key === "canva" && tech && <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => {
                   const res: any = await api("/api/integrations/canva/connect"); location.href = res.url;
                 })}>Poveži Canva nalog</button>}
+                {i.key === "linkbio" && <button className="btn btn-ghost btn-sm" disabled={x.busy} onClick={() => x.run(async () => {
+                  const res = await api("/api/integrations/linkbio/links"); setResult({ ...result, [i.key]: res });
+                })}>Poslednji linkovi</button>}
+                {i.key === "linkbio" && tech && <button className="btn btn-ghost btn-sm" disabled={x.busy} onClick={() => x.run(async () => {
+                  const res = await post("/api/integrations/linkbio/retry"); setResult({ ...result, [i.key]: res }); refresh();
+                })}>Ponovo pošalji neuspele</button>}
+                {i.key === "tiktok" && tech && <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => {
+                  const res: any = await api("/api/integrations/tiktok/connect"); location.href = res.url;
+                })}>Poveži TikTok nalog</button>}
                 {(i.key === "ga4" || i.key === "gsc") && tech && <button className="btn btn-ghost btn-sm" onClick={() => x.run(async () => {
                   const res: any = await api("/api/integrations/google/connect"); location.href = res.url;
                 })}>Poveži Google nalog</button>}

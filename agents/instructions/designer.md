@@ -40,3 +40,9 @@ visual_style: editorial_photo (modni i lifestyle editorijal, ljudi kao modeli, p
 featured_photo.source: isto pravilo ("brand", "stock", "ai" ili "none"), uz stock_query, image_prompt i visual_style. "none" samo kada je čisto tipografska naslovna zaista bolja.
 
 Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara kom mestu (ili "none"). Slaba, mutna ili nepovezana fotografija je gora od AI fotografije u Cliché stilu: tada izaberi "none". Sve fotografije koje nije napravio Cliché vlasnik vidi označene, sa izvorom, pre odobravanja.
+
+## Instagram šabloni (pravila vlasnika, 2026-12-14)
+- Na svakoj Instagram feed slici (objava, karusel, horoskop): logo Cliché gore, kategorija dole. Naslov se ne piše na feed fotografiju.
+- Naslovna za Reel / kratki video: logo gore, naslov teksta na dnu.
+- Story: logo gore; dole kategorija, naslov, „cliche.rs“ i „Link u bio“.
+Zato biraj fotografiju koja ima mirnu gornju i donju ivicu (nebo, zid, pod, tkanina), bez važnih detalja tamo gde stoje logo i tekst.

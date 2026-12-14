@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 from .. import db
 from ..adapters import meta as meta_ad
 from ..adapters import notify
+from ..adapters import tiktok as tiktok_ad
 from ..adapters import wordpress as wp_ad
 from ..adapters.base import DefiniteFailure, EndpointNotAllowed, UnknownOutcome, is_live
 from . import checks
@@ -31,8 +32,13 @@ def _aware(when: datetime | None) -> datetime | None:
     return when
 
 
+def _integration(channel: str) -> str:
+    """Same mapping as channel_integration() in the database."""
+    return {"website": "wordpress", "tiktok": "tiktok"}.get(channel, "meta")
+
+
 def _mode(channel: str) -> str:
-    return "live" if is_live("wordpress" if channel == "website" else "meta") else "simulated"
+    return "live" if is_live(_integration(channel)) else "simulated"
 
 
 def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None) -> dict:
@@ -88,8 +94,8 @@ def cancel_test_jobs_on_go_live(integration_key: str, user: dict) -> int:
     """Review 2, finding 8: jobs scheduled while a channel was in test mode stay simulated forever. When the channel
     goes live they are cancelled (never silently turned live), the content goes back to 'approved' and the owner is
     told to schedule it again."""
-    channels = ["website"] if integration_key == "wordpress" else \
-        ["instagram_feed", "instagram_carousel", "instagram_story", "facebook"] if integration_key == "meta" else []
+    channels = {"wordpress": ["website"], "meta": ["instagram_feed", "instagram_carousel", "instagram_story", "facebook"],
+                "tiktok": ["tiktok"]}.get(integration_key, [])
     if not channels:
         return 0
     with db.tx() as c:
@@ -274,7 +280,7 @@ ADAPTERS = {"website": wp_ad}
 
 
 def _adapter(channel: str):
-    return wp_ad if channel == "website" else meta_ad
+    return {"wordpress": wp_ad, "tiktok": tiktok_ad}.get(_integration(channel), meta_ad)
 
 
 def process_job(job_id: str, worker: str = "api") -> dict:
@@ -303,6 +309,10 @@ def process_job(job_id: str, worker: str = "api") -> dict:
     db.exec("select complete_publication_job(%s, %s, %s, %s)", [job_id, res.external_id, res.url, Jsonb(res.response)])
     if job["mode"] == "live":
         notify.send("Objavljeno", f"{job['channel']}: {res.url or res.external_id}", "success", "/publishing")
+    if job["channel"] == "website" and job.get("article_id"):
+        from ..adapters import linkbio  # the new article goes to the top of the Instagram bio link page
+        linkbio.article_published(str(job["article_id"]), (gate["payload"] or {}).get("headline", ""), res.url, job["mode"],
+                                  (res.response or {}).get("featured_image_url") or None)
     return {"ok": True, "external_id": res.external_id, "url": res.url, "mode": job["mode"]}
 
 
