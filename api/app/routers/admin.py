@@ -432,6 +432,9 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             return {"ok": ok, "remaining_this_month": r.headers.get("X-Ratelimit-Remaining")}
         if key == "canva":
             return canva_ad.capabilities()
+        if key == "linkbio":
+            from ..adapters import linkbio
+            return linkbio.check()
         if key == "n8n":
             last = db.one("""select count(*) n, max(started_at) last_at, count(*) filter (where status::text = 'failed') failed
                              from workflow_executions where started_at > now() - interval '24 hours'""")
@@ -448,6 +451,20 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
         set_status(key, "error", str(e)[:200])
         return {"ok": False, "error": str(e)[:300]}
     return {"ok": True, "note": "no live check for this integration"}
+
+
+@router.get("/integrations/linkbio/links")
+def linkbio_links(user: dict = Depends(require("integrations_view"))):
+    return db.all("""select b.article_id, b.mode, b.state, b.title, b.url, b.error, b.created_at from bio_links b
+                     order by b.created_at desc limit 20""")
+
+
+@router.post("/integrations/linkbio/retry")
+def linkbio_retry(user: dict = Depends(require("integrations_view"))):
+    if user["role"] not in ("owner", "admin"):
+        raise HTTPException(403)
+    from ..adapters import linkbio
+    return {"results": linkbio.retry_failed()}
 
 
 @router.get("/integrations/canva/connect")

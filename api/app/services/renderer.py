@@ -148,13 +148,189 @@ def _render_full_bleed(W: int, H: int, L: dict, content: dict, photo: bytes | No
     return buf.getvalue()
 
 
+LIGHT = "#FAF7F2"
+BRAND_BEIGE = "#C7B299"  # logo and feed category colour in the owner's Canva designs
+STORY_LINK = "cliche.rs"
+STORY_BIO = "Link u bio"
+
+
+def _logo_file() -> Path | None:
+    """The real Cliché logo, if the owner put it in brand/ (transparent PNG); otherwise the wordmark is drawn."""
+    p = get_settings().fonts_dir.parent / "logo.png"
+    return p if p.exists() else None
+
+
+def _draw_logo(img: Image.Image, cx: float, top: int, height: int, color: str) -> int:
+    """Draws the Cliché logo centred on cx with its top at `top`; returns its bottom edge."""
+    f = _logo_file()
+    if f:
+        mark = Image.open(f).convert("RGBA")
+        w = int(mark.width * height / mark.height)
+        mark = mark.resize((w, height), Image.LANCZOS)
+        solid = Image.new("RGBA", mark.size, _hex(color) + (255,))
+        img.paste(solid, (int(cx - w / 2), top), mark.getchannel("A"))
+        return top + height
+    d = ImageDraw.Draw(img)  # stand-in wordmark in the brand serif, lower case like the logo
+    lf = font("serif", int(height * 1.7))
+    logo = "cliché."
+    l, t, r, b = d.textbbox((0, 0), logo, font=lf)
+    d.text((cx - (r - l) / 2 - l, top - t), logo, font=lf, fill=_hex(color))
+    return top + (b - t)
+
+
+def _shade(img: Image.Image, y0: float, y1: float, top_alpha: int, bottom_alpha: int) -> None:
+    """Vertical dark gradient between y0 and y1 (fractions of the height) so light text stays readable on a photo."""
+    W, H = img.size
+    a0, a1 = int(y0 * H), int(y1 * H)
+    if a1 <= a0:
+        return
+    col = Image.linear_gradient("L").resize((1, a1 - a0))
+    if top_alpha > bottom_alpha:
+        col = col.transpose(Image.FLIP_TOP_BOTTOM)
+    lo, hi = min(top_alpha, bottom_alpha), max(top_alpha, bottom_alpha)
+    mask = col.point(lambda v: lo + (hi - lo) * v // 255).resize((W, a1 - a0))
+    img.paste(Image.new("RGB", (W, a1 - a0), (10, 8, 6)), (0, a0), mask)
+
+
+def _render_ig(template: dict, content: dict, photo: bytes | None, report: dict | None) -> bytes:
+    """Instagram formats (owner's rules, 2026-12-14):
+    - feed (post, carousel, horoscope card): Cliché logo at the top, category at the bottom of every image;
+    - Reel / short video cover: logo at the top, the article title at the bottom;
+    - Story: logo at the top; category, title, cliche.rs and „Link u bio" at the bottom.
+    Everything stays inside Instagram's safe zone (profile/grid crops and the app's own buttons)."""
+    W, H = template["width"], template["height"]
+    L = template.get("layout") or {}
+    pal = PALETTES.get(content.get("palette") or "ivory", PALETTES["ivory"])
+    bottom = L.get("bottom", "category")
+    on_photo = bool(L.get("photo", True)) and photo is not None
+    img = Image.new("RGB", (W, H), _hex(pal["bg"]))
+    if on_photo:
+        img.paste(_cover(Image.open(io.BytesIO(photo)).convert("RGB"), W, H), (0, 0))
+        _shade(img, 0, 0.24, 120, 0)
+        _shade(img, 0.42 if bottom != "category" else 0.7, 1, 0, 200)
+    fg = LIGHT if on_photo else pal["fg"]
+    accent = BRAND_BEIGE if on_photo and bottom == "category" else LIGHT if on_photo else pal["accent"]
+    muted = "#E8E1D6" if on_photo else pal["muted"]
+    d = ImageDraw.Draw(img)
+    safe_top, safe_bottom = L.get("safe", [0.05, 0.95])
+    m = int(W * 0.08)
+    tw = W - 2 * m
+    category = (content.get("category") or content.get("kicker") or "").strip()
+    title = (content.get("title") or "").strip()
+
+    def lines(text: str, f, width: int = tw) -> list[str]:
+        return _wrap(d, text, f, width)
+
+    def centred(ln: str, f, y: int, fill: str) -> None:
+        d.text(((W - d.textlength(ln, font=f)) / 2, y), ln, font=f, fill=_hex(fill))
+
+    logo_h = int(H * L.get("logo_size", 0.034))
+    logo_bottom = _draw_logo(img, W / 2, int(H * safe_top), logo_h, BRAND_BEIGE if on_photo else fg)
+    d = ImageDraw.Draw(img)
+    label = content.get("label") or L.get("label")
+    if label:
+        sf = font("sans", int(H * 0.018))
+        lw = d.textlength(label, font=sf)
+        ly = logo_bottom + int(H * 0.015)
+        d.rectangle([(W - lw) / 2 - 12, ly, (W + lw) / 2 + 12, ly + sf.size + 14], fill=_hex(fg))
+        d.text(((W - lw) / 2, ly + 7), label, font=sf, fill=_hex(pal["bg"] if not on_photo else "#111111"))
+
+    # ---- bottom block, built upwards from the safe bottom edge
+    y_end = int(H * safe_bottom)
+    blocks: list[tuple[list[str], ImageFont.FreeTypeFont, str, float]] = []
+    kf = font("sans", int(H * L.get("kicker_size", 0.024)))
+    spaced = " ".join(category.upper()) if category else ""
+    if bottom == "category":
+        if spaced:
+            blocks.append(([spaced], kf, accent, 1.0))
+    elif bottom == "title":
+        tf = font("serif", int(H * L.get("title_size", 0.05)))
+        tl = lines(title, tf)[:4]
+        if len(lines(title, tf)) > 4 and report is not None:
+            report["overflow"] = True
+        blocks.append((tl, tf, fg, 1.12))
+    elif bottom == "story":
+        tf = font("serif", int(H * L.get("title_size", 0.042)))
+        if spaced:
+            blocks.append(([spaced], kf, accent, 1.0))
+        tl = lines(title, tf)
+        if len(tl) > 5 and report is not None:
+            report["overflow"] = True
+        blocks.append((tl[:5], tf, fg, 1.12))
+        if content.get("body"):
+            bf = font("sans", int(H * L.get("body_size", 0.022)))
+            bl = lines(content["body"], bf)
+            if len(bl) > 3 and report is not None:
+                report["overflow"] = True
+            blocks.append((bl[:3], bf, muted, 1.35))
+        lf = font("sans", int(H * 0.024))
+        blocks.append(([content.get("link_text") or STORY_LINK], lf, fg, 1.0))
+        blocks.append((["↑  " + (content.get("bio_text") or STORY_BIO).upper()], font("sans", int(H * 0.017)), accent, 1.0))
+    gap = int(H * 0.018)
+    extra = {len(blocks) - 2: int(H * 0.03)} if bottom == "story" else {}  # more air before cliche.rs
+    heights = [int(f.size * lh) * (len(ls) - 1) + f.size for ls, f, _, lh in blocks]
+    y = y_end - sum(heights) - gap * max(0, len(blocks) - 1) - sum(extra.values())
+    bottom_top = y
+    for i, ((ls, f, fill, lh), h) in enumerate(zip(blocks, heights)):
+        y += extra.get(i, 0)
+        for j, ln in enumerate(ls):
+            centred(ln, f, y + int(f.size * lh) * j, fill)
+        y += h + gap
+
+    # ---- middle: text slides (carousel / horoscope) or a title card when the post has no photo
+    middle_title = title if (not on_photo and bottom == "category") else ""
+    body = content.get("body") if bottom == "category" else None
+    if middle_title or body or (L.get("zodiac_glyph") and content.get("sign")):
+        x0 = m
+        top_lim, bot_lim = logo_bottom + int(H * 0.08), bottom_top - int(H * 0.05)
+        parts: list[tuple[list[str], ImageFont.FreeTypeFont, str, float, int]] = []
+        if L.get("zodiac_glyph") and content.get("sign"):
+            g = font("symbol", int(H * 0.08))
+            parts.append(([ZODIAC_GLYPHS.get(content["sign"], "✦")], g, pal["accent"], 1.3, int(H * 0.01)))
+        if middle_title:
+            tf = font("serif", int(H * L.get("title_size", 0.06)))
+            parts.append((lines(middle_title, tf), tf, fg, 1.15, int(H * 0.025)))
+        if body:
+            bf = font("sans", int(H * L.get("body_size", 0.032)))
+            bl: list[str] = []
+            for para in (p for p in body.split("\n\n") if p.strip()):
+                if bl:
+                    bl.append("")
+                bl += lines(para, bf)
+            parts.append((bl, bf, muted, 1.45, 0))
+        need = sum(int(f.size * lh) * len(ls) + after for ls, f, _, lh, after in parts)
+        y = max(top_lim, top_lim + (bot_lim - top_lim - need) // 2)
+        align_left = L.get("align") == "left"
+        for ls, f, fill, lh, after in parts:
+            for ln in ls:
+                if y + f.size > bot_lim:
+                    if report is not None:
+                        report["overflow"] = True
+                    break
+                if align_left:
+                    d.text((x0, y), ln, font=f, fill=_hex(fill))
+                else:
+                    centred(ln, f, y, fill)
+                y += int(f.size * lh)
+            y += after
+    if L.get("page_numbers") and content.get("total"):
+        pf = font("sans", int(H * 0.02))
+        t = f"{content.get('page', 1)} / {content['total']}"
+        d.text((W - m - d.textlength(t, font=pf), int(H * safe_bottom) - pf.size), t, font=pf, fill=_hex(muted))
+    buf = io.BytesIO()
+    img.save(buf, "PNG", compress_level=6)
+    return buf.getvalue()
+
+
 def render(template: dict, content: dict, photo: bytes | None = None, report: dict | None = None) -> bytes:
-    """content: kicker, title, body, palette, page, total, sign, label. Body paragraphs are split on blank lines.
-    report (optional dict) gets overflow=True when some text did not fit the text area."""
+    """content: kicker, title, body, palette, page, total, sign, label (+ category on Instagram formats).
+    Body paragraphs are split on blank lines. report (optional dict) gets overflow=True when some text did not fit."""
     W, H = template["width"], template["height"]
     L = template.get("layout") or {}
     if L.get("full_bleed"):
         return _render_full_bleed(W, H, L, content, photo, report)
+    if L.get("style") == "ig":
+        return _render_ig(template, content, photo, report)
     pal = PALETTES.get(content.get("palette") or "ivory", PALETTES["ivory"])
     img = Image.new("RGB", (W, H), _hex(pal["bg"]))
     d = ImageDraw.Draw(img)
