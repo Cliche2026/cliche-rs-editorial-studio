@@ -156,32 +156,27 @@ def _layout(kind: str) -> dict:
     if kind == "web_featured":
         return {**base, "image_area": [0, 0, 0.58, 1], "text_area": [0.62, 0.12, 0.96, 0.88],
                 "kicker_size": 0.032, "title_size": 0.075, "align": "left"}
-    if kind == "fb_post":
-        return {**base, "image_area": [0, 0, 1, 0.62], "text_area": [0.08, 0.66, 0.92, 0.95],
-                "kicker_size": 0.028, "title_size": 0.06, "align": "left"}
-    # Instagram (owner's rules 2026-12-14): every feed image has the Cliché logo at the top and the category at the
-    # bottom; a Reel cover has the article title at the bottom; a Story has logo, category, title, cliche.rs and
-    # "Link u bio". "safe" keeps text inside what the grid crop and the app's buttons leave visible.
-    ig = {"style": "ig", "logo": True}
-    if kind in ("ig_post", "sponsored_ig"):
-        return {**ig, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022, "title_size": 0.062,
+    if kind == "fb_post":   # L01: burgundy panel with logo, category and title, photo on the right
+        return {"look": "cliche", "format": "link"}
+    # Owner 2026-12-14: social visuals in the look of his template review ("Šabloni za društvene mreže"): burgundy and
+    # ivory, Playfair Display + Open Sans, the real logo (services/cliche_look.py). His Instagram rules still hold:
+    # feed images have the logo at the top and the category at the bottom, no title; a Reel cover has the title at the
+    # bottom; a Story has category, title and free space for the Link sticker. "safe" is what the app leaves visible.
+    ig = {"style": "ig", "logo": True, "look": "cliche"}
+    if kind in ("ig_post", "sponsored_ig", "ig_carousel"):
+        return {**ig, "format": "feed", "bottom": "category", "safe": [0.055, 0.945],
                 "label": "SPONZORISANO" if kind == "sponsored_ig" else None}
-    if kind == "ig_carousel":
-        return {**ig, "photo": False, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022,
-                "title_size": 0.062, "body_size": 0.032, "align": "left", "page_numbers": True}
     if kind == "tiktok_photo":
-        # the owner's "Cliche Tik Tok" design: full-screen photo, logo on top, white capitals, category under the
-        # headline; text ends above TikTok's caption area (bottom ~20 %)
-        return {"full_bleed": True, "text_area": [0.1, 0.5, 0.88, 0.79], "kicker_size": 0.03, "title_size": 0.034,
-                "body_size": 0.024}
+        # T01: band with the logo, photo, text panel; the text ends above TikTok's caption area (bottom ~20 %)
+        return {"look": "cliche", "format": "tiktok"}
     if kind == "horoscope_ig":
-        return {**ig, "photo": False, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022,
-                "title_size": 0.07, "body_size": 0.032, "zodiac_glyph": True}
+        return {**ig, "format": "sign", "photo": False, "bottom": "category", "zodiac_glyph": True}
+    if kind == "horoscope_story":
+        return {**ig, "format": "sign", "photo": False, "bottom": "story"}
     if kind == "ig_story":
-        return {**ig, "bottom": "story", "safe": [0.09, 0.85], "logo_size": 0.024, "kicker_size": 0.018,
-                "title_size": 0.04, "body_size": 0.021}
+        return {**ig, "format": "story", "bottom": "story", "safe": [0.075, 0.86]}
     if kind == "ig_reel_cover":
-        return {**ig, "bottom": "title", "safe": [0.14, 0.86], "logo_size": 0.024, "title_size": 0.042}
+        return {**ig, "format": "reel", "bottom": "title", "safe": [0.13, 0.84]}
     return base
 
 
@@ -226,6 +221,22 @@ IG_TEMPLATE_UPGRADES = {
 }
 
 
+# Formats drawn in the owner's new look (2026-12-14) by the Studio itself, also where a Canva template exists: his
+# Canva templates keep their IDs, so a Canva version of the new look can be switched on per format later.
+CLICHE_LOOK_KEYS = ("ig_post", "sponsored_ig", "ig_carousel", "ig_story", "ig_reel_cover", "tiktok_photo", "fb_post",
+                    "horoscope_ig", "horoscope_story")
+LAYOUT_BY_KEY = ("horoscope_ig", "sponsored_ig", "horoscope_story")
+
+
+def _upgrade_cliche_look(c) -> None:
+    for key in CLICHE_LOOK_KEYS:
+        row = c.execute("select format, layout from design_templates where key = %s", [key]).fetchone()
+        if not row or (row["layout"] or {}).get("look") == "cliche":
+            continue
+        c.execute("""update design_templates set layout = %s, engine = 'internal', version = version + 1 where key = %s""",
+                  [Jsonb(_layout(key if key in LAYOUT_BY_KEY else row["format"])), key])
+
+
 def _upgrade_ig_templates(c) -> None:
     for key, canva_id in IG_TEMPLATE_UPGRADES.items():
         row = c.execute("select format, layout from design_templates where key = %s", [key]).fetchone()
@@ -233,7 +244,7 @@ def _upgrade_ig_templates(c) -> None:
             continue
         c.execute("""update design_templates set layout = %s, canva_brand_template_id = %s, engine = %s,
                      version = version + 1 where key = %s""",
-                  [Jsonb(_layout(key if key in ("horoscope_ig", "sponsored_ig") else row["format"])), canva_id,
+                  [Jsonb(_layout(key if key in LAYOUT_BY_KEY else row["format"])), canva_id,
                    "canva" if canva_id else "internal", key])
 
 
@@ -260,6 +271,9 @@ AGENT_UPGRADES = [
     ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
     ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
+    ("designer", "Karusel samo od fotografija; Story bez „Link u bio“, mesto za Link nalepnicu — 2026-12-14"),
+    ("social_media", "Karusel samo od fotografija; Story sa Link nalepnicom umesto „Link u bio“; hashtagovi bez # — 2026-12-14"),
+    ("designer", "Vizuali za mreže u vlasnikovom izgledu: bordo i slonovača, Playfair, pravi logo — 2026-12-14"),
 ]
 
 
@@ -335,9 +349,10 @@ def seed(owner_email: str | None = None, owner_password: str | None = None, owne
                            engine = case when design_templates.canva_brand_template_id is null
                                          and excluded.canva_brand_template_id is not null
                                          then 'canva' else design_templates.engine end""",
-                      [key, name, fmt, w, h, Jsonb(_layout(key if key in ("horoscope_ig", "sponsored_ig") else fmt)),
-                       "canva" if canva_id else "internal", canva_id])
+                      [key, name, fmt, w, h, Jsonb(_layout(key if key in LAYOUT_BY_KEY else fmt)),
+                       "canva" if canva_id and key not in CLICHE_LOOK_KEYS else "internal", canva_id])
         _upgrade_ig_templates(c)
+        _upgrade_cliche_look(c)
         for prov, model, kind, i_, ci, o_, per_img, tier in PRICES:
             c.execute("""insert into model_prices(provider, model, kind, input_per_m_usd, cached_input_per_m_usd,
                          output_per_m_usd, per_image_usd, tier, verified_at, source_url)

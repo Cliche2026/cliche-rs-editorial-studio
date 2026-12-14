@@ -926,13 +926,50 @@ def horoscope_carousel(v: dict) -> tuple[list[dict], list[tuple[str, dict, None]
             body = "\n\n".join(f"{names.get(k, k).upper()}: {_short(s.get('general', ''), limit)}" for k, s in g)
             report: dict = {}
             if tpl:
-                renderer.render(tpl, {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir"}, None, report)
+                renderer.render(tpl, {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir",
+                                      "signs": [k for k, _ in g]}, None, report)
             if not report.get("overflow"):
                 break
         slides.append({"title": title, "text": body, "signs": [k for k, _ in g]})
         cards.append(("horoscope_ig", {"kicker": "HOROSKOP", "title": title, "body": body, "palette": "noir",
-                                       "page": n + 2, "total": total}, None))
+                                       "signs": [k for k, _ in g], "page": n + 2, "total": total}, None))
     return slides, cards
+
+
+CAROUSEL_MAX = 7   # photos in one Instagram carousel (Instagram allows 20; a short swipe is read to the end)
+
+
+def clean_hashtags(tags) -> list[str]:
+    """Hashtags are stored without '#' (the apps and the adapters add it): the agent sometimes writes '#beograd',
+    which showed as '##beograd'. Also splits 'a #b' and drops empty or repeated tags."""
+    out: list[str] = []
+    for t in tags or []:
+        for w in str(t).replace(",", " ").split():
+            w = w.strip().lstrip("#").strip(".;:!?")
+            if w and w.lower() not in {x.lower() for x in out}:
+                out.append(w)
+    return out
+
+
+def _carousel_photos(article_id: str, photo: bytes | None) -> list[bytes]:
+    """Cliché's own photos of the text, in reading order: the featured photo, then the photos in the text that Cliché
+    may repost (AI, free library, test images). A brand's or a source's photo stays on the site only."""
+    shots = [photo] if photo is not None else []
+    for r in db.all("""select storage_path from visual_assets where article_id = %s and social_post_id is null and active
+                       and format = 'web_inline' and (not third_party or origin = 'stock_photo')
+                       order by sort, created_at""", [article_id]):
+        try:
+            shots.append(storage.read(r["storage_path"]))
+        except FileNotFoundError:
+            continue
+    return shots[:CAROUSEL_MAX]
+
+
+def _caption_from_slides(slides: list) -> str:
+    """An older agent answer without a carousel caption: the slide texts become the caption (they are no longer drawn)."""
+    lines = [" — ".join(x for x in (str(s.get("title") or "").strip(), str(s.get("text") or "").strip()) if x)
+             for s in slides if isinstance(s, dict)]
+    return "\n\n".join(x for x in lines if x) + ("\n\nLink u bio" if lines else "")
 
 
 def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
@@ -959,6 +996,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     created = []
 
     def post(channel: str, caption: str, hashtags: list, slides: list, renders: list[tuple[str, dict, bytes | None]]) -> None:
+        hashtags = clean_hashtags(hashtags)
         sp = db.one("""insert into social_posts(article_id, channel, caption, hashtags, slides, link_url, run_id, is_test)
                        values (%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
                     [article_id, channel, caption, hashtags, _j(slides), art["url"], res.run_id, a["is_test"]])
@@ -980,16 +1018,20 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
              slides, cards)
     else:
         # owner's rules 2026-12-14: every Instagram image has the Cliché logo at the top and the category at the bottom;
-        # a Story also has the title, cliche.rs and "Link u bio" (the bio link is the Lnk.Bio page)
+        # a Story has the title and free space for the Link sticker "cliche.rs" that the owner adds in the app
         post("instagram_feed", o["instagram_feed"]["caption"], o["instagram_feed"].get("hashtags", []), [],
              [("ig_post", {"category": category, "title": title, "palette": pal}, photo)])
         car = o.get("instagram_carousel") or {}
         slides = car.get("slides") or spec.get("carousel_slides") or []
-        if slides:
-            n = len(slides[:7])
-            post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), slides[:7],
-                 [("ig_carousel", {"category": category, "title": s.get("title", ""), "body": s.get("text", ""),
-                                   "palette": pal, "page": i + 1, "total": n}, None) for i, s in enumerate(slides[:7])])
+        # owner 2026-12-14: a carousel is photos, never text cards. Every slide is one of Cliché's own photos of the
+        # text in the feed layout (logo at the top, category at the bottom); what the slides say goes in the caption.
+        shots = _carousel_photos(article_id, photo)
+        if len(shots) >= 2:
+            cap = car.get("caption", "") or _caption_from_slides(slides)
+            post("instagram_carousel", cap, car.get("hashtags") or o["instagram_feed"].get("hashtags", []),
+                 [{"photo": i + 1, **({"title": slides[i].get("title", ""), "text": slides[i].get("text", "")}
+                                      if i < len(slides) and isinstance(slides[i], dict) else {})} for i in range(len(shots))],
+                 [("ig_post", {"category": category, "title": title, "palette": pal}, ph) for ph in shots])
         frames = o["instagram_story"]["frames"][:4]
         post("instagram_story", "", [], frames,
              [("ig_story", {"category": category, "title": title if i == 0 else (f.get("title") or title),
@@ -1004,7 +1046,10 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
             post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"],
                  tt.get("hashtags") or o["instagram_feed"].get("hashtags", []), tslides,
                  [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""), "body": sl.get("text", ""),
-                                    "palette": pal}, photo if i == 0 else None) for i, sl in enumerate(tslides)])
+                                    "palette": pal, "page": i + 1},
+                   # T01 in the owner's review repeats the cover photo when a slide has none of its own
+                   shots[i % len(shots)] if shots else None)
+                  for i, sl in enumerate(tslides)])
     reel = {"reel_concept": o.get("reel_concept", ""), "tiktok_video_concept": (o.get("tiktok") or {}).get("video_concept", "")}
     if a["kind"] != "horoscope":
         try:  # cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it)

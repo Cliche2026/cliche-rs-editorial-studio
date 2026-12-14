@@ -96,7 +96,9 @@ Owner: featured image + 1–3 photos in the text (fashion/beauty 2–3, others 1
 (owner's review of PR 10): official pages of the brand/place (press photos) → free library → AI. Never media sites.
 Free library: Pixabay (`PIXABAY_API_KEY`, integration "pixabay" Uživo; Pexels stopped issuing keys, kept as fallback).
 
-Instagram layouts (owner 2026-12-14): feed images = Cliché logo top + category bottom (no title); Reel / short video cover 9:16 = logo top + title bottom (Approvals → Mreže, download; Reels are not auto-published); Story = logo top, category, title, cliche.rs, "Link u bio". Feed post, Story and Reel cover use Canva brand templates made from the owner's own designs (folder "Cliché Studio šabloni": EAHdvff-zAQ feed, EAHdvegfEIY story, EAHdvc0SNUY reel; fields IMAGE/KICKER/TITLE; IG_TEMPLATE_UPGRADES in seed.py). Without a photo, or when Canva is not live, the internal renderer draws the same layout (`style: "ig"`). Real logo: put a transparent `brand/logo.png`, else a "cliché." wordmark is drawn.
+Instagram layouts (owner 2026-12-14): feed images = Cliché logo top + category bottom (no title); Reel / short video cover 9:16 = logo top + title bottom (Approvals → Mreže, download; Reels are not auto-published); Story = logo top, category, title and free space under the title for the Instagram Link sticker (no "Link u bio"). Feed post, Story and Reel cover use Canva brand templates made from the owner's own designs (folder "Cliché Studio šabloni": EAHdvff-zAQ feed, EAHdvegfEIY story, EAHdvc0SNUY reel; fields IMAGE/KICKER/TITLE; IG_TEMPLATE_UPGRADES in seed.py). Without a photo, or when Canva is not live, the internal renderer draws the same layout (`style: "ig"`). Real logo: put a transparent `brand/logo.png`, else a "cliché." wordmark is drawn.
+Carousel (owner 2026-12-14): photos only, never text cards. Slides = featured photo + Cliché-owned photos in the text (AI, free library; never a brand/source photo), each in the feed layout (logo top, category bottom), max 7; the slide texts go in the caption. Fewer than 2 such photos = no carousel. TikTok slides use the same photos. Hashtags are stored without "#" (handlers.clean_hashtags).
+Story link (owner 2026-12-14, migration 019 story_handoffs): Instagram's API cannot add the Link sticker, so an article's Story is not posted by the Studio. When the article is on the site the job ends as handed over (publications.response.manual) and Objavljivanje → "Story čeka tebe" shows the frames, the article link and the sticker text "cliche.rs"; the owner posts it in the app and clicks "Objavio sam". Facebook posts carry the article link automatically.
 Lnk.Bio (migration 016, table bio_links): when an article is published on the site, its link is added at the top of the bio page (Private App, client_credentials). Integration "linkbio": test = recorded only; keep_last 0 = keep all. Failed adds: Podešavanja → Lnk.Bio → "Ponovo pošalji neuspele".
 Pixabay terms (checked 2026-12-12): searches cached 24 h (storage cache/pixabay), no hotlinking (photos downloaded and
 uploaded to WordPress), credit "Foto: <author> / Pixabay" with link, largeImageURL ≤ 1280 px, 100 requests/min.
@@ -143,6 +145,17 @@ Designer makes a photo itself when no fitting brand or free photo is found.
   `link rel=image_src`, up to 6 photos a page; press/newsroom/lookbook/campaign/collection pages linked from a named page
   are followed on the same site (`press_links`, 2 per page, MAX_PAGES 6).
 - Designer instructions upgraded once on existing servers (AGENT_UPGRADES, note "Profesionalne slike …").
+
+## Social visuals in the owner's template look (2026-12-14, no migration)
+Owner sent a template review made with ChatGPT ("Šabloni za društvene mreže", 24 templates for 8 networks) and asked that
+Nina's social visuals look the same. `services/cliche_look.py` draws them (free, no Canva needed): burgundy `#590F20` and
+ivory `#F9F6F1`, Playfair Display + Open Sans (OFL, brand/fonts), the real logo `brand/logo.png` (from the review's header).
+- Feed / carousel slides = F01 (photo, logo top, category bottom; title stays in the caption: owner's rule), Story = S02
+  (photo, ivory panel, category, title, free space for the Link sticker), Reel cover = V01, TikTok = T01 (cover + numbered
+  tips on alternating panels, the photo repeats when a slide has none), Facebook = L01 (1200x630 burgundy panel + photo),
+  horoscope = H01/H02/H03 (zodiac symbol tiles). A frame without a photo becomes a burgundy text card.
+- `seed._upgrade_cliche_look` switches these formats once to the new layout and to engine `internal`; the owner's Canva
+  template IDs stay stored, so a Canva version of the new look can be switched on per format later.
 
 ## Deploy (Hostinger VPS KVM 1, Ubuntu 24.04, 201.58.227.93)
 Tested locally 2026-12-11 as a full compose stack (Postgres 17 + pgvector, API, n8n 3.5.6, Caddy, backups): login through Caddy,

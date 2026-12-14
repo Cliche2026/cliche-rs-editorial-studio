@@ -10,7 +10,7 @@ from ..adapters import meta as meta_ad
 from ..adapters import notify
 from ..adapters import tiktok as tiktok_ad
 from ..adapters import wordpress as wp_ad
-from ..adapters.base import DefiniteFailure, EndpointNotAllowed, UnknownOutcome, is_live
+from ..adapters.base import DefiniteFailure, EndpointNotAllowed, PublishResult, UnknownOutcome, is_live
 from . import checks
 
 
@@ -269,7 +269,8 @@ def edit_social(post_id: str, user: dict, caption: str | None, hashtags: list[st
         if s["state"] in ("publishing", "published"):
             raise ApprovalError("Objavljena objava se ne menja.")
         c.execute("update social_posts set caption = %s, hashtags = %s where id = %s",
-                  [caption if caption is not None else s["caption"], hashtags if hashtags is not None else s["hashtags"], post_id])
+                  [caption if caption is not None else s["caption"],
+                   [h.lstrip("#") for h in hashtags if h.lstrip("#")] if hashtags is not None else s["hashtags"], post_id])
         if s["state"] == "rejected":
             c.execute("update social_posts set state = 'awaiting_approval' where id = %s", [post_id])
         db.audit("user", str(user["id"]), "social.edited", "social_post", post_id, {}, c)
@@ -299,7 +300,9 @@ def process_job(job_id: str, worker: str = "api") -> dict:
         return {"ok": False, "reason": "failed", "error": str(e)}
     db.exec("select mark_publication_submitted(%s)", [job_id])
     try:
-        res = _adapter(job["channel"]).publish(job, gate["payload"])
+        # a Story of an article goes to the owner (Link sticker); a standalone Story without a link is still posted
+        res = (_hand_over_story(job, gate["payload"]) if job["channel"] == "instagram_story" and (gate["payload"] or {}).get("link_url")
+               else _adapter(job["channel"]).publish(job, gate["payload"]))
     except DefiniteFailure as e:
         db.exec("select fail_publication_job(%s, %s, true)", [job_id, str(e)[:500]])
         return {"ok": False, "reason": "failed", "error": str(e)}
@@ -307,13 +310,50 @@ def process_job(job_id: str, worker: str = "api") -> dict:
         db.exec("select fail_publication_job(%s, %s, false)", [job_id, f"{type(e).__name__}: {str(e)[:480]}"])
         return {"ok": False, "reason": "unknown_outcome", "error": str(e)}
     db.exec("select complete_publication_job(%s, %s, %s, %s)", [job_id, res.external_id, res.url, Jsonb(res.response)])
-    if job["mode"] == "live":
+    if job["mode"] == "live" and not (res.response or {}).get("manual"):  # a handed-over Story is not posted yet
         notify.send("Objavljeno", f"{job['channel']}: {res.url or res.external_id}", "success", "/publishing")
     if job["channel"] == "website" and job.get("article_id"):
         from ..adapters import linkbio  # the new article goes to the top of the Instagram bio link page
         linkbio.article_published(str(job["article_id"]), (gate["payload"] or {}).get("headline", ""), res.url, job["mode"],
                                   (res.response or {}).get("featured_image_url") or None)
     return {"ok": True, "external_id": res.external_id, "url": res.url, "mode": job["mode"]}
+
+
+STORY_STICKER_TEXT = "cliche.rs"
+
+
+def _hand_over_story(job: dict, payload: dict) -> PublishResult:
+    """Owner's decision 2026-12-14: a Story carries a Link sticker to the article, which Instagram's API cannot add.
+    So the Studio does not post it: once the article is on the site (the job only runs then), the frames and the
+    article's link go to the owner, who posts the Story from the app with the sticker "cliche.rs". Nothing is sent
+    to Instagram here."""
+    url = payload.get("link_url") or ""
+    frames = [{"asset_id": str(a["id"]), "path": a["path"]} for a in payload.get("assets", [])]
+    if not frames:
+        raise DefiniteFailure("story nema nijedan kadar")
+    h = db.one("""insert into story_handoffs(social_post_id, article_id, job_id, mode, article_url, sticker_text, frames)
+                  select s.id, s.article_id, %s, %s, %s, %s, %s from social_posts s where s.id = %s
+                  on conflict (social_post_id, mode) do update set job_id = excluded.job_id, article_url = excluded.article_url,
+                    frames = excluded.frames
+                  returning id""", [job["id"], job["mode"], url, STORY_STICKER_TEXT, Jsonb(frames), job["social_post_id"]])
+    test = " (test)" if job["mode"] != "live" else ""
+    notify.send(f"Story čeka tebe{test}", f"Tekst je na sajtu. Preuzmi {len(frames)} "
+                f"{'kadar' if len(frames) == 1 else 'kadra'} i objavi Story iz Instagram aplikacije, pa dodaj Link nalepnicu "
+                f"„{STORY_STICKER_TEXT}“ sa adresom {url}", "info", "/publishing")
+    return PublishResult(f"rucno-{str(h['id'])[:8]}", url, {"manual": True, "handoff_id": str(h["id"]), "frames": len(frames)})
+
+
+def story_handoffs(open_only: bool = True) -> list[dict]:
+    return db.all(f"""select h.*, a.title article_title from story_handoffs h left join articles a on a.id = h.article_id
+                      {"where h.posted_at is null" if open_only else ""} order by h.created_at desc limit 50""")
+
+
+def mark_story_posted(handoff_id: str, user: dict) -> None:
+    with db.tx() as c:
+        r = c.execute("update story_handoffs set posted_at = now(), posted_by = %s where id = %s and posted_at is null returning id",
+                      [user["id"], handoff_id]).fetchone()
+        if r:
+            db.audit("user", str(user["id"]), "story.posted_by_owner", "story_handoff", handoff_id, {}, c)
 
 
 ARTICLE_PUBLISHED = """exists (select 1 from publications p where p.content_type = 'article' and p.channel = 'website'
