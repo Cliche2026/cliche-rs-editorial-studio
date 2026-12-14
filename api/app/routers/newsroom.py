@@ -50,7 +50,7 @@ def assign(body: Assign, user: dict = Depends(require("agents_run"))):
         raise HTTPException(404, "agent_not_found")
     text = body.text.strip()
     if cfg["kind"] in ("article", "directive"):
-        _can(user, "edit_content")
+        _can(user, "pick_topics" if cfg["kind"] == "article" else "edit_content")
         if len(text) < 5:
             raise HTTPException(400, "Napiši zadatak (bar nekoliko reči).")
     task_id = None
@@ -107,7 +107,7 @@ def meeting_current(user: dict = Depends(require("read"))):
 
 
 @router.post("/meetings")
-def meeting_start(user: dict = Depends(require("edit_content"))):
+def meeting_start(user: dict = Depends(require("pick_topics"))):
     return newsroom.start_meeting(str(user["id"]))
 
 
@@ -132,7 +132,7 @@ class AssignTopics(BaseModel):
 
 
 @router.post("/meetings/{mid}/assign")
-def meeting_assign(mid: str, body: AssignTopics, bg: BackgroundTasks, user: dict = Depends(require("edit_content"))):
+def meeting_assign(mid: str, body: AssignTopics, bg: BackgroundTasks, user: dict = Depends(require("pick_topics"))):
     try:
         tasks = newsroom.assign_topics(mid, body.topic_ids, [o.model_dump() for o in body.own], body.note.strip(), str(user["id"]))
     except ValueError as e:

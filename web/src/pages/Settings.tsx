@@ -52,8 +52,7 @@ function General() {
             onChange={e => save("paused_channels", e.target.checked ? [...paused, c] : paused.filter(p => p !== c))} />{CHANNEL_LABELS[c]}</label>)}</div>
       </Card>
       <Card title="Pravila odobravanja">
-        <Toggle label="Urednici mogu da odobravaju" hint="Isključeno: samo vlasnik odobrava. Preporuka: isključeno."
-          on={!!data.editors_can_approve} disabled={!owner} onChange={v => save("editors_can_approve", v)} />
+        <p className="text-sm text-[var(--color-muted)] mb-3">Teme bira i pakete odobrava samo vlasnik. Niko drugi, ni urednik ni agent.</p>
         <Toggle label="Komercijalni i affiliate agenti dozvoljeni" hint="Registrovani su, ali ostaju isključeni dok ovo ne uključite."
           on={!!data.commercial_agents_allowed} disabled={!owner} onChange={v => save("commercial_agents_allowed", v)} />
         <label className="label mt-3">Maksimalno automatskih revizija posle kontrole kvaliteta</label>

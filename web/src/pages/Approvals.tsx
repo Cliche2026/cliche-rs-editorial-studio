@@ -115,6 +115,7 @@ export function ApprovalDetail() {
         </div>
         <aside className="space-y-4 lg:sticky lg:top-4 self-start">
           {canApprove && inReview && <Card title="Odluka">
+            {data.origin && <p className={`text-xs mb-3 ${data.origin.by === "user" || data.origin.by === "schedule" ? "text-[var(--color-muted)]" : "text-[var(--color-err)]"}`}>{data.origin.label}</p>}
             <label className="label">Termin objave na sajtu</label>
             <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
             <div className="grid gap-2">

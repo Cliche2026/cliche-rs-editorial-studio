@@ -33,7 +33,7 @@ export default function Topics() {
               {tp.status === "nominated" && (tp.decision_note || "").startsWith("Preporuka urednice") &&
                 <span className="badge badge-ok" title={tp.decision_note}>Vesna preporučuje</span>}
               {tp.duplicate_score >= 0.45 && <span className="badge badge-err" title={tp.duplicate_of}>moguć duplikat {Math.round(tp.duplicate_score * 100)}%</span>}
-              {can(u, "edit_content") && tp.status === "nominated" && <div className="flex gap-1 mt-1">
+              {can(u, "pick_topics") && tp.status === "nominated" && <div className="flex gap-1 mt-1">
                 <button className="btn btn-primary btn-sm" onClick={() => decide(tp.id, "selected")}>Izaberi</button>
                 <button className="btn btn-ghost btn-sm" onClick={() => decide(tp.id, "deferred")}>Kasnije</button>
                 <button className="btn btn-danger btn-sm" onClick={() => decide(tp.id, "rejected")}>Odbij</button></div>}

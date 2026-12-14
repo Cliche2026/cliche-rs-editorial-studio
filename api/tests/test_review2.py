@@ -209,17 +209,16 @@ def test_totp_code_is_accepted_only_once():
     assert r.status_code == 401 and r.json()["detail"] == "invalid_code"
 
 
-def test_editor_approval_needs_2fa(monkeypatch):
-    from app.config import get_settings
-    monkeypatch.setattr(get_settings(), "require_owner_2fa", True)
+def test_editor_never_approves_even_with_the_old_setting():
+    # owner 14.12.: only the owner approves; the old "editors_can_approve" setting no longer does anything
     db.set_setting("editors_can_approve", True)
     try:
         ed = _user("editor")
-        aid = make_article("Urednik bez 2FA")
+        aid = make_article("Urednik ne odobrava")
         r = c.post(f"/api/articles/{aid}/approve", headers=_login(ed), json={})
-        assert r.status_code == 403 and "editor_2fa_required" in r.text
+        assert r.status_code == 403 and "permission_required:approve" in r.text
     finally:
-        db.set_setting("editors_can_approve", False)
+        db.exec("delete from settings where key = 'editors_can_approve'")
 
 
 # ------------------------------------------------------------------ 7 social waits for its article, with its current link
