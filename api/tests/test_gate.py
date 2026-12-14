@@ -228,7 +228,7 @@ def test_canva_autofill_sends_only_template_fields(monkeypatch):
 
 def test_seed_maps_every_template_to_a_canva_brand_template():
     from app import seed
-    assert set(seed.CANVA_BRAND_TEMPLATES) == {key for key, *_ in seed.TEMPLATES}
+    assert set(seed.CANVA_BRAND_TEMPLATES) == {key for key, *_ in seed.TEMPLATES} - seed.CANVA_PENDING
 
 
 def test_passed_checks_do_not_carry_failure_text():

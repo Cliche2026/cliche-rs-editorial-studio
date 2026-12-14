@@ -114,7 +114,7 @@ export default function Deck({ meetingId, by, onClose }: { meetingId: string; by
       </div>
       <p className="text-xs text-[var(--color-muted)] mt-2">Google prikaz: <b>{a.version.seo_title}</b> · {a.version.meta_description}</p></>; break; }
     case "social": body = <>
-      <Speaker p={by.social_media} text="Ovo su objave za Instagram i Facebook." />{picker}
+      <Speaker p={by.social_media} text="Ovo su objave za Instagram, Facebook i TikTok." />{picker}
       <div className="flex gap-5 overflow-x-auto pb-3">{a.social.map((so: any) => <Phone key={so.id} so={so} />)}</div>
       {!a.social.length && <p className="text-[var(--color-muted)]">Za ovaj tekst još nema objava za mreže.</p>}</>; break;
     case "plan": body = <>
@@ -125,7 +125,7 @@ export default function Deck({ meetingId, by, onClose }: { meetingId: string; by
         <span className={`badge ${p.channel === "website" ? "badge-gold" : ""}`}>{CHANNEL_LABELS[p.channel]}</span>
         <span className="flex-1 min-w-[200px] text-sm">{p.title}</span><StateBadge s={p.state} />
       </div>)}</div>
-      <p className="text-xs text-[var(--color-muted)] mt-2">Termini za sajt su iz Podešavanja ({"08, 11, 14, 18, 21h"}); Facebook 15 min posle sajta, Instagram posle 1 h, story posle 3 h.</p></>; break;
+      <p className="text-xs text-[var(--color-muted)] mt-2">Termini za sajt su iz Podešavanja ({"08, 11, 14, 18, 21h"}); Facebook 15 min posle sajta, Instagram posle 1 h, TikTok posle 2 h, story posle 3 h.</p></>; break;
     case "promo": body = <>
       <Speaker p={by.growth_analytics} text="Ove objave predlažemo za promociju. Samo predlog: ništa se ne plaća i nijedna reklama se ne pokreće." />
       <div className="grid md:grid-cols-2 gap-4">{d.sponsoring.map((p: any) => <div key={p.post_id} className="card overflow-hidden flex">
@@ -190,6 +190,7 @@ function Phone({ so }: { so: any }) {
   const [i, setI] = useState(0);
   const story = so.channel === "instagram_story"; const fb = so.channel === "facebook";
   const img = so.assets[i]?.url;
+  if (so.channel === "tiktok") return <TikTokPhone so={so} i={i} setI={setI} />;
   return (
     <div className="shrink-0 w-[270px]">
       <div className="text-xs font-semibold mb-1.5">{CHANNEL_LABELS[so.channel]} <StateBadge s={so.state} /></div>
@@ -209,6 +210,30 @@ function Phone({ so }: { so: any }) {
             <div className="text-[#00376B] mt-1 line-clamp-2">{(so.hashtags || []).map((h: string) => "#" + h).join(" ")}</div></div>}
           {fb && <div className="px-3 py-2 text-[11px] text-[var(--color-muted)] border-t border-[var(--color-line)]">👍 Sviđa mi se · 💬 Komentar · ↗ Podeli</div>}
         </>}
+      </div>
+    </div>
+  );
+}
+
+function TikTokPhone({ so, i, setI }: { so: any; i: number; setI: (n: number) => void }) {
+  const img = so.assets[i]?.url; const n = so.assets.length;
+  return (
+    <div className="shrink-0 w-[270px]">
+      <div className="text-xs font-semibold mb-1.5">{CHANNEL_LABELS[so.channel]} · foto objava <StateBadge s={so.state} /></div>
+      <div className="rounded-[28px] border-[6px] border-[#1d1a17] bg-black overflow-hidden shadow-md">
+        <div className="relative aspect-[9/16]">{img && <img src={img} className="w-full h-full object-contain" alt="" />}
+          <div className="absolute top-3 inset-x-0 text-center text-white/90 text-[11px] font-semibold">Prati · <span className="border-b-2 border-white pb-0.5">Za tebe</span></div>
+          <div className="absolute right-2 bottom-24 flex flex-col items-center gap-3 text-white text-[15px]">
+            <span className="w-8 h-8 rounded-full bg-white text-black grid place-items-center serif text-[11px]">C</span><span>♥</span><span>💬</span><span>↗</span></div>
+          <div className="absolute left-3 right-12 bottom-3 text-white text-[11px] leading-snug drop-shadow">
+            <div className="font-semibold mb-0.5">@cliche.rs</div>
+            <div className="line-clamp-3">{so.caption}</div>
+            <div className="font-semibold line-clamp-1">{(so.hashtags || []).map((h: string) => "#" + h.replace(/^#/, "")).join(" ")}</div>
+            <div className="mt-1 opacity-80">♫ zvuk se bira u TikToku</div></div>
+          {n > 1 && <><button className="absolute inset-0" onClick={() => setI((i + 1) % n)} aria-label="sledeći" />
+            <div className="absolute bottom-[92px] inset-x-0 flex justify-center gap-1 pointer-events-none">{so.assets.map((_: any, k: number) =>
+              <span key={k} className={`w-1.5 h-1.5 rounded-full ${k === i ? "bg-white" : "bg-white/40"}`} />)}</div></>}
+        </div>
       </div>
     </div>
   );
