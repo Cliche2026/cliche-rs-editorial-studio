@@ -92,6 +92,7 @@ export function ApprovalDetail() {
               <dt className="text-[var(--color-muted)]">Ugao za mreže</dt><dd>{v.social_angle}</dd>
               {data.topic && <><dt className="text-[var(--color-muted)]">Tema</dt><dd>{data.topic.headline} — {data.topic.angle}</dd></>}
               {art.meta?.reel_concept && <><dt className="text-[var(--color-muted)]">Ideja za Reel</dt><dd>{art.meta.reel_concept}</dd></>}
+              {art.meta?.tiktok_video_concept && <><dt className="text-[var(--color-muted)]">Ideja za TikTok video</dt><dd>{art.meta.tiktok_video_concept}</dd></>}
               {art.meta?.stuck_reason && <><dt className="text-[var(--color-err)]">Nije urađeno</dt><dd className="text-[var(--color-err)]">{art.meta.stuck_reason}</dd></>}
               {art.meta?.qc_warning && <><dt className="text-[var(--color-err)]">Upozorenje kontrole</dt><dd className="text-[var(--color-err)]">{art.meta.qc_warning}</dd></>}
               {art.meta?.visual_note && <><dt className="text-[var(--color-warn)]">Slike</dt><dd className="text-[var(--color-warn)]">{art.meta.visual_note}</dd></>}
@@ -213,7 +214,7 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
   const [i, setI] = useState(0); const [edit, setEdit] = useState(false); const [cap, setCap] = useState(s.caption); const [tags, setTags] = useState((s.hashtags || []).join(" "));
   const [when, setWhen] = useState(nextSlot());
   const assets = s.assets || [];
-  const story = s.channel === "instagram_story";
+  const story = s.channel === "instagram_story" || s.channel === "tiktok";
   const act = (p: string, b: any = {}) => a.run(async () => { await post(p, b); onChange(); });
   return (
     <div className="card overflow-hidden">
@@ -237,6 +238,7 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
             <button className="btn btn-ghost btn-sm" onClick={() => setEdit(true)}>{t("edit")}</button>
             <button className="btn btn-danger btn-sm" onClick={() => act(`/api/social/${s.id}/reject`)}>{t("reject")}</button></div></div>}
         {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}
+        {s.channel === "tiktok" && <div className="text-xs text-[var(--color-muted)] mt-2">TikTok foto objava: slike se listaju, zvuk se bira u TikToku. Link do teksta ide u profil (TikTok ne pravi link u opisu).</div>}
       </div>
     </div>
   );

@@ -6,7 +6,7 @@ import { useT } from "../i18n";
 import { can, useUser } from "../auth";
 import { Card, Empty, ErrorBox, Loading, Page, Tabs, useAsync } from "../components/ui";
 
-const FORMAT: Record<string, string> = { web_featured: "Sajt", ig_post: "IG objava", ig_carousel: "IG karusel", ig_story: "IG Story", fb_post: "Facebook", horoscope_ig: "Horoskop", sponsored_ig: "Sponzorisano" };
+const FORMAT: Record<string, string> = { web_featured: "Sajt", ig_post: "IG objava", ig_carousel: "IG karusel", ig_story: "IG Story", fb_post: "Facebook", horoscope_ig: "Horoskop", sponsored_ig: "Sponzorisano", tiktok_photo: "TikTok" };
 const ORIGIN: Record<string, string> = { template_render: "Cliché šablon", ai_generated: "AI slika", canva: "Canva", owner_upload: "Tvoja fotografija", licensed: "Licencirano", placeholder: "Test" };
 
 export default function Visuals() {

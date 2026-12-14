@@ -834,6 +834,7 @@ def _ai_image(prompt: str, run_id: str, size: str = "1024x1536", quality: str = 
 
 # ======================================================================== 08 Social
 IG_CAROUSEL_MAX = 10      # Instagram Graph API: "Carousels are limited to 10 images, videos, or a mix of the two."
+TIKTOK_SLIDES_MAX = 6     # TikTok allows up to 35 photos; a short swipe keeps people to the last slide (link in profile)
 SIGNS_PER_CARD = 2        # 12 signs -> 6 cards + cover = 7 (review finding N05: cards[:10] dropped three signs)
 
 
@@ -910,6 +911,10 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         post("instagram_story", "", [], o["instagram_story"]["frames"],
              [("horoscope_story", {"category": "Horoskop", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)])
         post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": "noir"}, None)])
+        tt = o.get("tiktok") or {}
+        # the same cards as the Instagram carousel: every sign stays readable (TikTok shows 4:5 photos as they are)
+        post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"], tt.get("hashtags") or o["instagram_feed"].get("hashtags", []),
+             slides, cards)
     else:
         # owner's rules 2026-12-14: every Instagram image has the Cliché logo at the top and the category at the bottom;
         # a Story also has the title, cliche.rs and "Link u bio" (the bio link is the Lnk.Bio page)
@@ -928,7 +933,16 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
                             "body": f.get("text", ""), "palette": pal}, photo)
               for i, f in enumerate(frames)])
         post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
-    reel = {"reel_concept": o.get("reel_concept", "")}
+        tt = o.get("tiktok") or {}
+        # an older agent version without a TikTok part: the carousel slides (or story frames) become the TikTok slides
+        tslides = (tt.get("slides") or car.get("slides") or frames)[:TIKTOK_SLIDES_MAX]
+        if tslides:
+            tslides = [{**tslides[0], "title": tslides[0].get("title") or title, "post_title": _short(tt.get("title") or title, 90)}] + tslides[1:]
+            post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"],
+                 tt.get("hashtags") or o["instagram_feed"].get("hashtags", []), tslides,
+                 [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""), "body": sl.get("text", ""),
+                                    "palette": pal}, photo if i == 0 else None) for i, sl in enumerate(tslides)])
+    reel = {"reel_concept": o.get("reel_concept", ""), "tiktok_video_concept": (o.get("tiktok") or {}).get("video_concept", "")}
     if a["kind"] != "horoscope":
         try:  # cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it)
             _, png, origin = _render_png("ig_reel_cover", {"category": category, "title": title, "palette": pal}, photo)
