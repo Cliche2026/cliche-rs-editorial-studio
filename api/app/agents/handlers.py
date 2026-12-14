@@ -259,6 +259,14 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     topic = db.one("select * from topics where id = %s", [t["topic_id"]]) if t["topic_id"] else None
     cat = db.one("select * from categories where id = %s", [t["category_id"]]) if t["category_id"] else None
     article = db.one("select * from articles where id = %s", [t["article_id"]]) if t["article_id"] else None
+    # Owner rule (2026-12-12), checked again right where writing starts, whatever started this call: a NEW text is
+    # written only for a task the owner gave or a topic a person picked. Revisions of existing texts are not affected.
+    if (t["kind"] == "article" and not article and t["assigned_by"] != "owner"
+            and not (topic and topic["decided_by_kind"] == "user")
+            and not db.setting("production", {}).get("auto_select_topics", False)):
+        db.exec("""update tasks set status = 'cancelled', last_error = 'otkazano: temu nije izabrao vlasnik' where id = %s""",
+                [task_id])
+        return {"skipped": "temu nije izabrao vlasnik", "task_id": task_id}
     feedback, previous = [], None
     if article:
         prev = db.one("select * from article_versions where id = %s", [article["current_version_id"]])

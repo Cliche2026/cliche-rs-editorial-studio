@@ -238,7 +238,33 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
     return {"article": a, "version": v, "versions": versions, "reviews": reviews, "assets": assets, "social": social,
             "body_parts": body_parts(v["body_md"] if v else "", assets),
             "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
-            "current_hash": current_hash, "topic": topic}
+            "current_hash": current_hash, "topic": topic, "origin": article_origin(a)}
+
+
+ASSIGNERS = {"owner": "vlasnik", "agent": "agent (Vesna, automatski izbor)", "quality_control": "kontrola kvaliteta (revizija)"}
+
+
+def _when(x) -> str:
+    return x.astimezone(h.TZ).strftime("%d.%m. u %H:%M") if x else "?"
+
+
+def article_origin(a: dict) -> dict:
+    """Who started this package: shown next to the approval buttons, so nothing reaches review without a visible reason."""
+    if a["kind"] == "horoscope":
+        return {"by": "schedule", "label": "Horoskop po rasporedu (dnevni, nedeljni, mesečni), bez izbora teme"}
+    k = db.one("select assigned_by, created_at, plan_id from tasks where id = %s", [a["task_id"]]) if a["task_id"] else None
+    t = db.one("""select t.decided_by_kind, t.created_at, t.decision_note, u.name, u.role::text role from topics t
+                  left join app_users u on u.id = t.decided_by where t.id = %s""", [a["topic_id"]]) if a["topic_id"] else None
+    if t and t["decided_by_kind"] == "user":
+        who = t["name"] or "korisnik"
+        return {"by": "user", "label": f"Temu izabrao: {who} ({t['role']}), {_when(k['created_at'] if k else None)}",
+                "note": t["decision_note"]}
+    if k and k["assigned_by"] == "owner":
+        return {"by": "user", "label": f"Zadatak dao vlasnik, {_when(k['created_at'])}"}
+    if (t and t["decided_by_kind"] == "agent") or (k and k["assigned_by"] == "agent"):
+        at = k["created_at"] if k else None
+        return {"by": "agent", "label": f"Temu izabrao agent, ne vlasnik ({_when(at)})"}
+    return {"by": "unknown", "label": "Poreklo nepoznato: " + ASSIGNERS.get((k or {}).get("assigned_by"), "nema zadatka")}
 
 
 @router.get("/articles/{aid}/versions/{vid}")
