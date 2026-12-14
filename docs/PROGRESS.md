@@ -119,6 +119,8 @@ Owner: every text gets 3–4 photos (featured + 2–3 in the text; fashion/beaut
 Designer makes a photo itself when no fitting brand or free photo is found.
 - No daily AI cap (removed in migration 017); only a blocked monthly budget stops AI. At the economy level AI images
   are always low quality. A text with fewer than 3 photos gets `meta.visual_note` for the owner.
+- Designer (Nina) limits raised from the old defaults: 60 jobs a day (was 24), 12 EUR a month (was 4); values the
+  owner changed stay.
 - At least 2 photos in the text: if the Designer plans fewer, `_missing_bodies` adds AI photos for sections without one.
 - Models: GPT Image 2.6 — featured `gpt-image-2.6-sunburst` (1024×1024: the card shows a near-square panel), text
   `gpt-image-2.6-flare` (1536×1024). `production.ai_model_featured` / `ai_model_inline` (gpt-image-* only). gpt-image-2

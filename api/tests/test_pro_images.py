@@ -158,6 +158,14 @@ def test_migration_adds_prices_and_models():
     db.exec(sql)
     p = db.setting("production", {})
     assert p["ai_model_inline"] == "gpt-image-2.6-sunburst"   # the owner's own value stays
+    old = db.one("select daily_task_limit, monthly_budget_eur from agents where key = 'designer'")
+    db.exec("update agents set daily_task_limit = 24, monthly_budget_eur = 4 where key = 'designer'")
+    db.exec(sql)
+    assert db.one("select daily_task_limit, monthly_budget_eur from agents where key = 'designer'") == {"daily_task_limit": 60, "monthly_budget_eur": 12}
+    db.exec("update agents set daily_task_limit = 30, monthly_budget_eur = 6 where key = 'designer'")
+    db.exec(sql)   # values the owner set stay
+    assert db.one("select daily_task_limit, monthly_budget_eur from agents where key = 'designer'") == {"daily_task_limit": 30, "monthly_budget_eur": 6}
+    db.exec("update agents set daily_task_limit = %s, monthly_budget_eur = %s where key = 'designer'", [old["daily_task_limit"], old["monthly_budget_eur"]])
     for m in ("gpt-image-2.6-sunburst", "gpt-image-2.6-flare"):
         assert all(db.val("select per_image_usd from model_prices where model = %s", [f"{m}:{q}"]) for q in ("low", "medium", "high"))
         assert db.val("select output_per_m_usd from model_prices where model = %s", [m]) == 30

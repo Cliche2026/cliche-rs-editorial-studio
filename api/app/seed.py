@@ -51,7 +51,7 @@ AGENTS = [
     ("quality_control", 5, "Kontrola kvaliteta i SEO", "Quality Control & SEO", "Proverava tačnost, jezik i SEO",
      "openai", "gpt-6.1-terra", 0.2, 4000, 4.5, 20, "enabled", False, []),
     ("designer", 6, "Art direktor i dizajner", "Art Director & Designer", "Vizuali za sajt i mreže",
-     "openai", "gpt-6-luna", 0.6, 2000, 4.0, 24, "enabled", False, []),
+     "openai", "gpt-6-luna", 0.6, 2000, 12.0, 60, "enabled", False, []),
     ("web_publisher", 7, "Objavljivanje na sajt", "WordPress Publishing", "Objavljuje samo odobren sadržaj",
      "none", "none", 0, 0, 0, 50, "enabled", False,
      [{"cron": "*/5 * * * *", "task": "publish_due", "label": "Objava zakazanog"}]),

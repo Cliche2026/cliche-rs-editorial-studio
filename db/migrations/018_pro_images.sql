@@ -19,3 +19,9 @@ on conflict (provider, model) do nothing;
 -- which image model makes which photo (read by handlers._ai_model; any gpt-image-* model with prices in the Budget)
 update settings set value = value || '{"ai_model_featured": "gpt-image-2.6-sunburst", "ai_model_inline": "gpt-image-2.6-flare"}'::jsonb
  where key = 'production' and not (value ? 'ai_model_featured');
+
+-- Owner 2026-12-14 ("podigni limit za Ninu"): 3–4 photos per text plus social and horoscope visuals no longer fit the old
+-- Designer limits (24 jobs a day, 4 EUR a month, about one week of AI photos). Only the old defaults change: a value the
+-- owner set in Agenti stays. The monthly budget of the whole studio (40 EUR) still stops everything.
+update agents set daily_task_limit = 60 where key = 'designer' and daily_task_limit = 24;
+update agents set monthly_budget_eur = 12 where key = 'designer' and monthly_budget_eur = 4;
