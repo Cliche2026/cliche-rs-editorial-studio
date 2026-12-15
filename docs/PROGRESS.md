@@ -183,7 +183,7 @@ cd ../web && npm run dev                            # or: npm run build
 python n8n/build_workflows.py                       # regenerate n8n exports
 ```
 
-## WordPress connection (2026-12-15, migration 019)
+## WordPress connection (2026-12-15, migration 020)
 Owner asked to connect cliche.rs. Studio categories now carry the site's category IDs (read from the site's REST API):
 Moda 5, Lepota 10, Lifestyle 19, Horoskop 15, Zabava 14, Man's World 26, Zdravlje 25 (under "Zdrav život").
 "Proveri vezu" on the WordPress card now reports, read-only: login, rights (publish_posts, upload_files), whether the
