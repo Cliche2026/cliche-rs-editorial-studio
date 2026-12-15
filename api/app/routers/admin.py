@@ -404,7 +404,13 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             r = httpx.get(f"{_base()}/users/me", params={"context": "edit"}, headers=_auth(), timeout=20)
             if r.status_code != 200:
                 set_status(key, "error", r.text[:200])
-                return {"ok": False, "status": r.status_code, "error": r.text[:300]}
+                code = (r.json() if r.headers.get("content-type", "").startswith("application/json") else {}).get("code")
+                hint = {"rest_not_logged_in": "WordPress nije primio prijavu (hosting skida zaglavlje). Na sajtu treba "
+                                              "Cliché Studio Helper 1.2.0 ili noviji.",
+                        "incorrect_password": "Pogrešna lozinka aplikacije: napravi novu u wp-admin i ponovo je unesi "
+                                              "(studio.sh secret WP_APP_PASSWORD).",
+                        "invalid_username": "Nepoznat korisnik: proveri WP_USERNAME (studio.sh secret WP_USERNAME)."}.get(code)
+                return {"ok": False, "status": r.status_code, "code": code, "notes": [hint] if hint else [], "error": r.text[:300]}
             from ..adapters.wordpress import readiness
             with httpx.Client(timeout=20, headers=_auth()) as c:
                 res = readiness(r.json(), c)

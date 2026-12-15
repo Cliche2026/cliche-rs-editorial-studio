@@ -38,3 +38,12 @@ def test_missing_rights_and_plugin_are_reported():
     assert not res["ok"] and res["helper_plugin"] is False
     assert any("objavljivanje tekstova" in n for n in res["notes"])
     assert any("Cliché Studio Helper" in n for n in res["notes"])
+
+
+def test_credentials_also_travel_in_studio_header(monkeypatch):
+    # cliche.rs drops Authorization before PHP (401 rest_not_logged_in, 2026-12-15); the helper plugin reads this copy
+    monkeypatch.setattr(wordpress, "secret", lambda n: {"WP_USERNAME": "cliche-studio ", "WP_APP_PASSWORD": "abcd efgh\n"}[n])
+    h = wordpress._auth()
+    assert h["Authorization"] == h["X-Cliche-Studio-Auth"]
+    import base64
+    assert base64.b64decode(h["Authorization"].split()[1]).decode() == "cliche-studio:abcd efgh"

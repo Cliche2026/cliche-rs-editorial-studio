@@ -57,8 +57,10 @@ def compose_html(body_md: str, inline: list[dict], media: dict[str, dict]) -> st
 
 
 def _auth() -> dict:
-    tok = base64.b64encode(f"{secret('WP_USERNAME')}:{secret('WP_APP_PASSWORD')}".encode()).decode()
-    return {"Authorization": f"Basic {tok}", "User-Agent": "ClicheEditorialStudio/1.0"}
+    tok = base64.b64encode(f"{(secret('WP_USERNAME') or '').strip()}:{(secret('WP_APP_PASSWORD') or '').strip()}".encode()).decode()
+    # The same credentials again in X-Cliche-Studio-Auth: the cliche.rs host drops the Authorization header before PHP
+    # (401 rest_not_logged_in on 2026-12-15 with a correct user), and the Cliché Studio Helper plugin 1.2.0 reads this one.
+    return {"Authorization": f"Basic {tok}", "X-Cliche-Studio-Auth": f"Basic {tok}", "User-Agent": "ClicheEditorialStudio/1.0"}
 
 
 def _base() -> str:
