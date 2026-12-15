@@ -264,6 +264,7 @@ AGENT_UPGRADES = [
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
     ("content_writer", "Tekstovi o brendovima i proizvodima, linkovi ka proizvodima, pretraga interneta — 2026-12-15"),
     ("trend_intelligence", "Teme: najmanje dve trećine o brendovima i proizvodima — 2026-12-15"),
+    ("trend_intelligence", "Sve teme su premium izbor proizvoda i brendova, uklopljeno sa Milicom i Ninom — 2026-12-15"),
     ("quality_control", "Provera tekstova o proizvodima — 2026-12-15"),
     ("designer", "Tekstovi o proizvodima: fotografije proizvoda sa stranica brenda — 2026-12-15"),
     ("social_media", "Opis objave imenuje brend i proizvod — 2026-12-15"),

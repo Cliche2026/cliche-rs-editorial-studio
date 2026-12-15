@@ -209,8 +209,9 @@ text lands as a draft in wp-admin; set it back to `publish` after checking how i
 
 ## Brand and product texts (owner 2026-12-15, migration 023)
 - Milica (writer) and Nikola (topics) now centre most texts on brands and their products: named products, short concrete
-  descriptions, prices seen on the product page, and links to where they are sold. At least two thirds of the proposed
-  topics are brand/product topics; each topic lists its brands in the description.
+  descriptions, prices seen on the product page, and links to where they are sold. All proposed topics (owner, same evening:
+  "isto tako treba da bude izbor tema") are premium product/brand picks ("5 maskara za ovu zimu", "idealan auto za
+  porodicu"), across all categories; each topic lists its brands in the description.
 - The writer uses OpenAI web search (`production.writer_web_search`, at most `production.writer_max_searches` = 8 per
   text, $10/1k searches + search tokens, counted in the Budget). Writer monthly limit stays 11 EUR (owner's choice).
 - `services/products.py` opens every outside link before the text goes on: working pages stay, 404/missing hosts and media
