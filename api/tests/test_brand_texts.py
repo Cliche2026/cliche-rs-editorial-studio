@@ -118,7 +118,7 @@ def test_web_search_cost_is_counted():
 def test_writer_settings_and_budget_defaults():
     prod = db.setting("production", {})
     assert prod.get("writer_web_search") is True and int(prod.get("writer_max_searches")) == 5
-    assert float(db.val("select monthly_budget_eur from agents where key = 'content_writer'")) == 20
+    assert float(db.val("select monthly_budget_eur from agents where key = 'content_writer'")) == 11   # owner 2026-12-15: limit stays 11 EUR
 
 
 def test_writer_checks_links_and_keeps_products(monkeypatch):

@@ -212,7 +212,7 @@ text lands as a draft in wp-admin; set it back to `publish` after checking how i
   descriptions, prices seen on the product page, and links to where they are sold. At least two thirds of the proposed
   topics are brand/product topics; each topic lists its brands in the description.
 - The writer uses OpenAI web search (`production.writer_web_search`, at most `production.writer_max_searches` = 5 per
-  text, $10/1k searches + search tokens, counted in the Budget). Writer monthly limit 11 → 20 EUR (only the old default).
+  text, $10/1k searches + search tokens, counted in the Budget). Writer monthly limit stays 11 EUR (owner's choice).
 - `services/products.py` opens every outside link before the text goes on: working pages stay, 404/missing hosts and media
   sites are removed (words stay), shops that refuse robots stay only if the search really found the page. Products, kept
   links and removed-link notes are in `article_versions.extra`; Approvals shows them under the text. QC treats checked

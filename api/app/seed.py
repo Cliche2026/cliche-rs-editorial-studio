@@ -42,7 +42,7 @@ AGENTS = [
       {"cron": "0 12 * * *", "task": "scan_quick", "label": "Podnevna provera"},
       {"cron": "0 17 * * *", "task": "scan_quick", "label": "Popodnevna provera"}]),
     ("content_writer", 3, "Pisac sadržaja", "Content Writer", "Piše tekstove o brendovima i proizvodima",
-     "openai", "gpt-6.2-sol", 0.8, 9000, 20.0, 8, "enabled", False, []),
+     "openai", "gpt-6.2-sol", 0.8, 9000, 11.0, 8, "enabled", False, []),
     ("horoscope", 4, "Horoskop specijalista", "Horoscope Specialist", "Dnevni, nedeljni, mesečni i ljubavni horoskop",
      "openai", "gpt-6.2-sol", 0.9, 9000, 2.5, 4, "enabled", False,
      [{"cron": "0 14 * * *", "task": "horoscope_daily", "label": "Sutrašnji dnevni horoskop"},

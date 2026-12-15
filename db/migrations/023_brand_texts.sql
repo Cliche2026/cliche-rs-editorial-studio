@@ -11,8 +11,6 @@ update settings set value = value || '{"writer_web_search": true, "writer_max_se
 update settings set value = value || '{"web_search_usd_per_call": 0.01}'::jsonb
  where key = 'budget' and not (value ? 'web_search_usd_per_call');
 
--- the writer's monthly limit: 4–5 texts a day with search no longer fit 11 EUR. Only the old default changes: a value the
--- owner set in Agenti stays. The studio's total monthly budget (40 EUR) still stops everything.
-update agents set monthly_budget_eur = 20 where key = 'content_writer' and monthly_budget_eur = 11;
+-- the writer's monthly limit stays 11 EUR (owner's choice 2026-12-15); with search it may run out before the month ends.
 update agents set role_sr = 'Piše tekstove o brendovima i proizvodima'
  where key = 'content_writer' and role_sr = 'Piše originalne premium tekstove';
