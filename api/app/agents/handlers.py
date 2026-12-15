@@ -9,7 +9,7 @@ from .. import db
 from ..adapters import canva as canva_ad
 from ..adapters import notify
 from ..adapters.base import is_live
-from ..services import budget, checks, dedupe, ephemeris, images, renderer, rss, storage
+from ..services import budget, checks, dedupe, ephemeris, images, products, renderer, rss, storage
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
@@ -80,7 +80,7 @@ def trend_scan(*, trigger: str = "workflow", user_id: str | None = None, quick: 
                         est_cost_eur, duplicate_of, duplicate_score, run_id, is_test)
                         values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
                      [t["headline"], cat["id"] if cat and cat["kind"] == "category" else None,
-                      sec["id"] if sec and sec["kind"] == "section" else None, t.get("angle", ""), t.get("description", ""),
+                      sec["id"] if sec and sec["kind"] == "section" else None, t.get("angle", ""), _with_brands(t),
                       _j(srcs), t.get("relevance_score"), t.get("trend_score"), t.get("seo_score"), t.get("social_score"),
                       t.get("local_score"), t.get("originality", ""), t.get("originality_score"), rd, t.get("est_cost_eur"),
                       (dup["match"] or {}).get("title") if dup["score"] >= 0.45 else None, dup["score"], res.run_id, res.simulated])
@@ -89,6 +89,14 @@ def trend_scan(*, trigger: str = "workflow", user_id: str | None = None, quick: 
         created.append(str(row["id"]))
     db.audit("agent", "trend_intelligence", "topics.nominated", "agent_run", res.run_id, {"count": len(created)})
     return {"run_id": res.run_id, "topics": created, "simulated": res.simulated, "fetched": fetched}
+
+
+def _with_brands(t: dict) -> str:
+    """The brands a topic would present (owner 2026-12-15) travel in its description: the owner sees them when choosing
+    and the writer gets them with the topic."""
+    brands = [b.strip() for b in (t.get("brands") or []) if isinstance(b, str) and b.strip()][:8]
+    d = (t.get("description") or "").strip()
+    return d + ("\nBrendovi: " + ", ".join(brands) if brands else "")
 
 
 # ======================================================================== 01 Editor-in-Chief
@@ -278,9 +286,17 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
         for a in db.all("select comment from approvals where article_id = %s and decision = 'revision_requested' order by created_at desc limit 3", [article["id"]]):
             feedback.append({"from": "owner", "comment": a["comment"]})
     links = internal_link_candidates(topic["headline"] if topic else t["brief"].get("brief", ""), cat["name_sr"] if cat else None)
-    task = {"brief": t["brief"], "category": cat["name_sr"] if cat else None,
+    prod = db.setting("production", {}) or {}
+    # owner 2026-12-15: most texts promote brands and their products, with links; the writer finds the pages on the web
+    web = ({"max_calls": int(prod.get("writer_max_searches", 8)), "country": "RS", "context": "low"}
+           if prod.get("writer_web_search", True) else None)
+    task = {"date": today_local().isoformat(), "brief": t["brief"], "category": cat["name_sr"] if cat else None,
             "topic": {k: topic[k] for k in ("headline", "angle", "description")} if topic else None,
-            "internal_link_candidates": links, "revision_feedback": feedback, "previous_version": previous}
+            "web_search": bool(web), "internal_link_candidates": links, "revision_feedback": feedback,
+            "previous_version": previous}
+    if previous and article:
+        prev_extra = db.val("select extra from article_versions where id = %s", [article["current_version_id"]]) or {}
+        task["previous_products"] = prev_extra.get("products", [])
     external = with_source_excerpts(topic["sources"] if topic else [])
     db.exec("update tasks set status = 'in_progress', attempts = attempts + 1 where id = %s", [task_id])
     try:
@@ -290,7 +306,7 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                         mock_context={"brief": t["brief"].get("brief", ""), "topic": topic, "category": cat["name_sr"] if cat else None,
                                       "sources": external, "feedback": feedback}, workflow_execution_id=execution_id,
                         # first draft of a task: if saving failed after a paid call, the retry reuses that text
-                        idempotency_key=None if article else f"writer:{task_id}:draft")
+                        idempotency_key=None if article else f"writer:{task_id}:draft", web_search=web)
     except (AgentUnavailable, budget.BudgetBlocked) as e:  # a limit, not a failure: the task waits for the next run
         db.exec("update tasks set status = 'pending', attempts = greatest(attempts - 1, 0), last_error = %s where id = %s",
                 [str(e)[:500], task_id])
@@ -300,6 +316,16 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                 [str(e)[:500], task_id])
         raise
     o = res.output
+    found = set((o.get("_web") or {}).get("sources") or [])
+    found_n = {products.norm(u) for u in found}
+    keep = {s.get("url") for s in external if isinstance(s, dict) and s.get("url")} | {x["url"] for x in links}
+    if res.simulated:   # test mode never opens outside pages
+        body, prods, kept, link_notes = o["body_md"], o.get("products") or [], [], []
+    else:
+        body, prods, kept, link_notes = products.verify(o["body_md"], o.get("products") or [], keep=keep, found=found,
+                                                        media=images.media_hosts())
+    extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
+             "web_searches": (o.get("_web") or {}).get("searches", 0)}
     with db.tx() as c:
         if not article:
             article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
@@ -314,15 +340,15 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                 c.execute("update articles set state = 'writing' where id = %s", [article["id"]])
         srcs = o.get("sources", [])
         allowed = {s.get("url") for s in external}
-        verified_sources = [s for s in srcs if s.get("url") in allowed]
+        verified_sources = [s for s in srcs if s.get("url") in allowed or products.norm(s.get("url") or "") in found_n]
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, subtitle,
                      intro, body_md, category_id, tags, seo_title, meta_description, slug, sources, internal_links,
-                     visual_brief, social_angle, change_note)
-                     values (%s, 0, 'agent', 'content_writer', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                  [article["id"], res.run_id, o["headline"], o.get("subtitle", ""), o.get("intro", ""), o["body_md"],
+                     visual_brief, social_angle, extra, change_note)
+                     values (%s, 0, 'agent', 'content_writer', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                  [article["id"], res.run_id, o["headline"], o.get("subtitle", ""), o.get("intro", ""), body,
                    t["category_id"], o.get("tags", [])[:12], o.get("seo_title", ""), o.get("meta_description", ""),
                    slugify(o.get("slug") or o["headline"]), _j(verified_sources), _j(o.get("internal_links", [])),
-                   o.get("visual_brief", ""), o.get("social_angle", ""), o.get("revision_notes", "") or "Nacrt"])
+                   o.get("visual_brief", ""), o.get("social_angle", ""), _j(extra), o.get("revision_notes", "") or "Nacrt"])
         c.execute("update articles set state = 'qc_review' where id = %s", [article["id"]])
         c.execute("update tasks set status = 'done', last_error = null where id = %s", [task_id])
     return {"run_id": res.run_id, "article_id": str(article["id"]), "simulated": res.simulated}
@@ -605,7 +631,36 @@ def _save_embed(article_id: str, n: int, c: dict, *, alt: str, caption: str, pla
                    c["image_url"], c.get("page_url")])
 
 
-MAX_PREVIEWS = 16
+MAX_PREVIEWS = 24
+
+
+def _product_pages(v: dict) -> list[str]:
+    return [p["url"] for p in ((v.get("extra") or {}).get("products") or [])
+            if isinstance(p, dict) and p.get("url") and p.get("link_ok") is not False]
+
+
+MAX_PRODUCT_IMAGES = 6
+
+
+def _product_slots(v: dict, headings: list[str]) -> list[dict]:
+    """Owner 2026-12-15 („5 maskara … pokažeš slike“): in a product text each product's section gets a photo of that
+    product from its own page. The heading that names the product (or else its brand) is used once."""
+    free = list(headings)
+    out = []
+    for p in ((v.get("extra") or {}).get("products") or []):
+        if len(out) >= MAX_PRODUCT_IMAGES:
+            break
+        if not isinstance(p, dict) or not p.get("url") or p.get("link_ok") is False:
+            continue
+        name, brand = images._norm(p.get("name") or ""), images._norm(p.get("brand") or "")
+        hd = next((h for h in free if name and name in images._norm(h)), None) or \
+            next((h for h in free if brand and brand in images._norm(h)), None)
+        if not hd:
+            continue
+        free.remove(hd)
+        label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
+        out.append({"after_heading": hd, "source": "product", "page": p["url"], "alt_text": label, "caption": label})
+    return out
 
 
 def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list[str]) -> tuple[dict[str, dict], dict[str, list[str]]]:
@@ -616,8 +671,10 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
     if not research:
         return by_id, per_slot
     brand: list[dict] = []
-    if any(s["source"] in ("brand", "instagram") for s in slots) and o.get("brand_pages"):
-        brand, bp = images.gather_candidates([u for u in o["brand_pages"] if isinstance(u, str)], exclude_hosts=_article_hosts(v))
+    # product pages from the text (checked when it was written) carry the brand's own product photos: read them first
+    pages = list(dict.fromkeys(_product_pages(v)[:2] + [u for u in (o.get("brand_pages") or []) if isinstance(u, str)]))
+    if any(s["source"] in ("brand", "instagram") for s in slots) and pages:
+        brand, bp = images.gather_candidates(pages, exclude_hosts=_article_hosts(v))
         problems += bp
         for c in brand:
             by_id[c["id"]] = c
@@ -629,6 +686,13 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             ids = [c["id"] for c in brand if c["kind"] == "instagram"]
         if s["source"] == "brand":
             ids = [c["id"] for c in brand if c["kind"] == "image"]
+        if s["source"] == "product" and s.get("page"):   # only photos from that product's own page
+            found, pp = images.product_candidates(s["page"], exclude_hosts=_article_hosts(v))
+            problems += pp
+            for i, c in enumerate(found):
+                c["id"] = f"p{s['slot']}{i + 1}"
+                by_id[c["id"]] = c
+                ids.append(c["id"])
         if s["source"] in ("brand", "stock") and not ids and stock and s.get("stock_query"):
             try:
                 found = images.stock_search(stock[0], s["stock_query"], stock[1])
@@ -679,7 +743,8 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
                          "proizvode na belom bez atmosfere za naslovnu, mutne ili male slike. Prednost imaju kampanjske i "
                          "editorijalne fotografije sa atmosferom i dobrim svetlom. Naslovna se seče na skoro kvadratni "
                          "isečak sa sredine: glavni motiv mora biti u sredini. Ako nijedna nije dovoljno dobra, 'none' je "
-                         "bolji izbor od slabe slike: tada sliku pravi AI u Cliché stilu."),
+                         "bolji izbor od slabe slike: tada sliku pravi AI u Cliché stilu. Za mesto proizvoda (kandidati p…) izaberi "
+                         "sliku na kojoj je baš taj proizvod, oštru i veliku; čist kadar proizvoda tu je dobar izbor."),
             "tekst": {"headline": art["headline"], "category": art["category"]},
             "mesta": [{"slot": s["slot"], "gde": s["where"], "sta_treba": s["want"], "kandidati": per_slot[s["slot"]]}
                       for s in slots if per_slot[s["slot"]]]}
@@ -746,7 +811,10 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     res = run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level,
                                       # owner 2026-12-14: 3–4 photos per text (featured + body images)
                                       "body_images_wanted": "3" if fashion else "2-3", "total_images_wanted": "3-4",
-                                      "stock_available": bool(research and _stock())},
+                                      "stock_available": bool(research and _stock()),
+                                      # owner 2026-12-15: product texts show the products, photographed by the brand
+                                      "products": [{k: p.get(k) for k in ("brand", "name", "url")}
+                                                   for p in ((v.get("extra") or {}).get("products") or [])][:8]},
                     trigger=trigger, user_id=user_id, task_kind="visuals", knowledge_query="vizuelni identitet",
                     mock_context={"article": art}, workflow_execution_id=execution_id)
     o = res.output
@@ -760,9 +828,12 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             slots.append({"slot": "featured", "source": fp["source"], "stock_query": fp.get("stock_query"),
                           "where": "naslovna slika (kartica sa naslovom)", "want": o.get("alt_text", "")})
         bodies = [b for b in (o.get("body_images") or []) if isinstance(b, dict)][:images.MAX_INLINE]
+        product = _product_slots(v, art["headings"]) if research else []
+        if len(product) >= 2:   # a product text: every product shows itself (owner 2026-12-15)
+            bodies = product
         bodies += _missing_bodies(bodies, art["headings"], base_prompt or art["visual_brief"] or art["headline"], notes)
         for n, bi in enumerate(bodies):
-            slots.append({"slot": str(n + 1), "source": bi.get("source"), "stock_query": bi.get("stock_query"),
+            slots.append({"slot": str(n + 1), "source": bi.get("source"), "stock_query": bi.get("stock_query"), "page": bi.get("page"),
                           "where": f"posle sekcije „{bi.get('after_heading', '')}“", "want": bi.get("alt_text", ""), "n": n, "bi": bi})
     by_id, per_slot = _collect(slots, o, v, research, problems)
     picks = _pick(slots, by_id, per_slot, art, trigger=trigger, user_id=user_id, execution_id=execution_id, problems=problems)
@@ -809,6 +880,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                 continue
             except Exception as e:  # noqa: BLE001
                 problems.append(f"{c.get('host')}: {str(e)[:100]}")
+        if bi.get("source") == "product":   # AI never draws a brand's product: the place stays for the owner's photo
+            notes.append(f"Za „{alt}“ nije nađena dobra fotografija na stranici proizvoda; dodaj je pre odobravanja.")
+            continue
         # nothing fitting from the brand or the free library: AI, last
         if not _ai_ok(level):
             notes.append(f"Slika posle „{heading}“ nije napravljena: nema odgovarajuće fotografije, a mesečni budžet je potrošen.")

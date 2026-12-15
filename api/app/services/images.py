@@ -223,6 +223,19 @@ def page_candidates(page_url: str, *, brand: bool = False, follow: list[str] | N
     return out
 
 
+def product_candidates(page_url: str, *, exclude_hosts: set[str] | None = None, limit: int = 3) -> tuple[list[dict], list[str]]:
+    """Photos of one product from its own page on the brand's site or shop (owner 2026-12-15: product texts show the real
+    products, in top quality, taken from the brand's sites). Never raises."""
+    hosts = media_hosts() | (exclude_hosts or set())
+    if is_media(page_url, hosts):
+        return [], [f"{urlsplit(page_url).hostname}: medijski sajt, slike proizvoda se odatle ne preuzimaju"]
+    try:
+        found = page_candidates(page_url, brand=True)
+    except Exception as e:  # noqa: BLE001 - research is best effort
+        return [], [f"{urlsplit(page_url).hostname}: {str(e)[:120]}"]
+    return [c for c in found if c["kind"] == "image" and not is_media(c["image_url"], hosts)][:limit], []
+
+
 # Media, agencies and platforms: never a source of photos (agency copyright), even when the Designer names them.
 MEDIA_HOSTS = {
     "vogue.com", "elle.com", "harpersbazaar.com", "graziadaily.co.uk", "buro247.rs", "cosmopolitan.com", "glamour.com",

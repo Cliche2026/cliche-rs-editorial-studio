@@ -78,6 +78,10 @@ def run(v: dict, kind: str = "article") -> list[dict]:
         out.append(_c("quotes_need_sources", not quotes or len(sources) > 0, "high",
                       "Tekst sadrži citate bez ijednog izvora — citati se ne smeju izmišljati."))
         src_urls = {s.get("url") for s in sources if isinstance(s, dict)}
+        extra = v.get("extra") or {}
+        # product and brand pages the Studio opened and found working when the text was written (owner 2026-12-15)
+        src_urls |= set(extra.get("verified_links") or [])
+        src_urls |= {p.get("url") for p in extra.get("products") or [] if isinstance(p, dict) and p.get("url")}
         links = re.findall(r"\]\((https?://[^)]+)\)", body)
         foreign = [l for l in links if l not in src_urls and "cliche.rs" not in l]
         out.append(_c("unknown_links", not foreign, "medium", f"Linkovi koji nisu iz izvora: {', '.join(foreign[:3])}" if foreign else "OK"))

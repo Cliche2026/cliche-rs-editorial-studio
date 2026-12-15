@@ -71,6 +71,15 @@ export function ApprovalDetail() {
               md={(text, k) => <div key={k} className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />}
               onRemove={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
                 ? (assetId) => confirm("Ukloniti ovu sliku iz teksta?") && act(`/api/articles/${id}/assets/${assetId}/remove`) : undefined} /></div>
+            {art.kind === "article" && (extra.products?.length > 0 || extra.link_check?.length > 0) && <div className="mt-6 rounded-xl border border-[var(--color-line)] p-4 text-sm">
+              <div className="kicker mb-2">Brendovi i proizvodi u tekstu</div>
+              <ul className="space-y-1">{(extra.products || []).map((p: any, i: number) => <li key={i}>
+                <b>{p.brand}</b> {p.name}{p.price ? ` · ${p.price}` : ""}{p.shop ? ` · ${p.shop}` : ""} · {p.url
+                  ? <a href={p.url} target="_blank" rel="noreferrer" className="underline">link</a>
+                  : <span className="text-[var(--color-warn)]">bez linka</span>}</li>)}</ul>
+              {extra.link_check?.length > 0 && <div className="mt-3 text-xs text-[var(--color-muted)]">Studio je otvorio svaki link i uklonio one koji ne rade:
+                <ul className="list-disc ml-5 mt-1">{extra.link_check.map((n: string, i: number) => <li key={i}>{n}</li>)}</ul></div>}
+            </div>}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
