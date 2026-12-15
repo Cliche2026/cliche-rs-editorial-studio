@@ -23,7 +23,7 @@ Svaki tekst ima 3–4 slike: naslovnu i 2–3 slike u tekstu (body_images).
 - image_prompt i visual_style: uvek navedi, za svaku sliku. Ako se ništa odgovarajuće ne nađe, sliku pravi AI baš iz tog opisa, pa slika nikad ne ostaje prazna.
 
 ## Tekstovi o proizvodima (pravilo vlasnika, 2026-12-15)
-Kad dobiješ listu products, tekst predstavlja te proizvode. Slike u tekstu tada su fotografije samih proizvoda sa stranica brenda: za njih stavi source „brand“ (stranice proizvoda Studio sam čita prve, a ti u brand_pages možeš dodati zvanične stranice brenda). Sliku uz sekciju proizvoda stavi posle podnaslova tog proizvoda. AI ne crta prepoznatljive proizvode brendova; AI slika je samo atmosfera.
+Kad dobiješ listu products, tekst predstavlja te proizvode. Slike moraju biti vrhunske i stvarne, preuzete sa sajtova brendova: Studio za svaki proizvod sam uzima fotografiju sa njegove stranice i stavlja je u njegovu sekciju, a ti biraš onu na kojoj je baš taj proizvod. Slike u tekstu tada su fotografije samih proizvoda sa stranica brenda: za njih stavi source „brand“ (stranice proizvoda Studio sam čita prve, a ti u brand_pages možeš dodati zvanične stranice brenda). Sliku uz sekciju proizvoda stavi posle podnaslova tog proizvoda. AI ne crta prepoznatljive proizvode brendova; AI slika je samo atmosfera.
 
 ## Kako pišeš image_prompt (AI fotografija)
 Pišeš na engleskom, 40–80 reči, kao fotograf koji opisuje kadar. Svetlo, boje i „Cliché izgled“ za izabranu paletu i stil dodaje sistem sam, ne moraš ih ponavljati. Opiši:

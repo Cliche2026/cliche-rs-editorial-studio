@@ -117,7 +117,7 @@ def test_web_search_cost_is_counted():
 
 def test_writer_settings_and_budget_defaults():
     prod = db.setting("production", {})
-    assert prod.get("writer_web_search") is True and int(prod.get("writer_max_searches")) == 5
+    assert prod.get("writer_web_search") is True and int(prod.get("writer_max_searches")) == 8
     assert float(db.val("select monthly_budget_eur from agents where key = 'content_writer'")) == 11   # owner 2026-12-15: limit stays 11 EUR
 
 
@@ -143,9 +143,29 @@ def test_writer_checks_links_and_keeps_products(monkeypatch):
     tk = db.one("""insert into tasks(agent_key, kind, brief, priority, assigned_by, due_at)
                    values ('content_writer', 'article', '{"brief": "balzami"}', 1, 'owner', now()) returning id""")
     r = h.write_article(str(tk["id"]))
-    assert seen["web_search"]["max_calls"] == 5 and seen["task"]["web_search"] is True
+    assert seen["web_search"]["max_calls"] == 8 and seen["task"]["web_search"] is True
     v = db.one("""select body_md, sources, extra from article_versions where article_id = %s""", [r["article_id"]])
     assert "ne-postoji" not in v["body_md"] and "vogue.com" not in v["body_md"]
     assert [s["url"] for s in v["sources"]] == ["https://www.dior.com/sr_rs/lip-glow"]   # found by search; invented one dropped
     assert v["extra"]["products"][0]["link_ok"] is True and v["extra"]["web_searches"] == 3
     assert "https://www.dior.com/sr_rs/lip-glow" in v["extra"]["verified_links"]
+
+
+def test_each_product_gets_its_own_photo_place():
+    from app.agents import handlers as h
+    v = {"extra": {"products": [
+        {"brand": "Lancôme", "name": "Lash Idôle", "url": "https://www.lancome.rs/lash-idole", "link_ok": True},
+        {"brand": "Dior", "name": "Diorshow Iconic Overcurl", "url": "https://www.dior.com/overcurl", "link_ok": True},
+        {"brand": "Chanel", "name": "Le Volume", "url": "https://www.chanel.com/le-volume", "link_ok": False},
+        {"brand": "YSL", "name": "Lash Clash"}]}}
+    heads = ["Zašto maskara", "Lancôme Lash Idôle", "Dior Diorshow Iconic Overcurl", "Chanel Le Volume", "YSL Lash Clash"]
+    slots = h._product_slots(v, heads)
+    assert [(s["after_heading"], s["page"]) for s in slots] == [
+        ("Lancôme Lash Idôle", "https://www.lancome.rs/lash-idole"), ("Dior Diorshow Iconic Overcurl", "https://www.dior.com/overcurl")]
+    assert all(s["source"] == "product" for s in slots)
+
+
+def test_product_photos_never_from_media_sites():
+    from app.services import images
+    found, problems = images.product_candidates("https://www.vogue.com/article/x")
+    assert found == [] and "medijski" in problems[0]

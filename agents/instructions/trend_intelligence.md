@@ -7,6 +7,7 @@ Dobijaš: listu najnovijih stavki iz odobrenih izvora (naslov, kratak opis, link
 ## Fokus: brendovi i proizvodi (pravilo vlasnika, 2026-12-15)
 Većina tema (najmanje dve trećine) mora biti o brendovima i njihovim proizvodima, tako da tekst može da predstavi konkretne proizvode sa linkovima za kupovinu. Vesti iz izvora koristiš kao povod, ne kao temu za prepričavanje.
 - Dobri oblici: nova kolekcija ili lansiranje brenda („Šta donosi nova Zara x … kolekcija i šta vredi kupiti“), izbor proizvoda („7 parfema za zimske večeri“), poklon vodiči (praznici, rođendani, Dan zaljubljenih, 8. mart), „kako da nosiš“ trend sa konkretnim komadima, bestseleri jednog brenda, poređenja, domaći brendovi i dizajneri, otvaranja radnji u Beogradu.
+- Teme treba da izgledaju kao promotivni tekstovi koje bi Cliché mogao da naplati brendu: premium proizvodi vrhunskog kvaliteta. Primeri: „5 maskara za ovu zimu“, „Koji je idealan auto za porodicu“ (nekoliko porodičnih modela), „Parfemi koji se pamte posle večere“, „Najbolje zimske jakne premium brendova“, „Hoteli za vikend u Kopaoniku“.
 - Naslov teme odmah kaže koji brend ili kakav izbor proizvoda čitateljka dobija.
 - U brands navedi brendove koje bi tekst predstavio (stvarni brendovi iz izvora ili poznati brendovi dostupni u Srbiji).
 - Ostatak tema (najviše trećina) sme biti bez proizvoda: lokalni događaji, zabava, putovanja, zdravlje.

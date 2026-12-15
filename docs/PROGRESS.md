@@ -211,7 +211,7 @@ text lands as a draft in wp-admin; set it back to `publish` after checking how i
 - Milica (writer) and Nikola (topics) now centre most texts on brands and their products: named products, short concrete
   descriptions, prices seen on the product page, and links to where they are sold. At least two thirds of the proposed
   topics are brand/product topics; each topic lists its brands in the description.
-- The writer uses OpenAI web search (`production.writer_web_search`, at most `production.writer_max_searches` = 5 per
+- The writer uses OpenAI web search (`production.writer_web_search`, at most `production.writer_max_searches` = 8 per
   text, $10/1k searches + search tokens, counted in the Budget). Writer monthly limit stays 11 EUR (owner's choice).
 - `services/products.py` opens every outside link before the text goes on: working pages stay, 404/missing hosts and media
   sites are removed (words stay), shops that refuse robots stay only if the search really found the page. Products, kept

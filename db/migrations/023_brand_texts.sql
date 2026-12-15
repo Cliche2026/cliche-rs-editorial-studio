@@ -3,8 +3,8 @@
 -- Each link in a text is opened by the Studio before the text goes on (services/products.py); products and the check
 -- result live in article_versions.extra (products, verified_links, link_check), so no new column is needed.
 
--- web search for the writer: on, at most 5 searches per text (owner can change both in Podešavanja → production)
-update settings set value = value || '{"writer_web_search": true, "writer_max_searches": 5}'::jsonb
+-- web search for the writer: on, at most 8 searches per text (products + buyers' reviews) (owner can change both in Podešavanja → production)
+update settings set value = value || '{"writer_web_search": true, "writer_max_searches": 8}'::jsonb
  where key = 'production' and not (value ? 'writer_web_search');
 
 -- web search costs $10 per 1k searches (OpenAI pricing page, checked 2026-12-15); its content tokens are in usage

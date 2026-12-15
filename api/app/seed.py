@@ -109,7 +109,7 @@ SETTINGS = {
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
                    "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": True,
                    # owner 2026-12-15: the writer searches the web for real product pages (links, prices)
-                   "writer_web_search": True, "writer_max_searches": 5,
+                   "writer_web_search": True, "writer_max_searches": 8,
                    # owner 2026-12-14: 3–4 photos per text; AI makes what brand and free photos don't cover
                    "ai_model_featured": "gpt-image-2.6-sunburst", "ai_model_inline": "gpt-image-2.6-flare"},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
