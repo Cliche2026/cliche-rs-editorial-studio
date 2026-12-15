@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Cliché Studio Helper
  * Description: Lets Cliché Editorial Studio publish safely through the REST API: exposes the idempotency key and Yoast SEO fields, and loads Instagram's embed script on posts that contain an embedded Instagram post. Does nothing else.
- * Version: 1.4.0
+ * Version: 1.5.0
  * Author: Cliché
  *
  * DO NOT install on the live site without the owner's explicit authorization. Test on a staging copy first.
@@ -41,12 +41,35 @@ function cliche_studio_has_credentials() {
 add_filter('application_password_is_api_request', function ($is_api) {
     return $is_api || (cliche_studio_has_credentials() && cliche_studio_is_rest_url());
 });
-add_action('rest_api_init', function () {
-    if (cliche_studio_has_credentials() && !is_user_logged_in()) {
-        $GLOBALS['current_user'] = null;  // forget the early "nobody"
-        wp_get_current_user();            // WordPress checks the application password again, now as a REST request
+// 3) Last word, right before the REST API checks authentication (1.4.0 on cliche.rs: still "nobody", no error):
+//    WordPress's own application-password check is run directly. Its result is used as is: a valid password logs the
+//    Studio user in, a wrong one returns WordPress's own error (e.g. incorrect_password) instead of a bare 401.
+add_filter('rest_authentication_errors', function ($result) {
+    if (!empty($result) || is_user_logged_in() || empty($_SERVER['PHP_AUTH_USER']) || !isset($_SERVER['PHP_AUTH_PW'])) {
+        return $result;
     }
-}, 0);
+    if (!function_exists('wp_authenticate_application_password')) { return $result; }
+    $user = wp_authenticate_application_password(null, $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW']);
+    if ($user instanceof WP_User) {
+        wp_set_current_user($user->ID);
+        return true;
+    }
+    return is_wp_error($user) ? $user : $result;
+}, 1);
+
+function cliche_studio_hook_names($hook) {  // names of the functions on a hook (plugin code names, nothing private)
+    global $wp_filter;
+    $out = [];
+    if (empty($wp_filter[$hook])) { return $out; }
+    foreach ($wp_filter[$hook]->callbacks as $prio => $cbs) {
+        foreach ($cbs as $cb) {
+            $f = $cb['function'];
+            $name = is_string($f) ? $f : (is_array($f) ? (is_object($f[0]) ? get_class($f[0]) : $f[0]) . '::' . $f[1] : 'closure');
+            $out[] = $prio . ' ' . $name;
+        }
+    }
+    return $out;
+}
 
 // Connection check for the Studio, public and read-only: only yes/no facts, never a user name or a password.
 // GET /wp-json/cliche-studio/v1/diag
@@ -56,7 +79,7 @@ add_action('rest_api_init', function () {
         'callback' => function () {
             $status = $GLOBALS['wp_rest_application_password_status'] ?? null;
             return [
-                'helper_version' => '1.4.0',
+                'helper_version' => '1.5.0',
                 'https' => is_ssl(),
                 'app_passwords_supported' => function_exists('wp_is_application_passwords_supported') && wp_is_application_passwords_supported(),
                 'app_passwords_available' => function_exists('wp_is_application_passwords_available') && wp_is_application_passwords_available(),
@@ -65,6 +88,8 @@ add_action('rest_api_init', function () {
                 'credentials_reached_php' => !empty($_SERVER['PHP_AUTH_USER']),
                 'logged_in' => is_user_logged_in(),
                 'app_password_error' => is_wp_error($status) ? $status->get_error_code() : null,
+                'is_api_request' => (bool) apply_filters('application_password_is_api_request', defined('REST_REQUEST') && REST_REQUEST),
+                'user_hooks' => cliche_studio_hook_names('determine_current_user'),
             ];
         },
     ]);
