@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Cliché Studio Helper
  * Description: Lets Cliché Editorial Studio publish safely through the REST API: exposes the idempotency key and Yoast SEO fields, and loads Instagram's embed script on posts that contain an embedded Instagram post. Does nothing else.
- * Version: 1.3.0
+ * Version: 1.4.0
  * Author: Cliché
  *
  * DO NOT install on the live site without the owner's explicit authorization. Test on a staging copy first.
@@ -14,8 +14,7 @@ if (!defined('ABSPATH')) { exit; }
 // The Studio sends the same "Basic ..." value a second time in X-Cliche-Studio-Auth; when PHP got no credentials,
 // this copies them to where WordPress's own application-password check reads them. Nothing is checked here:
 // WordPress still validates the user and the application password itself.
-// It runs as soon as this file loads (1.2.0 did it in a filter, too late when an earlier plugin or mu-plugin had
-// already asked who the user is), and a "nobody" answer cached before that is dropped so WordPress asks again.
+// It runs as soon as this file loads.
 function cliche_studio_take_auth_header() {
     if (!empty($_SERVER['PHP_AUTH_USER']) || empty($_SERVER['HTTP_X_CLICHE_STUDIO_AUTH'])) { return false; }
     $raw = (string) $_SERVER['HTTP_X_CLICHE_STUDIO_AUTH'];
@@ -25,10 +24,29 @@ function cliche_studio_take_auth_header() {
     list($_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW']) = explode(':', $pair, 2);
     return true;
 }
-if (cliche_studio_take_auth_header() && isset($GLOBALS['current_user']) && $GLOBALS['current_user'] instanceof WP_User
-    && 0 === (int) $GLOBALS['current_user']->ID) {
-    $GLOBALS['current_user'] = null;
+cliche_studio_take_auth_header();
+
+// cliche.rs (2026-12-15): the credentials reach PHP, yet WordPress stays "not logged in" without an error. Cause: a
+// plugin asks who the user is early (before WordPress has marked the request as a REST request), WordPress then
+// skips application passwords ("not an API request") and remembers "nobody" for the rest of the request.
+// 1) A /wp-json/ request that carries credentials counts as an API request from the start.
+// 2) If "nobody" was still remembered, WordPress is asked once more when the REST API starts.
+function cliche_studio_is_rest_url() {
+    $uri = isset($_SERVER['REQUEST_URI']) ? (string) $_SERVER['REQUEST_URI'] : '';
+    return strpos($uri, '/wp-json/') !== false || isset($_GET['rest_route']);
 }
+function cliche_studio_has_credentials() {
+    return !empty($_SERVER['PHP_AUTH_USER']) || !empty($_SERVER['HTTP_AUTHORIZATION']) || !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']);
+}
+add_filter('application_password_is_api_request', function ($is_api) {
+    return $is_api || (cliche_studio_has_credentials() && cliche_studio_is_rest_url());
+});
+add_action('rest_api_init', function () {
+    if (cliche_studio_has_credentials() && !is_user_logged_in()) {
+        $GLOBALS['current_user'] = null;  // forget the early "nobody"
+        wp_get_current_user();            // WordPress checks the application password again, now as a REST request
+    }
+}, 0);
 
 // Connection check for the Studio, public and read-only: only yes/no facts, never a user name or a password.
 // GET /wp-json/cliche-studio/v1/diag
@@ -38,7 +56,7 @@ add_action('rest_api_init', function () {
         'callback' => function () {
             $status = $GLOBALS['wp_rest_application_password_status'] ?? null;
             return [
-                'helper_version' => '1.3.0',
+                'helper_version' => '1.4.0',
                 'https' => is_ssl(),
                 'app_passwords_supported' => function_exists('wp_is_application_passwords_supported') && wp_is_application_passwords_supported(),
                 'app_passwords_available' => function_exists('wp_is_application_passwords_available') && wp_is_application_passwords_available(),
