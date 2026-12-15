@@ -405,8 +405,9 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             if r.status_code != 200:
                 set_status(key, "error", r.text[:200])
                 code = (r.json() if r.headers.get("content-type", "").startswith("application/json") else {}).get("code")
-                hint = {"rest_not_logged_in": "WordPress nije primio prijavu (hosting skida zaglavlje). Na sajtu treba "
-                                              "Cliché Studio Helper 1.2.0 ili noviji.",
+                hint = {"rest_not_logged_in": "WordPress nije prijavio Studio. Proveri da lozinka za aplikaciju postoji "
+                                              "na korisniku cliche-studio (wp-admin → Korisnici) i da je Cliché Studio "
+                                              "Helper aktivan, pa je ponovo unesi: studio.sh secret WP_APP_PASSWORD.",
                         "incorrect_password": "Pogrešna lozinka aplikacije: napravi novu u wp-admin i ponovo je unesi "
                                               "(studio.sh secret WP_APP_PASSWORD).",
                         "invalid_username": "Nepoznat korisnik: proveri WP_USERNAME (studio.sh secret WP_USERNAME)."}.get(code)
