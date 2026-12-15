@@ -22,11 +22,11 @@ def _horoscope(period: str) -> dict:
 
 
 def keep_connections_alive() -> dict:
-    """Hourly: renew Canva and Google sign-ins. A broken one is reported to the owner at once (not mid-design);
+    """Hourly: renew Canva and Google sign-ins, check the WordPress login. A broken one is reported to the owner at once (not mid-design);
     a network hiccup changes nothing."""
-    from ..adapters import canva, google_oauth
+    from ..adapters import canva, google_oauth, wordpress
     out = {}
-    for name, fn in (("canva", canva.keep_alive), ("google", google_oauth.keep_alive)):
+    for name, fn in (("canva", canva.keep_alive), ("google", google_oauth.keep_alive), ("wordpress", wordpress.keep_alive)):
         try:
             out[name] = fn()
         except Exception as e:  # noqa: BLE001 - recorded, never breaks the budget check

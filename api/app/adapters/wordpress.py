@@ -16,7 +16,7 @@ import markdown as md
 from .. import db
 from ..config import get_settings
 from ..services import images, storage
-from .base import DefiniteFailure, PublishResult, UnknownOutcome, check_endpoint, integration, is_live, secret
+from .base import DefiniteFailure, PublishResult, UnknownOutcome, check_endpoint, integration, is_live, secret, set_status
 
 
 def to_html(body_md: str) -> str:
@@ -225,11 +225,13 @@ def readiness(me: dict, client: httpx.Client) -> dict:
     still have no cliche.rs category. Read-only: nothing is written to the site."""
     caps = me.get("capabilities") or {}
     missing_caps = [label for cap, label in NEEDED_CAPS.items() if not caps.get(cap)]
+    # The helper plugin answers on its own read-only route (1.3.0+); an Author cannot list plugins.
     helper = None
-    r = client.get(f"{_base()}/posts", params={"context": "edit", "per_page": 1, "status": "publish", "_fields": "id,meta"})
+    r = client.get(_base().removesuffix("/wp/v2") + "/cliche-studio/v1/diag")
     if r.status_code == 200:
-        posts = r.json()
-        helper = bool(posts) and "_cliche_studio_key" in ((posts[0] or {}).get("meta") or {})
+        helper = (r.json() or {}).get("helper_version") or None
+    elif r.status_code == 404:
+        helper = False
     site_cats = {}
     r = client.get(f"{_base()}/categories", params={"per_page": 100, "_fields": "id,name"})
     if r.status_code == 200:
@@ -240,10 +242,41 @@ def readiness(me: dict, client: httpx.Client) -> dict:
     notes = []
     if missing_caps:
         notes.append("Korisnik nema prava za: " + ", ".join(missing_caps) + " (uloga mora biti bar Autor).")
-    if helper is False:
+    if not helper:
         notes.append("Dodatak „Cliché Studio Helper“ nije aktivan: objava radi, ali bez zaštite od duplih objava, "
                      "Yoast SEO polja i Instagram ugradnji.")
     if unmapped:
         notes.append("Kategorije bez para na sajtu: " + ", ".join(unmapped) + " (Podešavanja → Kategorije).")
     return {"ok": not missing_caps, "user": me.get("name"), "roles": me.get("roles"), "helper_plugin": helper,
             "categories": cats, "notes": notes or ["Sve spremno. Prebaci WordPress na Uživo kad želiš da odobreni tekstovi idu na sajt."]}
+
+
+def keep_alive() -> str:
+    from . import notify
+    """Hourly (owner 2026-12-15: "da se ne gasi povezivanje sa sajtom nikada"). The Studio never switches WordPress
+    off by itself; application passwords do not expire. This only watches: a refused login (401/403, e.g. the
+    application password was revoked in wp-admin) is reported to the owner ONCE, and once more when it works again.
+    A slow or unreachable site changes nothing (that is not a lost connection)."""
+    if not is_live("wordpress"):
+        return "skip"
+    try:
+        r = httpx.get(f"{_base()}/users/me", params={"_fields": "id"}, headers=_auth(), timeout=20)
+    except httpx.HTTPError:
+        return "network"
+    was_ok = db.setting("wp_login_ok", True)
+    if r.status_code == 200:
+        set_status("wordpress", "connected")
+        if not was_ok:
+            db.set_setting("wp_login_ok", True)
+            notify.send("WordPress veza ponovo radi", "Studio je opet prijavljen na cliche.rs.", "info", "/settings")
+        return "ok"
+    if r.status_code in (401, 403):
+        set_status("wordpress", "error", r.text[:200])
+        if was_ok:
+            db.set_setting("wp_login_ok", False)
+            notify.send("WordPress veza je prekinuta",
+                      "cliche.rs je odbio prijavu Studija (lozinka za aplikaciju je možda obrisana ili promenjena). "
+                      "Napravi novu na korisniku cliche-studio i unesi je: studio.sh secret WP_APP_PASSWORD. "
+                      "Do tada se ništa ne objavljuje, odobreni tekstovi čekaju.", "error", "/settings")
+        return "refused"
+    return f"http {r.status_code}"
