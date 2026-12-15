@@ -485,6 +485,22 @@ def jobs(user: dict = Depends(require("read"))):
                      order by j.created_at desc limit 200""")
 
 
+@router.get("/publishing/stories")
+def story_handoffs(all: bool = False, user: dict = Depends(require("read"))):
+    """Stories waiting for the owner: frames to download and the article link for the Instagram Link sticker."""
+    out = []
+    for h in publishing.story_handoffs(open_only=not all):
+        h["frames"] = [{**f, "url": media_url(f["path"])} for f in (h.get("frames") or [])]
+        out.append(h)
+    return out
+
+
+@router.post("/publishing/stories/{hid}/posted")
+def story_posted(hid: str, user: dict = Depends(require("publish_control"))):
+    _guard(publishing.mark_story_posted, hid, user)
+    return {"ok": True}
+
+
 @router.post("/publishing/jobs/{jid}/reconcile")
 def reconcile(jid: str, user: dict = Depends(require("publish_control"))):
     return _guard(publishing.reconcile_job, jid, user)

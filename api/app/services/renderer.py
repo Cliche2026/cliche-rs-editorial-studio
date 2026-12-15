@@ -150,8 +150,8 @@ def _render_full_bleed(W: int, H: int, L: dict, content: dict, photo: bytes | No
 
 LIGHT = "#FAF7F2"
 BRAND_BEIGE = "#C7B299"  # logo and feed category colour in the owner's Canva designs
-STORY_LINK = "cliche.rs"
-STORY_BIO = "Link u bio"
+STORY_LINK = "cliche.rs"   # text of the Link sticker the owner adds on Instagram
+STORY_STICKER_SPACE = 0.12  # share of the Story height kept free above the safe bottom edge for that sticker
 
 
 def _logo_file() -> Path | None:
@@ -196,7 +196,8 @@ def _render_ig(template: dict, content: dict, photo: bytes | None, report: dict 
     """Instagram formats (owner's rules, 2026-12-14):
     - feed (post, carousel, horoscope card): Cliché logo at the top, category at the bottom of every image;
     - Reel / short video cover: logo at the top, the article title at the bottom;
-    - Story: logo at the top; category, title, cliche.rs and „Link u bio" at the bottom.
+    - Story: logo at the top; category and title at the bottom, with free space under the title for the Instagram
+      Link sticker "cliche.rs" that the owner adds when he posts it (owner 2026-12-14).
     Everything stays inside Instagram's safe zone (profile/grid crops and the app's own buttons)."""
     W, H = template["width"], template["height"]
     L = template.get("layout") or {}
@@ -263,11 +264,11 @@ def _render_ig(template: dict, content: dict, photo: bytes | None, report: dict 
             if len(bl) > 3 and report is not None:
                 report["overflow"] = True
             blocks.append((bl[:3], bf, muted, 1.35))
-        lf = font("sans", int(H * 0.024))
-        blocks.append(([content.get("link_text") or STORY_LINK], lf, fg, 1.0))
-        blocks.append((["↑  " + (content.get("bio_text") or STORY_BIO).upper()], font("sans", int(H * 0.017)), accent, 1.0))
+        # owner 2026-12-14: no "Link u bio" on a Story. The space under the title stays empty for the Instagram
+        # Link sticker ("cliche.rs") that he adds in the app when he posts the Story.
+        y_end -= int(H * STORY_STICKER_SPACE)
     gap = int(H * 0.018)
-    extra = {len(blocks) - 2: int(H * 0.03)} if bottom == "story" else {}  # more air before cliche.rs
+    extra: dict[int, int] = {}
     heights = [int(f.size * lh) * (len(ls) - 1) + f.size for ls, f, _, lh in blocks]
     y = y_end - sum(heights) - gap * max(0, len(blocks) - 1) - sum(extra.values())
     bottom_top = y

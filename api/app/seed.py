@@ -160,8 +160,8 @@ def _layout(kind: str) -> dict:
         return {**base, "image_area": [0, 0, 1, 0.62], "text_area": [0.08, 0.66, 0.92, 0.95],
                 "kicker_size": 0.028, "title_size": 0.06, "align": "left"}
     # Instagram (owner's rules 2026-12-14): every feed image has the Cliché logo at the top and the category at the
-    # bottom; a Reel cover has the article title at the bottom; a Story has logo, category, title, cliche.rs and
-    # "Link u bio". "safe" keeps text inside what the grid crop and the app's buttons leave visible.
+    # bottom; a Reel cover has the article title at the bottom; a Story has logo, category, title and free space for
+    # the Link sticker the owner adds in the app. "safe" keeps text inside what the grid crop and the app's buttons leave visible.
     ig = {"style": "ig", "logo": True}
     if kind in ("ig_post", "sponsored_ig"):
         return {**ig, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022, "title_size": 0.062,
@@ -260,6 +260,8 @@ AGENT_UPGRADES = [
     ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
     ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
+    ("designer", "Karusel samo od fotografija; Story bez „Link u bio“, mesto za Link nalepnicu — 2026-12-14"),
+    ("social_media", "Karusel samo od fotografija; Story sa Link nalepnicom umesto „Link u bio“; hashtagovi bez # — 2026-12-14"),
 ]
 
 
