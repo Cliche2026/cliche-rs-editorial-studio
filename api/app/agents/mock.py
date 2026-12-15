@@ -116,10 +116,9 @@ def _writer(ctx: dict) -> dict:
     topic = topic.replace(T, "")
     cat = ctx.get("category") or "Lifestyle"
     revision = bool(ctx.get("feedback"))
-    p = _paragraphs(topic, 12)
-    body = (f"{p[0]}\n\n{p[1]}\n\n## Zašto baš sada\n\n{p[2]}\n\n{p[3]}\n\n### Šta kažu izvori\n\n{p[4]}\n\n"
-            f"## Kako da trend prilagodite sebi\n\n{p[5]}\n\n{p[6]}\n\n### Tri koraka\n\n- {p[7]}\n- {p[8]}\n- {p[9]}\n\n"
-            f"## Cliché zaključak\n\n{p[10]}")
+    p = _paragraphs(topic, 6)   # owner 2026-12-15: about 1.5 minutes of reading
+    body = (f"{p[0]}\n\n## Zašto baš sada\n\n{p[1]}\n\n### Šta kažu izvori\n\n{p[2]}\n\n"
+            f"## Kako da trend prilagodite sebi\n\n{p[3]}\n\n## Cliché zaključak\n\n{p[4]}")
     srcs = [{"url": s.get("url"), "title": s.get("title", ""), "publication": s.get("publication", ""),
              "published_at": s.get("published_at", "")} for s in (ctx.get("sources") or []) if s.get("url")]
     head = topic if len(topic) <= 110 else topic[:110].rsplit(" ", 1)[0]

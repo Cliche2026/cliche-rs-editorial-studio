@@ -294,7 +294,7 @@ function AssignCard({ p, people, onPick, cats, done }: { p: Person; people: Pers
   const writes = a.kind !== "action";
   const allowed = !writes || can(u, a.kind === "article" ? "pick_topics" : "edit_content");
   const submit = () => x.run(async () => {
-    await post("/api/newsroom/assign", { agent_key: p.key, text, run_now: now, category_id: cat || null, target_words: a.kind === "article" ? 1000 : null });
+    await post("/api/newsroom/assign", { agent_key: p.key, text, run_now: now, category_id: cat || null, target_words: a.kind === "article" ? 350 : null });
     setText(""); setNow(false);
     setOk(a.kind === "article" ? "Zadatak je kod Milice. Tekst stiže tebi na odobrenje kad bude gotov."
       : a.kind === "directive" ? (now ? "Novi plan je napravljen i uzeo je u obzir tvoje uputstvo." : "Uputstvo je zapisano. Ulazi u sledeći plan (svako jutro u 7:15).")

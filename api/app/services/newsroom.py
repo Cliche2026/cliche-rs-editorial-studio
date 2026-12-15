@@ -404,7 +404,7 @@ def assign_topics(meeting_id: str, topic_ids: list[str], own: list[dict], note: 
                 """insert into tasks(topic_id, agent_key, kind, category_id, brief, priority, assigned_by, due_at)
                    values (%s, 'content_writer', 'article', %s, %s, 2, 'owner', now()) returning id""",
                 [t["id"], t["category_id"], Jsonb({"brief": f"Tema izabrana na sastanku: {t['headline']}. Ugao: {t['angle']}. {note}".strip(),
-                                                   "target_words": 1000, "section_id": str(t["section_id"]) if t["section_id"] else None})]
+                                                   "target_words": 350, "section_id": str(t["section_id"]) if t["section_id"] else None})]
             ).fetchone()["id"])
         for o in own:
             head = (o.get("headline") or "").strip()
@@ -419,7 +419,7 @@ def assign_topics(meeting_id: str, topic_ids: list[str], own: list[dict], note: 
                 """insert into tasks(topic_id, agent_key, kind, category_id, brief, priority, assigned_by, due_at)
                    values (%s, 'content_writer', 'article', %s, %s, 1, 'owner', now()) returning id""",
                 [t["id"], t["category_id"], Jsonb({"brief": f"Tema vlasnika: {head}. {o.get('note') or ''} {note}".strip(),
-                                                   "target_words": 1000})]).fetchone()["id"])
+                                                   "target_words": 350})]).fetchone()["id"])
         if not tasks:
             raise ValueError("no_topics_selected")
         c.execute("""update meetings set status = 'working', topic_ids = %s, task_ids = %s, note = %s, assigned_at = now()
