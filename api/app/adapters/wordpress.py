@@ -103,7 +103,8 @@ def publish(job: dict, payload: dict) -> PublishResult:
                              {"simulated": True, "would_post": {"title": payload["headline"], "slug": payload["slug"],
                                                                 "images_in_text": sum(1 for a in payload.get("assets") or []
                                                                                       if a.get("format") in ("web_inline", "web_embed")),
-                                                                "categories": [(payload.get("category") or {}).get("wp_category_id")]}})
+                                                                "categories": [(payload.get("category") or {}).get("wp_category_id")],
+                                                                "hero": bool(payload.get("hero"))}})
     cfg = integration("wordpress")["config"]
     try:
         existing = find_existing(job["idempotency_key"], payload["slug"])
@@ -149,6 +150,10 @@ def publish(job: dict, payload: dict) -> PublishResult:
                 body["categories"] = [payload["category"]["wp_category_id"]]
             if featured_id:
                 body["featured_media"] = featured_id
+            if payload.get("hero"):
+                # The hero at the top of the cliche.rs homepage shows the newest sticky posts, so a sticky post published
+                # now is the first one there. An Author may set sticky (WordPress allows it with publish_posts).
+                body["sticky"] = True
             if cfg.get("default_author_id"):
                 body["author"] = cfg["default_author_id"]
             r = c.post(f"{_base()}/posts", json=body)
@@ -161,7 +166,8 @@ def publish(job: dict, payload: dict) -> PublishResult:
     if r.status_code >= 400:
         raise DefiniteFailure(f"post create {r.status_code}: {r.text[:300]}")
     p = r.json()
-    return PublishResult(str(p["id"]), p.get("link"), {"status": p.get("status"), "featured_image_url": featured_url})
+    return PublishResult(str(p["id"]), p.get("link"), {"status": p.get("status"), "featured_image_url": featured_url,
+                                                       "hero": bool(p.get("sticky"))})
 
 
 def reconcile(job: dict) -> PublishResult | None:

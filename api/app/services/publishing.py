@@ -41,7 +41,9 @@ def _mode(channel: str) -> str:
     return "live" if is_live(_integration(channel)) else "simulated"
 
 
-def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None) -> dict:
+def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None,
+                    hero: bool = False) -> dict:
+    """hero: the owner ticked "first in the hero on the homepage"; the post then goes out as a sticky post."""
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
@@ -51,12 +53,12 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
             raise ApprovalError(f"Tekst nije u stanju za odobrenje (trenutno: {a['state']}).")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision,
-                          comment, approver_id, scheduled_for) values ('article', %s, %s, 'website', %s, 'approved', %s, %s, %s)
-                          returning *""", [article_id, a["current_version_id"], h, comment, user["id"], scheduled_for]).fetchone()
+                          comment, approver_id, scheduled_for, hero) values ('article', %s, %s, 'website', %s, 'approved', %s, %s, %s, %s)
+                          returning *""", [article_id, a["current_version_id"], h, comment, user["id"], scheduled_for, hero]).fetchone()
         c.execute("update articles set state = 'approved' where id = %s", [article_id])
         db.audit("user", str(user["id"]), "article.approved", "article", article_id,
-                 {"version_id": str(a["current_version_id"]), "hash": h}, c)
-    out = {"approval_id": str(ap["id"]), "content_hash": h}
+                 {"version_id": str(a["current_version_id"]), "hash": h, "hero": hero}, c)
+    out = {"approval_id": str(ap["id"]), "content_hash": h, "hero": hero}
     if scheduled_for:
         out["job"] = schedule_article(article_id, user, scheduled_for)
     return out

@@ -296,12 +296,13 @@ class ApproveBody(BaseModel):
     comment: str = ""
     scheduled_for: datetime | None = None
     publish_now: bool = False
+    hero: bool = False  # owner ticked: first in the homepage hero (published as a sticky post)
 
 
 @router.post("/articles/{aid}/approve")
 def approve(aid: str, body: ApproveBody, user: dict = Depends(require("approve"))):
     when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
-    return _guard(publishing.approve_article, aid, user, body.comment, when)
+    return _guard(publishing.approve_article, aid, user, body.comment, when, body.hero)
 
 
 class ScheduleBody(BaseModel):
