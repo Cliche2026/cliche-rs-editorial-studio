@@ -182,3 +182,16 @@ cd api && ../.venv/bin/python -m app.migrate && ../.venv/bin/python -m app.seed 
 cd ../web && npm run dev                            # or: npm run build
 python n8n/build_workflows.py                       # regenerate n8n exports
 ```
+
+## WordPress connection (2026-12-15, migration 019)
+Owner asked to connect cliche.rs. Studio categories now carry the site's category IDs (read from the site's REST API):
+Moda 5, Lepota 10, Lifestyle 19, Horoskop 15, Zabava 14, Man's World 26, Zdravlje 25 (under "Zdrav život").
+"Proveri vezu" on the WordPress card now reports, read-only: login, rights (publish_posts, upload_files), whether the
+Cliché Studio Helper plugin is active (seen through `_cliche_studio_key` in post meta), and Studio categories without a
+site category. Steps for the owner:
+1. wp-admin → Korisnici → Dodaj novog: user `cliche-studio`, role **Autor** (Author), any address the owner controls.
+2. Log in as that user (or edit it as admin) → Profil → Lozinke aplikacija → name "Cliché Studio" → copy the password.
+3. On the VPS: `studio.sh secret WP_USERNAME` (cliche-studio) and `studio.sh secret WP_APP_PASSWORD` (the password).
+4. Studio → Podešavanja → Integracije → WordPress → Proveri vezu; then Uživo (owner, 2FA). Until then nothing goes to the site.
+Optional first-publish safety: set `post_status_on_publish` to `draft` in the card's settings, so the first approved
+text lands as a draft in wp-admin; set it back to `publish` after checking how it looks.

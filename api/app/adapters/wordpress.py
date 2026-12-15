@@ -212,3 +212,36 @@ def _simulate_archive() -> dict:
                         values (%s,%s,%s,%s,%s,true) on conflict (wp_post_id) do nothing""",
                      [-(i + 1), "[SIMULACIJA] " + t, f"sim-{i}", f"https://cliche.rs/?sim={i}", ["Lifestyle"]])
     return {"imported": n, "simulated": True}
+
+
+NEEDED_CAPS = {"publish_posts": "objavljivanje tekstova", "upload_files": "slanje fotografija"}
+
+
+def readiness(me: dict, client: httpx.Client) -> dict:
+    """What "Proveri vezu" tells the owner after the login worked: may this user publish and upload photos, is the
+    Cliché Studio Helper plugin active (idempotency key, Yoast fields, Instagram embeds), and which Studio categories
+    still have no cliche.rs category. Read-only: nothing is written to the site."""
+    caps = me.get("capabilities") or {}
+    missing_caps = [label for cap, label in NEEDED_CAPS.items() if not caps.get(cap)]
+    helper = None
+    r = client.get(f"{_base()}/posts", params={"context": "edit", "per_page": 1, "status": "publish", "_fields": "id,meta"})
+    if r.status_code == 200:
+        posts = r.json()
+        helper = bool(posts) and "_cliche_studio_key" in ((posts[0] or {}).get("meta") or {})
+    site_cats = {}
+    r = client.get(f"{_base()}/categories", params={"per_page": 100, "_fields": "id,name"})
+    if r.status_code == 200:
+        site_cats = {c["id"]: md_strip(c["name"]) for c in r.json()}
+    rows = db.all("select slug, name_sr, wp_category_id from categories where kind = 'category' and active order by sort")
+    cats = {x["name_sr"]: (site_cats.get(x["wp_category_id"]) if x["wp_category_id"] else None) for x in rows}
+    unmapped = [n for n, v in cats.items() if not v]
+    notes = []
+    if missing_caps:
+        notes.append("Korisnik nema prava za: " + ", ".join(missing_caps) + " (uloga mora biti bar Autor).")
+    if helper is False:
+        notes.append("Dodatak „Cliché Studio Helper“ nije aktivan: objava radi, ali bez zaštite od duplih objava, "
+                     "Yoast SEO polja i Instagram ugradnji.")
+    if unmapped:
+        notes.append("Kategorije bez para na sajtu: " + ", ".join(unmapped) + " (Podešavanja → Kategorije).")
+    return {"ok": not missing_caps, "user": me.get("name"), "roles": me.get("roles"), "helper_plugin": helper,
+            "categories": cats, "notes": notes or ["Sve spremno. Prebaci WordPress na Uživo kad želiš da odobreni tekstovi idu na sajt."]}

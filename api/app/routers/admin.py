@@ -402,10 +402,14 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
         if key == "wordpress":
             from ..adapters.wordpress import _auth, _base
             r = httpx.get(f"{_base()}/users/me", params={"context": "edit"}, headers=_auth(), timeout=20)
-            ok = r.status_code == 200
-            info = r.json() if ok else {}
-            set_status(key, "connected" if ok else "error", None if ok else r.text[:200])
-            return {"ok": ok, "user": info.get("name"), "roles": info.get("roles")}
+            if r.status_code != 200:
+                set_status(key, "error", r.text[:200])
+                return {"ok": False, "status": r.status_code, "error": r.text[:300]}
+            from ..adapters.wordpress import readiness
+            with httpx.Client(timeout=20, headers=_auth()) as c:
+                res = readiness(r.json(), c)
+            set_status(key, "connected" if res["ok"] else "error", None if res["ok"] else " ".join(res["notes"])[:200])
+            return res
         if key == "meta":
             r = httpx.get(f"https://graph.facebook.com/{integration('meta')['config'].get('graph_version', 'v24.0')}/me",
                           params={"access_token": secret("META_PAGE_TOKEN"), "fields": "id,name"}, timeout=20)
