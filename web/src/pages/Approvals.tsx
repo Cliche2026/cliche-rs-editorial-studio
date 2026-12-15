@@ -37,6 +37,7 @@ export function ApprovalDetail() {
   const [tab, setTab] = useState("preview");
   const [when, setWhen] = useState(nextSlot());
   const [comment, setComment] = useState("");
+  const [hero, setHero] = useState(false);
   const [editing, setEditing] = useState(false);
   const [viewVersion, setViewVersion] = useState<any>(null);
   if (isLoading || !data) return <Loading />;
@@ -113,7 +114,7 @@ export function ApprovalDetail() {
               <span className="text-xs font-mono text-[var(--color-muted)]">{x.content_hash.slice(0, 10)}</span><span className="text-xs text-[var(--color-muted)]">{dt(x.created_at)}</span>
               <button className="btn btn-ghost btn-sm" onClick={async () => setViewVersion(await api(`/api/articles/${id}/versions/${x.id}`))}>{t("preview")}</button></div>))}</Card>}
           {tab === "log" && <Card>
-            <h3 className="text-lg mb-2">Odluke</h3>{data.approvals.length === 0 ? <Empty /> : data.approvals.map((p: any) => <div key={p.id} className="text-sm py-1">{dt(p.created_at)} · <b>{p.decision}</b> · {p.approver} · {CHANNEL_LABELS[p.channel]} {p.valid ? <span className="badge badge-ok">važeće</span> : p.invalidated_reason && <span className="badge">poništeno: {p.invalidated_reason}</span>} {p.comment && `— ${p.comment}`}</div>)}
+            <h3 className="text-lg mb-2">Odluke</h3>{data.approvals.length === 0 ? <Empty /> : data.approvals.map((p: any) => <div key={p.id} className="text-sm py-1">{dt(p.created_at)} · <b>{p.decision}</b>{p.hero && " · prva u hero delu"} · {p.approver} · {CHANNEL_LABELS[p.channel]} {p.valid ? <span className="badge badge-ok">važeće</span> : p.invalidated_reason && <span className="badge">poništeno: {p.invalidated_reason}</span>} {p.comment && `— ${p.comment}`}</div>)}
             <h3 className="text-lg mt-4 mb-2">Objave</h3>{data.jobs.length === 0 ? <Empty /> : data.jobs.map((j: any) => <div key={j.id} className="text-sm py-1">{CHANNEL_LABELS[j.channel]} · <StateBadge s={j.state} /> · {j.mode === "simulated" ? t("simulated") : t("live")} · {dt(j.scheduled_for)} {j.last_error && <span className="text-[var(--color-err)]">{j.last_error}</span>}</div>)}
             <h3 className="text-lg mt-4 mb-2">AI pozivi ({eur(data.cost_eur, 4)})</h3>{data.runs.map((r: any) => <div key={r.id} className="text-sm py-0.5">{dt(r.created_at)} · {r.name_sr} · {r.provider}/{r.model} · {eur(r.actual_cost_eur, 4)} · <StateBadge s={r.status} /></div>)}
           </Card>}
@@ -123,10 +124,16 @@ export function ApprovalDetail() {
             {data.origin && <p className={`text-xs mb-3 ${data.origin.by === "user" || data.origin.by === "schedule" ? "text-[var(--color-muted)]" : "text-[var(--color-err)]"}`}>{data.origin.label}</p>}
             <label className="label">Termin objave na sajtu</label>
             <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
+            <label className="flex items-start gap-2 text-sm mb-3 cursor-pointer">
+              <input type="checkbox" className="mt-1" checked={hero} onChange={e => setHero(e.target.checked)} />
+              <span><b>Prva u hero delu naslovne strane</b><br />
+                <span className="text-xs text-[var(--color-muted)]">Tekst izlazi kao prvi u velikom bloku na vrhu cliche.rs, sa svojom naslovnom slikom.
+                  {!data.assets.some((x: any) => x.active && x.format === "web_featured") && " Pažnja: tekst još nema naslovnu sliku."}</span></span>
+            </label>
             <div className="grid gap-2">
-              <button className="btn btn-primary justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
-              <button className="btn btn-gold justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment })}>{t("publishNow")}</button>
-              <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { comment })}>Samo odobri (zakaži kasnije)</button>
+              <button className="btn btn-primary justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment, hero })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+              <button className="btn btn-gold justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, hero })}>{t("publishNow")}</button>
+              <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { comment, hero })}>Samo odobri (zakaži kasnije)</button>
             </div>
             <textarea className="input mt-4" rows={3} placeholder="Komentar ili uputstvo za izmene…" value={comment} onChange={e => setComment(e.target.value)} />
             <div className="grid grid-cols-2 gap-2 mt-2">
