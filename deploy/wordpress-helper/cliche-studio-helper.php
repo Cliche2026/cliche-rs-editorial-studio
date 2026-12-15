@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Cliché Studio Helper
  * Description: Lets Cliché Editorial Studio publish safely through the REST API: exposes the idempotency key and Yoast SEO fields, and loads Instagram's embed script on posts that contain an embedded Instagram post. Does nothing else.
- * Version: 1.2.0
+ * Version: 1.3.0
  * Author: Cliché
  *
  * DO NOT install on the live site without the owner's explicit authorization. Test on a staging copy first.
@@ -12,20 +12,45 @@ if (!defined('ABSPATH')) { exit; }
 // Some hosts (Apache with PHP as CGI/FastCGI, some proxies) drop the standard Authorization header before PHP sees it,
 // so WordPress answers every Studio call with 401 rest_not_logged_in although the application password is right.
 // The Studio sends the same "Basic ..." value a second time in X-Cliche-Studio-Auth; when PHP got no credentials,
-// this copies them to where WordPress's own application-password check reads them (it runs at priority 20).
-// Nothing is checked here: WordPress still validates the user and the application password itself.
-add_filter('determine_current_user', function ($user) {
-    if (empty($_SERVER['PHP_AUTH_USER']) && !empty($_SERVER['HTTP_X_CLICHE_STUDIO_AUTH'])) {
-        $raw = (string) $_SERVER['HTTP_X_CLICHE_STUDIO_AUTH'];
-        if (stripos($raw, 'basic ') === 0) {
-            $pair = base64_decode(substr($raw, 6), true);
-            if ($pair !== false && strpos($pair, ':') !== false) {
-                list($_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW']) = explode(':', $pair, 2);
-            }
-        }
-    }
-    return $user;
-}, 1);
+// this copies them to where WordPress's own application-password check reads them. Nothing is checked here:
+// WordPress still validates the user and the application password itself.
+// It runs as soon as this file loads (1.2.0 did it in a filter, too late when an earlier plugin or mu-plugin had
+// already asked who the user is), and a "nobody" answer cached before that is dropped so WordPress asks again.
+function cliche_studio_take_auth_header() {
+    if (!empty($_SERVER['PHP_AUTH_USER']) || empty($_SERVER['HTTP_X_CLICHE_STUDIO_AUTH'])) { return false; }
+    $raw = (string) $_SERVER['HTTP_X_CLICHE_STUDIO_AUTH'];
+    if (stripos($raw, 'basic ') !== 0) { return false; }
+    $pair = base64_decode(trim(substr($raw, 6)), true);
+    if ($pair === false || strpos($pair, ':') === false) { return false; }
+    list($_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW']) = explode(':', $pair, 2);
+    return true;
+}
+if (cliche_studio_take_auth_header() && isset($GLOBALS['current_user']) && $GLOBALS['current_user'] instanceof WP_User
+    && 0 === (int) $GLOBALS['current_user']->ID) {
+    $GLOBALS['current_user'] = null;
+}
+
+// Connection check for the Studio, public and read-only: only yes/no facts, never a user name or a password.
+// GET /wp-json/cliche-studio/v1/diag
+add_action('rest_api_init', function () {
+    register_rest_route('cliche-studio/v1', '/diag', [
+        'methods' => 'GET', 'permission_callback' => '__return_true',
+        'callback' => function () {
+            $status = $GLOBALS['wp_rest_application_password_status'] ?? null;
+            return [
+                'helper_version' => '1.3.0',
+                'https' => is_ssl(),
+                'app_passwords_supported' => function_exists('wp_is_application_passwords_supported') && wp_is_application_passwords_supported(),
+                'app_passwords_available' => function_exists('wp_is_application_passwords_available') && wp_is_application_passwords_available(),
+                'got_authorization_header' => !empty($_SERVER['HTTP_AUTHORIZATION']) || !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']),
+                'got_studio_header' => !empty($_SERVER['HTTP_X_CLICHE_STUDIO_AUTH']),
+                'credentials_reached_php' => !empty($_SERVER['PHP_AUTH_USER']),
+                'logged_in' => is_user_logged_in(),
+                'app_password_error' => is_wp_error($status) ? $status->get_error_code() : null,
+            ];
+        },
+    ]);
+});
 
 add_action('init', function () {
     $auth = function () { return current_user_can('edit_posts'); };
