@@ -106,7 +106,7 @@ def test_hourly_check_renews_connections_and_never_breaks(canva_live, monkeypatc
     calls = []
     monkeypatch.setattr(canva.httpx, "post", lambda url, **k: calls.append(1) or
                         Resp(200, {"access_token": "a", "expires_in": 14400, "refresh_token": "rt-2"}))
-    assert actions.keep_connections_alive() == {"canva": "ok", "google": "skip"}
+    assert actions.keep_connections_alive() == {"canva": "ok", "google": "skip", "wordpress": "skip"}
     assert calls == [1]
     monkeypatch.setattr(canva, "keep_alive", lambda: (_ for _ in ()).throw(RuntimeError("x")))
     assert actions.keep_connections_alive()["canva"].startswith("greška")

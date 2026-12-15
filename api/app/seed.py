@@ -13,11 +13,11 @@ from .config import get_settings
 from .security import hash_password
 
 CATEGORIES = [
-    # slug, sr, en, wp_category_id (None until mapped from cliche.rs), target share %
-    ("moda", "Moda", "Fashion", None, 18), ("lepota", "Lepota", "Beauty", None, 16),
-    ("lifestyle", "Lifestyle", "Lifestyle", None, 16), ("horoskop", "Horoskop", "Horoscope", None, 10),
-    ("zabava", "Zabava", "Entertainment", None, 14), ("mans-world", "Man's World", "Man's World", None, 10),
-    ("zdravlje", "Zdravlje", "Health", None, 10),
+    # slug, sr, en, wp_category_id (cliche.rs category IDs, read from the site 2026-12-15), target share %
+    ("moda", "Moda", "Fashion", 5, 18), ("lepota", "Lepota", "Beauty", 10, 16),
+    ("lifestyle", "Lifestyle", "Lifestyle", 19, 16), ("horoskop", "Horoskop", "Horoscope", 15, 10),
+    ("zabava", "Zabava", "Entertainment", 14, 14), ("mans-world", "Man's World", "Man's World", 26, 10),
+    ("zdravlje", "Zdravlje", "Health", 25, 10),
 ]
 SECTIONS = [
     ("the-cliche-edit", "The Cliché Edit", "The Cliché Edit",
