@@ -169,3 +169,12 @@ def test_product_photos_never_from_media_sites():
     from app.services import images
     found, problems = images.product_candidates("https://www.vogue.com/article/x")
     assert found == [] and "medijski" in problems[0]
+
+
+def test_texts_are_short_about_a_minute_and_a_half():
+    def length(n, link=""):
+        v = {"body_md": "## H\n\n" + "reč " * n + link, "sources": [{"url": "https://a.rs/1"}]}
+        return next(c for c in checks.run(v, "article") if c["check"] == "length")["ok"]
+    assert length(350) and not length(200) and not length(700)
+    # a long product link must not count as words
+    assert length(540, "[Dior](https://www.dior.com/sr_rs/products/very-long-product-path-with-many-words-in-it)")

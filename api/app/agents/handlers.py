@@ -172,7 +172,7 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
             tk = c.execute("""insert into tasks(plan_id, topic_id, agent_key, kind, category_id, brief, priority, due_at, is_test)
                               values (%s,%s,'content_writer','article',%s,%s,%s,%s,%s) returning id""",
                            [plan["id"], s["topic_id"], t["category_id"],
-                            {"brief": s["brief"], "target_words": s.get("target_words", 1000), "publish_slot": slot,
+                            {"brief": s["brief"], "target_words": s.get("target_words", 350), "publish_slot": slot,
                              "section_id": str(t["section_id"]) if t["section_id"] else None},
                             s.get("priority", 3), due, res.simulated]).fetchone()
             tasks.append(str(tk["id"]))

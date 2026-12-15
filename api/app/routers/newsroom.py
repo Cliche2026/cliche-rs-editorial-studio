@@ -59,7 +59,7 @@ def assign(body: Assign, user: dict = Depends(require("agents_run"))):
             t = c.execute("""insert into tasks(agent_key, kind, category_id, brief, priority, assigned_by, due_at)
                              values ('content_writer', 'article', %s, %s, 2, 'owner', now()) returning id""",
                           [body.category_id, Jsonb({"brief": f"Zadatak od vlasnika: {text}",
-                                                    "target_words": body.target_words or 1000})]).fetchone()
+                                                    "target_words": body.target_words or 350})]).fetchone()
             task_id = t["id"]
         req = c.execute("""insert into owner_requests(agent_key, kind, text, task_id, created_by)
                            values (%s, %s, %s, %s, %s) returning id""",
