@@ -110,7 +110,8 @@ class OpenAIProvider:
         return r.json()
 
     def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
-                 max_tokens: int, images: list[tuple[str, bytes]] | None = None, **_: Any) -> Completion:
+                 max_tokens: int, images: list[tuple[str, bytes]] | None = None, web_search: dict | None = None,
+                 **_: Any) -> Completion:
         reasoning = _is_reasoning_model(model)
         content: Any = user
         if images:  # small previews the model looks at (Designer picking photos); low detail keeps it cheap
@@ -124,6 +125,14 @@ class OpenAIProvider:
                       "max_output_tokens": max_billable_output("openai", model, max_tokens),
                       "input": [{"role": "system", "content": system}, {"role": "user", "content": content}],
                       "text": {"format": {"type": "json_schema", "name": "studio_output", "schema": schema, "strict": False}}}
+        if web_search:  # owner 2026-12-15: the writer looks up real product pages (links, prices) on the web
+            tool: dict = {"type": "web_search", "search_context_size": web_search.get("context", "low")}
+            if web_search.get("country"):
+                tool["user_location"] = {"type": "approximate", "country": web_search["country"],
+                                         "timezone": web_search.get("timezone", "Europe/Belgrade")}
+            body["tools"] = [tool]
+            body["max_tool_calls"] = int(web_search.get("max_calls", 5))
+            body["include"] = ["web_search_call.action.sources"]
         if reasoning:
             cfg = db.val("select config from integrations where key = 'openai'") or {}
             body["reasoning"] = {"effort": cfg.get("reasoning_effort", "low")}
@@ -133,9 +142,14 @@ class OpenAIProvider:
             data = self._post("/responses", body)
         except ProviderError as e:  # a model we did not classify: retry once without the rejected parameter
             bad = next((p for p in ("temperature", "reasoning") if p in body and f"'{p}'" in str(e)), None)
+            if not bad and "tools" in body and any(w in str(e) for w in ("web_search", "tools", "max_tool_calls", "include")):
+                bad = "tools"   # a model without web search still writes, the links are then checked on our side only
             if not bad:
                 raise
             body.pop(bad)
+            if bad == "tools":
+                body.pop("max_tool_calls", None)
+                body.pop("include", None)
             data = self._post("/responses", body)
         usage = data.get("usage") or {}
         in_tok, out_tok = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
@@ -149,7 +163,19 @@ class OpenAIProvider:
         except (ProviderError, ValueError) as e:
             raise ProviderError(f"openai: model did not return valid JSON ({e})", input_tokens=in_tok,
                                 output_tokens=out_tok) from e
-        return Completion(parsed, text, in_tok, out_tok, "openai", model, raw={"id": data.get("id")})
+        searches = [o for o in data.get("output", []) if o.get("type") == "web_search_call"]
+        found: list[str] = []
+        for o in searches:
+            for src in ((o.get("action") or {}).get("sources") or []):
+                if isinstance(src, dict) and src.get("url") and src["url"] not in found:
+                    found.append(src["url"])
+        for o in data.get("output", []):   # links the model cited in its answer
+            for c in (o.get("content") or []):
+                for an in (c.get("annotations") or []):
+                    if an.get("type") == "url_citation" and an.get("url") and an["url"] not in found:
+                        found.append(an["url"])
+        return Completion(parsed, text, in_tok, out_tok, "openai", model,
+                          raw={"id": data.get("id"), "web_search_calls": len(searches), "web_sources": found[:200]})
 
     def image(self, prompt: str, size: str = "1536x1024", model: str = "gpt-image-2.6-flare", quality: str = "medium",
               usage: dict | None = None) -> bytes:

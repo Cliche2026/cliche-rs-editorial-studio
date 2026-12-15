@@ -134,6 +134,7 @@ def _writer(ctx: dict) -> dict:
             "seo_title": seo[:60], "meta_description": meta, "slug": slugify(topic),
             "sources": srcs, "internal_links": [], "visual_brief": "Editorijalna fotografija, prirodno svetlo, slonovača i šampanj tonovi.",
             "social_angle": f"Da li je „{topic}“ trend koji ćete i vi usvojiti?",
+            "products": [],
             "revision_notes": "Ispravljene sve primedbe kontrole kvaliteta (test)." if revision else ""}
 
 

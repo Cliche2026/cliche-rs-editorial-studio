@@ -41,8 +41,8 @@ AGENTS = [
      [{"cron": "0 6 * * *", "task": "scan", "label": "Jutarnje skeniranje"},
       {"cron": "0 12 * * *", "task": "scan_quick", "label": "Podnevna provera"},
       {"cron": "0 17 * * *", "task": "scan_quick", "label": "Popodnevna provera"}]),
-    ("content_writer", 3, "Pisac sadržaja", "Content Writer", "Piše originalne premium tekstove",
-     "openai", "gpt-6.2-sol", 0.8, 9000, 11.0, 8, "enabled", False, []),
+    ("content_writer", 3, "Pisac sadržaja", "Content Writer", "Piše tekstove o brendovima i proizvodima",
+     "openai", "gpt-6.2-sol", 0.8, 9000, 20.0, 8, "enabled", False, []),
     ("horoscope", 4, "Horoskop specijalista", "Horoscope Specialist", "Dnevni, nedeljni, mesečni i ljubavni horoskop",
      "openai", "gpt-6.2-sol", 0.9, 9000, 2.5, 4, "enabled", False,
      [{"cron": "0 14 * * *", "task": "horoscope_daily", "label": "Sutrašnji dnevni horoskop"},
@@ -108,6 +108,8 @@ SETTINGS = {
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
                    "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": True,
+                   # owner 2026-12-15: the writer searches the web for real product pages (links, prices)
+                   "writer_web_search": True, "writer_max_searches": 5,
                    # owner 2026-12-14: 3–4 photos per text; AI makes what brand and free photos don't cover
                    "ai_model_featured": "gpt-image-2.6-sunburst", "ai_model_inline": "gpt-image-2.6-flare"},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,
@@ -260,6 +262,11 @@ AGENT_UPGRADES = [
     ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
     ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
+    ("content_writer", "Tekstovi o brendovima i proizvodima, linkovi ka proizvodima, pretraga interneta — 2026-12-15"),
+    ("trend_intelligence", "Teme: najmanje dve trećine o brendovima i proizvodima — 2026-12-15"),
+    ("quality_control", "Provera tekstova o proizvodima — 2026-12-15"),
+    ("designer", "Tekstovi o proizvodima: fotografije proizvoda sa stranica brenda — 2026-12-15"),
+    ("social_media", "Opis objave imenuje brend i proizvod — 2026-12-15"),
 ]
 
 

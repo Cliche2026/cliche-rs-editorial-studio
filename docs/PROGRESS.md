@@ -206,3 +206,14 @@ text lands as a draft in wp-admin; set it back to `publish` after checking how i
   (yes/no facts only). "Proveri vezu" detects the plugin through that route (an Author cannot list plugins).
 - Never switched off by the Studio: only the owner changes the mode. Hourly `wordpress.keep_alive` (in budget_check)
   logs in; a refused login notifies the owner once (and once when it works again); network errors change nothing.
+
+## Brand and product texts (owner 2026-12-15, migration 023)
+- Milica (writer) and Nikola (topics) now centre most texts on brands and their products: named products, short concrete
+  descriptions, prices seen on the product page, and links to where they are sold. At least two thirds of the proposed
+  topics are brand/product topics; each topic lists its brands in the description.
+- The writer uses OpenAI web search (`production.writer_web_search`, at most `production.writer_max_searches` = 5 per
+  text, $10/1k searches + search tokens, counted in the Budget). Writer monthly limit 11 → 20 EUR (only the old default).
+- `services/products.py` opens every outside link before the text goes on: working pages stay, 404/missing hosts and media
+  sites are removed (words stay), shops that refuse robots stay only if the search really found the page. Products, kept
+  links and removed-link notes are in `article_versions.extra`; Approvals shows them under the text. QC treats checked
+  product links as known. The Designer reads the product pages first for photos of the products.
