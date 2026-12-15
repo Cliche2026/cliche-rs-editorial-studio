@@ -226,3 +226,12 @@ text lands as a draft in wp-admin; set it back to `publish` after checking how i
   (yes/no facts only). "Proveri vezu" detects the plugin through that route (an Author cannot list plugins).
 - Never switched off by the Studio: only the owner changes the mode. Hourly `wordpress.keep_alive` (in budget_check)
   logs in; a refused login notifies the owner once (and once when it works again); network errors change nothing.
+
+## Daily horoscope off (2026-12-15)
+Owner: "ugasni dnevni. Napravi sada jedan šaljivi horoskop".
+- `settings.production.horoscope_daily` is now honoured (default `false`): `handlers.ensure_horoscope_task` makes no daily
+  task while it is off, so neither the plan, the 14:00 schedule nor "Pokreni" create one. Weekly and monthly stay.
+- Migration `021_daily_horoscope_off.sql`: sets the switch off, removes the daily entry from the Horoscope agent's schedule,
+  cancels pending daily tasks and queues one humorous weekly horoscope (for the coming Monday) that the next tick makes.
+- "Pokreni agenta" for Zora and her Redakcija action now make the weekly horoscope ("Napiši šaljivi nedeljni horoskop").
+- Tests: `test_daily_horoscope_off.py`; the two tests that exercise daily code switch it on for their run.

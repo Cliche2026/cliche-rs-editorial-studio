@@ -190,7 +190,14 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
             "simulated": res.simulated}
 
 
+def daily_horoscope_on() -> bool:
+    """Owner 2026-12-15: the daily horoscope is switched off (Podešavanja → production.horoscope_daily)."""
+    return bool((db.setting("production", {}) or {}).get("horoscope_daily", False))
+
+
 def ensure_horoscope_task(day: date, period: str = "daily") -> str | None:
+    if period == "daily" and not daily_horoscope_on():
+        return None
     kind = f"horoscope_{period}"
     ex = db.one("select id from tasks where kind = %s and brief->>'date' = %s and status <> 'cancelled'", [kind, day.isoformat()])
     if ex:

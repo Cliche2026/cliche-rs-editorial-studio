@@ -45,8 +45,8 @@ AGENTS = [
      "openai", "gpt-6.2-sol", 0.8, 9000, 11.0, 8, "enabled", False, []),
     ("horoscope", 4, "Horoskop specijalista", "Horoscope Specialist", "Dnevni, nedeljni, mesečni i ljubavni horoskop",
      "openai", "gpt-6.2-sol", 0.9, 9000, 2.5, 4, "enabled", False,
-     [{"cron": "0 14 * * *", "task": "horoscope_daily", "label": "Sutrašnji dnevni horoskop"},
-      {"cron": "0 14 * * 4", "task": "horoscope_weekly", "label": "Nedeljni horoskop"},
+     # owner 2026-12-15: the daily horoscope is off (settings production.horoscope_daily, migration 021)
+     [{"cron": "0 14 * * 4", "task": "horoscope_weekly", "label": "Nedeljni horoskop"},
       {"cron": "0 14 25 * *", "task": "horoscope_monthly", "label": "Mesečni horoskop"}]),
     ("quality_control", 5, "Kontrola kvaliteta i SEO", "Quality Control & SEO", "Proverava tačnost, jezik i SEO",
      "openai", "gpt-6.1-terra", 0.2, 4000, 4.5, 20, "enabled", False, []),
@@ -107,7 +107,7 @@ SETTINGS = {
     "agents_paused": False,
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
-                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": True,
+                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": False,
                    # owner 2026-12-14: 3–4 photos per text; AI makes what brand and free photos don't cover
                    "ai_model_featured": "gpt-image-2.6-sunburst", "ai_model_inline": "gpt-image-2.6-flare"},
     "budget": {"monthly_limit_eur": 40, "economy_from_eur": 28, "critical_from_eur": 36, "usd_eur": 0.86,

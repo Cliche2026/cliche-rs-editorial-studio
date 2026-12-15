@@ -42,7 +42,7 @@ ASSIGN = {
                         "action_label": "Napravi plan sada"},
     "content_writer": {"kind": "article", "label": "Napiši tekst", "action": "tasks", "action_label": "Počni odmah"},
     "trend_intelligence": {"kind": "action", "action": "trend_scan", "action_label": "Skeniraj izvore sada"},
-    "horoscope": {"kind": "action", "action": "horoscope_daily", "action_label": "Napiši sutrašnji horoskop"},
+    "horoscope": {"kind": "action", "action": "horoscope_weekly", "action_label": "Napiši šaljivi nedeljni horoskop"},
     "quality_control": {"kind": "action", "action": "advance", "action_label": "Proveri tekstove koji čekaju"},
     "designer": {"kind": "action", "action": "advance", "action_label": "Uradi vizuale koji čekaju"},
     "social_media": {"kind": "action", "action": "advance", "action_label": "Pripremi objave koje čekaju"},

@@ -50,7 +50,12 @@ def test_full_pipeline(owner):
     assert publishing.process_job(jid)["ok"]
     # horoscope for tomorrow: run the Horoscope agent's own scheduled action (its 14:00 run), independent of the clock
     from app.services import actions
-    actions.run("horoscope_daily")
+    prod = db.setting("production")   # the daily horoscope is off by the owner's rule (15.12.); its code still works
+    db.set_setting("production", {**prod, "horoscope_daily": True})
+    try:
+        actions.run("horoscope_daily")
+    finally:
+        db.set_setting("production", prod)
     assert db.val("select count(*) from articles where kind = 'horoscope'") >= 1
 
 
