@@ -748,7 +748,7 @@ def _save_embed(article_id: str, n: int, c: dict, *, alt: str, caption: str, pla
                    c["image_url"], c.get("page_url")])
 
 
-MAX_PREVIEWS = 24
+MAX_PREVIEWS = 30
 
 
 def _product_pages(v: dict) -> list[str]:
@@ -806,6 +806,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         if s["source"] == "product" and s.get("page"):   # only photos from that product's own page
             found, pp = images.product_candidates(s["page"], exclude_hosts=_article_hosts(v))
             problems += pp
+            s["why"] = pp[0] if pp else ("" if found else "na stranici nema dovoljno velikih fotografija")
             for i, c in enumerate(found):
                 c["id"] = f"p{s['slot']}{i + 1}"
                 by_id[c["id"]] = c
@@ -823,7 +824,8 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         elif s["source"] == "stock" and not stock:
             problems.append("Besplatne fotografije nisu povezane (PIXABAY_API_KEY i režim Uživo)")
         per_slot[s["slot"]] = ids
-    for c in by_id.values():  # previews: brand photos are downloaded once (kept for later), libraries send a small size
+    # previews: brand photos are downloaded once (kept for later), libraries send a small size; a product's own photos first
+    for c in sorted(by_id.values(), key=lambda c: 0 if str(c.get("id", "")).startswith("p") else 1):
         if c["kind"] != "image" or previews >= MAX_PREVIEWS or c.get("preview"):
             continue
         try:
@@ -836,6 +838,10 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         except Exception as e:  # noqa: BLE001 - a photo that can't be read is not offered
             c["unusable"] = str(e)[:100]
     for s in slots:
+        if s["source"] == "product" and per_slot[s["slot"]] and not any(by_id[i].get("preview") for i in per_slot[s["slot"]]):
+            bad = next((by_id[i]["unusable"] for i in per_slot[s["slot"]] if by_id[i].get("unusable")), "")
+            s["why"] = f"fotografije sa stranice nisu mogle da se preuzmu ({bad})" if bad else "fotografije nisu pregledane"
+            problems.append(f"{s.get('want', '')}: {s['why']}")
         per_slot[s["slot"]] = [i for i in per_slot[s["slot"]] if by_id[i]["kind"] == "instagram" or by_id[i].get("preview")]
     return by_id, per_slot
 
@@ -1004,7 +1010,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             except Exception as e:  # noqa: BLE001
                 problems.append(f"{c.get('host')}: {str(e)[:100]}")
         if bi.get("source") == "product":   # AI never draws a brand's product: the place stays for the owner's photo
-            notes.append(f"Za „{alt}“ nije nađena dobra fotografija na stranici proizvoda; dodaj je pre odobravanja.")
+            why = s.get("why") or ("dizajnerka nije našla dovoljno dobru među ponuđenim" if per_slot.get(s["slot"]) else "")
+            notes.append(f"Za „{alt}“ nije nađena dobra fotografija na stranici proizvoda"
+                         + (f" ({why})" if why else "") + "; dodaj je pre odobravanja.")
             continue
         # nothing fitting from the brand or the free library: AI, last
         if not _ai_ok(level):

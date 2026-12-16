@@ -39,7 +39,8 @@ def check_public_url(url: str) -> str:
         ip = ipaddress.ip_address(info[4][0])
         if not ip.is_global or ip.is_multicast:
             raise UnsafeUrl(f"adresa {u.hostname} vodi u privatnu mrežu ({ip})")
-    return infos[0][4][0]
+    # IPv4 first: the server's containers have no IPv6 route, and brand CDNs publish both
+    return next((i[4][0] for i in infos if i[0] == socket.AF_INET), infos[0][4][0])
 
 
 def _pinned(url: str, ip: str) -> tuple[str, dict, dict]:
