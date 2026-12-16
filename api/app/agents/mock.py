@@ -137,8 +137,37 @@ def _writer(ctx: dict) -> dict:
             "revision_notes": "Ispravljene sve primedbe kontrole kvaliteta (test)." if revision else ""}
 
 
+def _horoscope_weekly(ctx: dict) -> dict:
+    """Test-mode weekly humorous horoscope: a spotlight theme taken from the first site topic, three sign images."""
+    d = ctx.get("date") or date.today().isoformat()
+    site = ctx.get("site_topics") or []
+    topic = site[0] if site else {"title": "decembarski izlasci"}
+    spot = ["ovan", "vaga", "ribe"]
+    signs = {s: {"general": f"{T}{s.capitalize()} ove nedelje ima plan, rezervni plan i plan za izgovor ({i + 1}).",
+                 "theme_take": f"{T}Za znak {s}: manje razmišljanja, više dobrih cipela.",
+                 "punchline": f"{T}Ne kasniš, samo stižeš sa stilom."} for i, s in enumerate(SIGNS)}
+    return {"period": "weekly", "headline": f"{T}Ova tri znaka ove nedelje čeka novo upoznavanje",
+            "intro": T + "Zvezde su se dogovorile, a mi samo prenosimo poruku — uz osmeh.",
+            "seo_title": f"Nedeljni horoskop {d} | Cliché"[:60],
+            "meta_description": f"Šaljivi nedeljni horoskop za {d}: koja tri znaka čeka novo upoznavanje i šta ostali treba da obuku. Cliché horoskop uz osmeh."[:155],
+            "slug": slugify(f"nedeljni horoskop {d}"), "astro_context": "",
+            "theme": {"title": "Novo upoznavanje", "format": "spotlight", "site_topic": topic.get("title", ""),
+                      **({"related_url": topic["url"]} if topic.get("url") else {})},
+            "spotlight": [{"sign": s, "title": "Neko novi u kadru", "text": f"{T}{s.capitalize()} ove nedelje upoznaje nekoga u redu za kafu."}
+                          for s in spot],
+            "signs": signs, "visual_style": "zivotinje",
+            "visuals": [{"slot": "cover", "image_prompt": "A ram in a velvet blazer at a tiny café table, two espresso cups",
+                         "caption": f"{T}Kad ti zvezde zakažu sastanak, a ti nisi stigla ni da se našminkaš", "alt_text": "Ovan u sakou"}] +
+                       [{"slot": "sign", "sign": s, "image_prompt": f"A {s} in a tailored blazer waiting for a date",
+                         "caption": f"{T}{s.capitalize()} na prvom sastanku: savršen, kasni 40 minuta", "alt_text": f"Znak {s}"} for s in spot],
+            "social_teaser": T + "Proverite da li ste među srećnicima ✨",
+            "disclaimer": "Horoskop je zabavnog karaktera i ne predstavlja predviđanje niti stručni savet."}
+
+
 def _horoscope(ctx: dict) -> dict:
     period = ctx.get("period", "daily")
+    if period == "weekly":
+        return _horoscope_weekly(ctx)
     d = ctx.get("date") or date.today().isoformat()
     eph = ctx.get("ephemeris") or {}
     moon = (eph.get("moon") or {}).get("sign_sr", "")

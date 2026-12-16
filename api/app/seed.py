@@ -45,8 +45,8 @@ AGENTS = [
      "openai", "gpt-6.2-sol", 0.8, 9000, 11.0, 8, "enabled", False, []),
     ("horoscope", 4, "Horoskop specijalista", "Horoscope Specialist", "Dnevni, nedeljni, mesečni i ljubavni horoskop",
      "openai", "gpt-6.2-sol", 0.9, 9000, 2.5, 4, "enabled", False,
-     [{"cron": "0 14 * * *", "task": "horoscope_daily", "label": "Sutrašnji dnevni horoskop"},
-      {"cron": "0 14 * * 4", "task": "horoscope_weekly", "label": "Nedeljni horoskop"},
+     # owner 2026-12-15: the daily horoscope is off (settings production.horoscope_daily, migration 025)
+     [{"cron": "0 14 * * 4", "task": "horoscope_weekly", "label": "Nedeljni horoskop"},
       {"cron": "0 14 25 * *", "task": "horoscope_monthly", "label": "Mesečni horoskop"}]),
     ("quality_control", 5, "Kontrola kvaliteta i SEO", "Quality Control & SEO", "Proverava tačnost, jezik i SEO",
      "openai", "gpt-6.1-terra", 0.2, 4000, 4.5, 20, "enabled", False, []),
@@ -107,7 +107,7 @@ SETTINGS = {
     "agents_paused": False,
     "qc_max_revisions": 2,
     "production": {"articles_per_day": 4, "topics_per_scan": 18, "ig_posts_per_day": 2, "stories_per_day": 6,
-                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": True,
+                   "fb_posts_per_day": 2, "tiktok_posts_per_day": 2, "horoscope_daily": False,
                    # owner 2026-12-15: the writer searches the web for real product pages (links, prices)
                    "writer_web_search": True, "writer_max_searches": 8,
                    # owner 2026-12-14: 3–4 photos per text; AI makes what brand and free photos don't cover
@@ -176,6 +176,9 @@ def _layout(kind: str) -> dict:
         # headline; text ends above TikTok's caption area (bottom ~20 %)
         return {"full_bleed": True, "text_area": [0.1, 0.5, 0.88, 0.79], "kicker_size": 0.03, "title_size": 0.034,
                 "body_size": 0.024}
+    if kind == "horoscope_meme":   # owner 2026-12-14: humorous weekly horoscope, caption above the image (meme style)
+        return {**base, "logo": False, "image_area": [0, 0.3, 1, 1], "text_area": [0.08, 0.05, 0.92, 0.28],
+                "kicker_size": 0.024, "title_size": 0.042, "align": "center", "valign": "center"}
     if kind == "horoscope_ig":
         return {**ig, "photo": False, "bottom": "category", "safe": [0.055, 0.945], "kicker_size": 0.022,
                 "title_size": 0.07, "body_size": 0.032, "zodiac_glyph": True}
@@ -196,13 +199,17 @@ TEMPLATES = [
     ("fb_post", "Facebook objava", "fb_post", 1200, 630),
     ("horoscope_ig", "Horoskop — Instagram kartica", "horoscope_ig", 1080, 1350),
     ("horoscope_story", "Horoskop — Story", "ig_story", 1080, 1920),
+    ("horoscope_meme", "Horoskop — šaljiva kartica (tekst iznad slike)", "horoscope_meme", 1080, 1350),
     ("sponsored_ig", "Sponzorisani sadržaj — Instagram", "sponsored_ig", 1080, 1350),
     ("tiktok_photo", "TikTok foto slajd 9:16", "tiktok_photo", 1080, 1920),
 ]
 
 # Canva brand templates made in the owner's Canva account (folder "Cliché Studio šabloni") on 2026-12-11.
 # Formats still drawn by the internal renderer until their Canva brand template is made and approved by the owner.
-CANVA_PENDING = {"tiktok_photo"}
+# Templates drawn only by the internal renderer until the owner makes a Canva brand template for them
+# (horoscope_meme, 2026-12-14: caption above a photo; fields KICKER, TITLE, IMAGE if made in Canva).
+INTERNAL_ONLY_TEMPLATES = {"horoscope_meme"}
+CANVA_PENDING = {"tiktok_photo"} | INTERNAL_ONLY_TEMPLATES
 # Data fields: KICKER, TITLE, IMAGE on all; BODY also on ig_carousel, ig_story, horoscope_ig, horoscope_story.
 # Used only when the Canva integration is live; otherwise the internal renderer draws the same layouts.
 # Instagram formats now take their Canva template from IG_TEMPLATE_UPGRADES (new layout of 2026-12-14).
@@ -262,6 +269,7 @@ AGENT_UPGRADES = [
     ("social_media", "Instagram: logo gore, kategorija dole; Story i opis sa „Link u bio“ — 2026-12-14"),
     ("social_media", "TikTok: foto objava 9:16 (opis, hashtagovi, slajdovi) i ideja za video — 2026-12-14"),
     ("designer", "Profesionalne slike: 3–4 po tekstu, AI rezerva u Cliché stilu (GPT Image 2.6), press stranice brenda — 2026-12-14"),
+    ("horoscope", "Šaljivi tematski nedeljni horoskop sa duhovitim vizualima — 2026-12-14"),
     ("content_writer", "Tekstovi o brendovima i proizvodima, linkovi ka proizvodima, pretraga interneta — 2026-12-15"),
     ("trend_intelligence", "Teme: najmanje dve trećine o brendovima i proizvodima — 2026-12-15"),
     ("trend_intelligence", "Sve teme su premium izbor proizvoda i brendova, uklopljeno sa Milicom i Ninom — 2026-12-15"),

@@ -153,7 +153,12 @@ def test_activity_endpoint(owner_client=None):
     from app.routers.content import activity
     from app import db
     from app.services import actions
-    actions.run("trend_scan"); actions.run("daily_plan")
+    prod = db.setting("production")   # the plan queues tomorrow's daily horoscope only while it is switched on
+    db.set_setting("production", {**prod, "horoscope_daily": True})
+    try:
+        actions.run("trend_scan"); actions.run("daily_plan")
+    finally:
+        db.set_setting("production", prod)
     r = activity(user={"permissions": ["read"]})
     assert set(r) == {"running", "queue", "recent"}
     assert any(q["status"] == "pending" for q in r["queue"])

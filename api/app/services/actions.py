@@ -105,7 +105,7 @@ SCHEDULE_TASKS = {
 # "Run agent now" from the dashboard
 RUN_NOW = {
     "trend_intelligence": "trend_scan", "editor_in_chief": "daily_plan", "content_writer": "tasks",
-    "horoscope": "horoscope_daily", "quality_control": "advance", "designer": "advance", "social_media": "advance",
+    "horoscope": "horoscope_weekly", "quality_control": "advance", "designer": "advance", "social_media": "advance",
     "web_publisher": "publish_due", "growth_analytics": "report_daily",
 }
 
