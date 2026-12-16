@@ -218,3 +218,6 @@ text lands as a draft in wp-admin; set it back to `publish` after checking how i
   sites are removed (words stay), shops that refuse robots stay only if the search really found the page. Products, kept
   links and removed-link notes are in `article_versions.extra`; Approvals shows them under the text. QC treats checked
   product links as known. The Designer reads the product pages first for photos of the products.
+- 2026-12-16: owner's EDITORIAL STYLE GUIDE – CLICHE.RS is Milica's instruction text (agents/instructions/content_writer.md):
+  lifestyle native articles for a wide audience, brands woven into a story, no catalogue/spec lists, 400–550 words. QC
+  checks the same (length 330–650, any ## or ### subheading, low). Nikola: at most one title in three with a number.
