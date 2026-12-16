@@ -14,15 +14,13 @@ Links to cliche.rs and to the text's own sources are not touched. Nothing here i
 from __future__ import annotations
 
 import re
-from urllib.parse import urljoin, urlsplit, urlunsplit
-
-import httpx
+from urllib.parse import urlsplit, urlunsplit
 
 from ..config import get_settings
-from .rss import UnsafeUrl, _pinned, check_public_url
+from . import webget
+from .rss import UnsafeUrl
 
 LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
-UA = "Mozilla/5.0 (compatible; ClicheEditorialStudio/1.0; +https://cliche.rs) link check"
 MAX_CHECKS = 30
 
 
@@ -35,26 +33,22 @@ def norm(url: str) -> str:
 
 
 def check(url: str, max_redirects: int = 5) -> tuple[bool | None, str]:
-    """True = page answers, False = page is gone, None = the shop did not let us look (unknown)."""
+    """True = page answers, False = page is gone, None = the shop did not let us look (unknown).
+    Opened like a browser (services/webget): brand sites refuse plain scripts with 403."""
     try:
-        for _ in range(max_redirects + 1):
-            target, host_header, ext = _pinned(url, check_public_url(url))
-            with httpx.Client(timeout=min(get_settings().http_timeout, 15), follow_redirects=False, trust_env=False) as c:
-                with c.stream("GET", target, extensions=ext,
-                              headers={"User-Agent": UA, "Accept": "text/html,*/*;q=0.8", **host_header}) as r:
-                    if r.is_redirect and r.headers.get("location"):
-                        url = urljoin(url, r.headers["location"])
-                        continue
-                    if r.status_code < 400:
-                        return True, str(r.status_code)
-                    if r.status_code in (404, 410):
-                        return False, str(r.status_code)
-                    return None, str(r.status_code)
-        return None, "previše preusmeravanja"
+        page = webget.get(url, "text/html,application/xhtml+xml,*/*;q=0.8", 64_000,
+                          timeout=min(get_settings().http_timeout, 15), max_redirects=max_redirects)
     except UnsafeUrl as e:
         return False, str(e)[:120]
-    except httpx.HTTPError as e:
+    except webget.TooLarge:
+        return True, "200"
+    except Exception as e:  # noqa: BLE001
         return None, type(e).__name__
+    if page.status < 400:
+        return True, str(page.status)
+    if page.status in (404, 410):
+        return False, str(page.status)
+    return None, str(page.status)
 
 
 def verify(body_md: str, products: list, *, keep: set[str], found: set[str], media: set[str],

@@ -23,7 +23,8 @@ import httpx
 from PIL import Image
 
 from ..config import get_settings
-from .rss import UnsafeUrl, _pinned, check_public_url
+from . import webget
+from .rss import UnsafeUrl
 
 UA = "ClicheEditorialStudio/1.0 (+editorial image research; credits every source)"
 MAX_PAGE_BYTES = 2_500_000
@@ -37,7 +38,11 @@ MAX_INLINE = 3
 PER_PAGE = 6             # photos taken from one page (share image, structured data, the largest photos)
 FOLLOW_PER_PAGE = 2      # press / lookbook / campaign pages followed from one brand page, same site only
 INSTAGRAM_POST = re.compile(r"https?://(?:www\.)?instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:p|reel)/([A-Za-z0-9_-]{5,40})")
-SKIP_IMG = re.compile(r"logo|icon|sprite|avatar|favicon|placeholder|blank|pixel|badge|banner-ad|/ads?/", re.I)
+SKIP_IMG = re.compile(r"logo|icon|sprite|avatar|favicon|placeholder|blank|pixel|badge|banner-ad|/ads?/|\.svg(?:$|\?)|\.gif(?:$|\?)", re.I)
+# photo URLs inside a page's scripts (Next.js/Nuxt data, configurators): car and shop pages that draw the gallery with
+# JavaScript keep the real photo addresses there
+SCRIPT_IMG = re.compile(r"https?:(?://|\\/\\/)[^\s\"'<>()]{8,400}?\.(?:jpe?g|png|webp|avif)(?:\?[^\s\"'<>()]{0,200})?", re.I)
+MAX_SCRIPT_IMGS = 3
 # owner 2026-12-14: a brand's home page rarely carries its best photos; its press room, lookbook and campaign pages do
 PRESS_PATH = re.compile(r"/(?:[a-z]{2}(?:[-_][a-z]{2})?/)?(?:press|presse|media|newsroom|news-room|lookbook|look-book|"
                         r"campaigns?|kampanj\w*|kolekcij\w*|collections?|editorial|gallery|galerij\w*|stampa|štampa)(?:[/?#-]|$)",
@@ -49,24 +54,20 @@ class ImageRejected(Exception):
     pass
 
 
-def _get(url: str, accept: str, limit: int, max_redirects: int = 5) -> tuple[bytes, str, str]:
-    """Public-internet GET with a size limit. Returns (body, content-type, final url)."""
-    for _ in range(max_redirects + 1):
-        target, host_header, ext = _pinned(url, check_public_url(url))
-        with httpx.Client(timeout=get_settings().http_timeout / 2, follow_redirects=False, trust_env=False) as c:
-            with c.stream("GET", target, extensions=ext, headers={"User-Agent": UA, "Accept": accept, **host_header}) as r:
-                if r.is_redirect and r.headers.get("location"):
-                    url = urljoin(url, r.headers["location"])
-                    continue
-                if r.status_code >= 400:
-                    raise ImageRejected(f"{urlsplit(url).hostname} je vratio {r.status_code}")
-                buf = bytearray()
-                for chunk in r.iter_bytes():
-                    buf += chunk
-                    if len(buf) > limit:
-                        raise ImageRejected("datoteka je prevelika")
-                return bytes(buf), r.headers.get("content-type", ""), url
-    raise UnsafeUrl("previše preusmeravanja")
+def _get(url: str, accept: str, limit: int) -> tuple[bytes, str, str]:
+    """Public-internet GET like a browser (services/webget), with a size limit. Returns (body, content-type, final url)."""
+    try:
+        page = webget.get(url, accept, limit)
+    except webget.TooLarge as e:
+        raise ImageRejected("datoteka je prevelika") from e
+    except UnsafeUrl:
+        raise
+    except Exception as e:  # noqa: BLE001 - connection errors: short, readable for the owner
+        raise ImageRejected(f"{urlsplit(url).hostname}: veza nije uspela ({type(e).__name__})") from e
+    if page.status >= 400:
+        why = " (sajt odbija automatsko preuzimanje)" if page.status in (401, 403, 429, 503) else ""
+        raise ImageRejected(f"{urlsplit(page.url).hostname} je vratio {page.status}{why}")
+    return page.body, page.content_type, page.url
 
 
 # ------------------------------------------------------------------ page parsing
@@ -111,6 +112,7 @@ class _PageParser(HTMLParser):
         self._in_title = False
         self._in_ld = False
         self._ld = ""
+        self._picture_sources = 0   # <source> tags seen in the open <picture> (its <img> is then only the small fallback)
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -121,16 +123,20 @@ class _PageParser(HTMLParser):
         elif tag == "link" and "image_src" in a.get("rel", "").lower() and a.get("href"):
             self.meta.setdefault("image_src", a["href"].strip())
         elif tag == "img" and len(self.imgs) < 80:
-            src = a.get("src") or a.get("data-src") or a.get("data-lazy-src") or ""
-            src, best_w = _largest(a.get("srcset") or a.get("data-srcset") or "", src,
+            src = (a.get("data-src") or a.get("data-lazy-src") or a.get("data-original") or a.get("data-lazy")
+                   or a.get("src") or "")   # lazy-loading pages keep the real photo in data-*, src is a placeholder
+            src, best_w = _largest(a.get("srcset") or a.get("data-srcset") or a.get("data-lazy-srcset") or "", src,
                                    int(a["width"]) if a.get("width", "").isdigit() else 0)
-            if src and not src.startswith("data:"):
+            if src and not src.startswith("data:") and not (best_w == 0 and self._picture_sources):
                 self.imgs.append({"src": src, "width": best_w, "alt": a.get("alt", "")[:200]})
         elif tag == "source" and len(self.imgs) < 80 and not a.get("type", "image/").startswith(("video", "audio")):
             # <picture><source srcset="… 2000w"> carries the large versions on most fashion sites
             src, best_w = _largest(a.get("srcset") or a.get("data-srcset") or "")
             if src and not src.startswith("data:"):
                 self.imgs.append({"src": src, "width": best_w, "alt": ""})
+                self._picture_sources += 1
+        elif tag == "picture":
+            self._picture_sources = 0
         elif tag == "script" and "ld+json" in a.get("type", "").lower():
             self._in_ld, self._ld = True, ""
         elif tag == "a" and a.get("href"):
@@ -139,7 +145,9 @@ class _PageParser(HTMLParser):
             self._in_title = True
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "title":
+        if tag == "picture":
+            self._picture_sources = 0
+        elif tag == "title":
             self._in_title = False
         elif tag == "script" and self._in_ld:
             self._in_ld = False
@@ -185,7 +193,8 @@ def page_candidates(page_url: str, *, brand: bool = False, follow: list[str] | N
     if "html" not in ctype.lower():
         return []
     p = _PageParser()
-    p.feed(body.decode("utf-8", "replace"))
+    text = body.decode("utf-8", "replace")
+    p.feed(text)
     if follow is not None:
         follow += press_links(p.links, final)
     host = (urlsplit(final).hostname or "").removeprefix("www.")
@@ -211,11 +220,22 @@ def page_candidates(page_url: str, *, brand: bool = False, follow: list[str] | N
             break
         if not SKIP_IMG.search(src):
             add("image", src)
+    # photos in the page, widest first; a photo without a known width is kept too (download_image() measures it and
+    # refuses anything under MIN_WIDTH), but only a known small one is left out
     for im in sorted(p.imgs, key=lambda x: -x["width"]):
         if len(out) >= PER_PAGE:
             break
-        if im["width"] >= MIN_WIDTH and not SKIP_IMG.search(im["src"]):
+        if (im["width"] >= MIN_WIDTH or im["width"] == 0) and not SKIP_IMG.search(im["src"]):
             add("image", im["src"], im["alt"], im["width"])
+    if sum(1 for c in out if c["kind"] == "image") < 2:   # a JavaScript gallery: look for photo addresses in its data
+        n = 0
+        for m in SCRIPT_IMG.finditer(text):
+            if n >= MAX_SCRIPT_IMGS or len(out) >= PER_PAGE:
+                break
+            url = m.group(0).replace("\\/", "/").replace("\\u002F", "/").replace("&amp;", "&")
+            if not SKIP_IMG.search(url) and url not in seen:
+                add("image", url)
+                n += 1
     for href in p.links:
         m = INSTAGRAM_POST.match(href)
         if m:
@@ -223,7 +243,7 @@ def page_candidates(page_url: str, *, brand: bool = False, follow: list[str] | N
     return out
 
 
-def product_candidates(page_url: str, *, exclude_hosts: set[str] | None = None, limit: int = 3) -> tuple[list[dict], list[str]]:
+def product_candidates(page_url: str, *, exclude_hosts: set[str] | None = None, limit: int = 5) -> tuple[list[dict], list[str]]:
     """Photos of one product from its own page on the brand's site or shop (owner 2026-12-15: product texts show the real
     products, in top quality, taken from the brand's sites). Never raises."""
     hosts = media_hosts() | (exclude_hosts or set())
