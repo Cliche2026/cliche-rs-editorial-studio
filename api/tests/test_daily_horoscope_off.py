@@ -28,5 +28,5 @@ def test_run_now_makes_the_humorous_weekly():
 
 def test_migration_queues_one_weekly_and_cancels_pending_daily():
     from pathlib import Path
-    text = (Path(__file__).resolve().parents[2] / "db" / "migrations" / "021_daily_horoscope_off.sql").read_text()
+    text = (Path(__file__).resolve().parents[2] / "db" / "migrations" / "025_daily_horoscope_off.sql").read_text()
     assert "horoscope_daily" in text and "'cancelled'" in text and "'horoscope_weekly'" in text

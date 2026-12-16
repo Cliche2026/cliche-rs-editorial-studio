@@ -10,6 +10,7 @@ INJECTION = ["ignore previous", "ignore all previous", "ignoriši prethodn", "sy
 SIGNS = ["ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac", "jarac", "vodolija", "ribe"]
 
 
+WORDS_MIN, WORDS_MAX = 330, 650   # owner's style guide 2026-12-16: 400–550 words, about 2–3 minutes of reading
 MEASURED = {"seo_title_length", "meta_description_length", "length", "repetition"}
 
 
@@ -70,14 +71,21 @@ def run(v: dict, kind: str = "article") -> list[dict]:
         risky = [w for w in ["investirajte", "prestanite sa terapijom", "dijagnoz", "lek ", "kredit"] if w in low]
         out.append(_c("risky_advice", not risky, "high", f"Rizični saveti: {', '.join(risky)}" if risky else "OK"))
     else:
-        words = len(re.findall(r"\w+", body))
-        out.append(_c("length", words >= 500, "medium", f"Tekst ima {words} reči (minimum 500)."))
-        out.append(_c("structure_h2", "\n## " in "\n" + body, "medium", "Tekst nema H2 podnaslove."))
+        # owner's style guide 2026-12-16: 400–550 words (WORDS_MIN–WORDS_MAX allows some room); link addresses don't count
+        words = len(re.findall(r"\w+", re.sub(r"\]\([^)]*\)", "]", body)))
+        out.append(_c("length", WORDS_MIN <= words <= WORDS_MAX, "medium",
+                      f"Tekst ima {words} reči (cilj 400–550, oko 2–3 min čitanja)."))
+        # the style guide wants few, interesting subheadings (## or ###), not many
+        out.append(_c("structure_h2", "\n## " in "\n" + body or "\n### " in "\n" + body, "low", "Tekst nema nijedan podnaslov."))
         out.append(_c("has_sources", len(sources) > 0, "medium", "Nema navedenih izvora."))
         quotes = re.findall(r"[„\"]([^“\"]{25,})[“\"]", body)
         out.append(_c("quotes_need_sources", not quotes or len(sources) > 0, "high",
                       "Tekst sadrži citate bez ijednog izvora — citati se ne smeju izmišljati."))
         src_urls = {s.get("url") for s in sources if isinstance(s, dict)}
+        extra = v.get("extra") or {}
+        # product and brand pages the Studio opened and found working when the text was written (owner 2026-12-15)
+        src_urls |= set(extra.get("verified_links") or [])
+        src_urls |= {p.get("url") for p in extra.get("products") or [] if isinstance(p, dict) and p.get("url")}
         links = re.findall(r"\]\((https?://[^)]+)\)", body)
         foreign = [l for l in links if l not in src_urls and "cliche.rs" not in l]
         out.append(_c("unknown_links", not foreign, "medium", f"Linkovi koji nisu iz izvora: {', '.join(foreign[:3])}" if foreign else "OK"))

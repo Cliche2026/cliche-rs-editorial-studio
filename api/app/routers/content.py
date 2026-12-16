@@ -152,7 +152,7 @@ def topic_decision(tid: str, body: TopicDecision, user: dict = Depends(require("
             """insert into tasks(topic_id, agent_key, kind, category_id, brief, priority, assigned_by, due_at)
                values (%s, 'content_writer', 'article', %s, %s, %s, 'owner', now()) returning id""",
             [tid, t["category_id"], Jsonb({"brief": f"Tema koju je izabrao vlasnik: {t['headline']}. Ugao: {t['angle']}. {body.note}",
-                                           "target_words": 1000, "section_id": str(t["section_id"]) if t["section_id"] else None}),
+                                           "target_words": 475, "section_id": str(t["section_id"]) if t["section_id"] else None}),
              body.priority])
     db.audit("user", str(user["id"]), "topic.decision", "topic", tid, {"status": body.status})
     return {"ok": True, "task_id": str(task["id"]) if task else None}

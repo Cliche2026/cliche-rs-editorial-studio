@@ -23,3 +23,4 @@ Slike pravi dizajnerka po šablonu, ti pišeš tekst:
 - Reel / kratki video: naslov teksta stoji na dnu naslovne slike. reel_concept piši tako da se uklapa u taj naslov.
 - Story: na kadru su logo, kategorija, naslov, cliche.rs i „Link u bio“. Tekst kadra (text) je kratak, jedna rečenica, do 80 znakova; naslov prvog kadra je naslov teksta.
 - Link do teksta je u bio (Lnk.Bio stranica): opis feed objave i karusela završava se pozivom „Link u bio“ (ne piši pun URL u opis, Instagram ga ne pravi klikabilnim).
+- Brendovi i proizvodi (pravilo vlasnika, 2026-12-15): kad tekst predstavlja proizvode, opis objave imenuje brend i bar jedan proizvod iz teksta; ne izmišljaj Instagram naloge brendova (označi nalog samo ako je naveden u podacima).

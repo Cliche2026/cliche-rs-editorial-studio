@@ -227,11 +227,26 @@ text lands as a draft in wp-admin; set it back to `publish` after checking how i
 - Never switched off by the Studio: only the owner changes the mode. Hourly `wordpress.keep_alive` (in budget_check)
   logs in; a refused login notifies the owner once (and once when it works again); network errors change nothing.
 
+## Brand and product texts (owner 2026-12-15, migration 023)
+- Milica (writer) and Nikola (topics) now centre most texts on brands and their products: named products, short concrete
+  descriptions, prices seen on the product page, and links to where they are sold. All proposed topics (owner, same evening:
+  "isto tako treba da bude izbor tema") are premium product/brand picks ("5 maskara za ovu zimu", "idealan auto za
+  porodicu"), across all categories; each topic lists its brands in the description.
+- The writer uses OpenAI web search (`production.writer_web_search`, at most `production.writer_max_searches` = 8 per
+  text, $10/1k searches + search tokens, counted in the Budget). Writer monthly limit stays 11 EUR (owner's choice).
+- `services/products.py` opens every outside link before the text goes on: working pages stay, 404/missing hosts and media
+  sites are removed (words stay), shops that refuse robots stay only if the search really found the page. Products, kept
+  links and removed-link notes are in `article_versions.extra`; Approvals shows them under the text. QC treats checked
+  product links as known. The Designer reads the product pages first for photos of the products.
+- 2026-12-16: owner's EDITORIAL STYLE GUIDE – CLICHE.RS is Milica's instruction text (agents/instructions/content_writer.md):
+  lifestyle native articles for a wide audience, brands woven into a story, no catalogue/spec lists, 400–550 words. QC
+  checks the same (length 330–650, any ## or ### subheading, low). Nikola: at most one title in three with a number.
+
 ## Daily horoscope off (2026-12-15)
 Owner: "ugasni dnevni. Napravi sada jedan šaljivi horoskop".
 - `settings.production.horoscope_daily` is now honoured (default `false`): `handlers.ensure_horoscope_task` makes no daily
   task while it is off, so neither the plan, the 14:00 schedule nor "Pokreni" create one. Weekly and monthly stay.
-- Migration `021_daily_horoscope_off.sql`: sets the switch off, removes the daily entry from the Horoscope agent's schedule,
+- Migration `025_daily_horoscope_off.sql`: sets the switch off, removes the daily entry from the Horoscope agent's schedule,
   cancels pending daily tasks and queues one humorous weekly horoscope (for the coming Monday) that the next tick makes.
 - "Pokreni agenta" for Zora and her Redakcija action now make the weekly horoscope ("Napiši šaljivi nedeljni horoskop").
 - Tests: `test_daily_horoscope_off.py`; the two tests that exercise daily code switch it on for their run.

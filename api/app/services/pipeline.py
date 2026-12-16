@@ -4,7 +4,7 @@ from datetime import date, timedelta
 
 from .. import db
 from ..agents import handlers as h
-from ..agents.runtime import AgentUnavailable
+from ..agents.runtime import AgentUnavailable, NoCredits
 import contextlib
 import contextvars
 
@@ -43,6 +43,8 @@ def _safe(label: str, fn, *a, **kw) -> dict:
     except (AgentUnavailable, budget.BudgetBlocked) as e:
         # say it once a day, otherwise a limit looks like the Studio silently stopped
         title = "Agent čeka: " + str(e)[:80]
+        if isinstance(e, NoCredits):   # runtime already sent its own clear notice (with the billing link)
+            return {"step": label, "ok": False, "skipped": str(e)}
         if not db.val("select exists(select 1 from notifications where title = %s and created_at > date_trunc('day', now()))", [title]):
             db.notify(title, f"{label}: posao čeka dok se limit ne oslobodi (Podešavanja/Agenti ili sutra).", "warning")
         return {"step": label, "ok": False, "skipped": str(e)}
