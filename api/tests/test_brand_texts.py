@@ -171,10 +171,10 @@ def test_product_photos_never_from_media_sites():
     assert found == [] and "medijski" in problems[0]
 
 
-def test_texts_are_short_about_a_minute_and_a_half():
+def test_text_length_follows_style_guide_400_550_words():
     def length(n, link=""):
         v = {"body_md": "## H\n\n" + "reč " * n + link, "sources": [{"url": "https://a.rs/1"}]}
         return next(c for c in checks.run(v, "article") if c["check"] == "length")["ok"]
-    assert length(350) and not length(200) and not length(700)
+    assert length(450) and not length(250) and not length(750)
     # a long product link must not count as words
     assert length(540, "[Dior](https://www.dior.com/sr_rs/products/very-long-product-path-with-many-words-in-it)")
