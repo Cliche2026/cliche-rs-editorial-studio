@@ -28,6 +28,11 @@ class ProviderError(Exception):
         self.billed_unknown = billed_unknown
 
 
+class QuotaExhausted(ProviderError):
+    """The provider account has no credits left (OpenAI 429 insufficient_quota). Not a fault of the job: work waits and
+    goes on by itself once the owner tops up the account (2026-12-16, every call failed from 08:31 with 'no credits')."""
+
+
 @dataclass
 class Completion:
     data: dict
@@ -106,6 +111,12 @@ class OpenAIProvider:
                 msg = r.json()["error"]["message"]
             except Exception:
                 msg = " ".join(r.text.split())
+            try:
+                code = (r.json().get("error") or {}).get("code") or ""
+            except Exception:
+                code = ""
+            if r.status_code == 429 and (code == "insufficient_quota" or "credits" in msg.lower() or "quota" in msg.lower()):
+                raise QuotaExhausted(f"openai {r.status_code}: {msg[:400]}")
             raise ProviderError(f"openai {r.status_code}: {msg[:400]}", retryable=r.status_code in (429, 500, 502, 503))
         return r.json()
 

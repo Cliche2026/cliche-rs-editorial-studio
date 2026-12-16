@@ -178,3 +178,34 @@ def test_text_length_follows_style_guide_400_550_words():
     assert length(450) and not length(250) and not length(750)
     # a long product link must not count as words
     assert length(540, "[Dior](https://www.dior.com/sr_rs/products/very-long-product-path-with-many-words-in-it)")
+
+
+def test_no_credits_makes_work_wait_not_fail(monkeypatch):
+    """OpenAI 429 'no credits': the task stays in the queue and one clear notice is sent (owner 2026-12-16)."""
+    from app.agents import handlers as h
+    from app.services import pipeline
+
+    def no_credits(*a, **k):
+        raise providers.QuotaExhausted("openai 429: You have no credits remaining.")
+    monkeypatch.setattr(providers.MockProvider, "complete", no_credits)
+    tk = db.one("""insert into tasks(agent_key, kind, brief, priority, assigned_by, due_at)
+                   values ('content_writer', 'article', '{"brief": "x"}', 1, 'owner', now() - interval '30 days') returning id""")
+    out = pipeline.run_tasks(limit=1)
+    assert out[0].get("skipped") and "kredita" in out[0]["skipped"]
+    t = db.one("select status, attempts from tasks where id = %s", [tk["id"]])
+    assert t["status"] == "pending" and t["attempts"] == 0
+    assert db.val("select count(*) from notifications where title = 'OpenAI nalog nema kredita'") == 1
+    pipeline.run_tasks(limit=1)
+    assert db.val("select count(*) from notifications where title = 'OpenAI nalog nema kredita'") == 1   # once, not per call
+    db.exec("update tasks set status = 'cancelled' where id = %s", [tk["id"]])
+
+
+def test_openai_429_without_credits_is_recognised(monkeypatch):
+    monkeypatch.setattr(httpx, "post", lambda url, json, **k: R(429, {"error": {
+        "message": "You have no credits remaining. Add credits to continue.", "code": "insufficient_quota"}}))
+    with pytest.raises(providers.QuotaExhausted):
+        providers.OpenAIProvider().complete("s", "u", {"type": "object"}, "gpt-6.2-sol", None, 100)
+    monkeypatch.setattr(httpx, "post", lambda url, json, **k: R(429, {"error": {"message": "Rate limit reached"}}))
+    with pytest.raises(providers.ProviderError) as e:
+        providers.OpenAIProvider().complete("s", "u", {"type": "object"}, "gpt-6.2-sol", None, 100)
+    assert not isinstance(e.value, providers.QuotaExhausted)
