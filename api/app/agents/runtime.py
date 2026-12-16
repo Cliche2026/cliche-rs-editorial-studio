@@ -12,11 +12,26 @@ import jsonschema
 
 from .. import db
 from ..services import budget, kb
-from .providers import Completion, ProviderError, get_provider, max_billable_output, resolve_provider
+from .providers import Completion, ProviderError, QuotaExhausted, get_provider, max_billable_output, resolve_provider
 
 
 class AgentUnavailable(Exception):
     pass
+
+
+class NoCredits(AgentUnavailable):
+    """The AI account has no credits: the job waits (task stays in the queue) instead of failing."""
+
+
+NO_CREDITS_TITLE = "OpenAI nalog nema kredita"
+
+
+def _notify_no_credits(e: Exception) -> None:
+    if not db.val("select exists(select 1 from notifications where title = %s and created_at > now() - interval '6 hours')",
+                  [NO_CREDITS_TITLE]):
+        db.notify(NO_CREDITS_TITLE, "Svi AI poslovi čekaju. Dopuni kredit na platform.openai.com/settings/organization/billing; "
+                  "posao se nastavlja sam čim kredit stigne, ništa ne treba ponovo pokretati. (" + str(e)[:160] + ")",
+                  "error", "/budget")
 
 
 @dataclass
@@ -181,6 +196,9 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
         _settle_cost(run_id, agent_key, configured_provider if not simulated else "mock", model, in_tok, out_tok, est, cost, simulated, reservations)
         _finish(run_id, status, error=str(e)[:2000], in_tok=in_tok, out_tok=out_tok, est=est, cost=cost,
                 ms=int((time.time() - t0) * 1000))
+        if isinstance(e, QuotaExhausted):
+            _notify_no_credits(e)
+            raise NoCredits(f"{NO_CREDITS_TITLE} — posao čeka dopunu") from e
         if status == "blocked":
             db.notify("Agent zaustavljen budžetom", f"{agent['name_sr']}: {e}", "warning", "/budget")
         else:
