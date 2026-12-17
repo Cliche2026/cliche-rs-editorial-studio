@@ -1,0 +1,282 @@
+"""Does the text around a photo name THIS product? (owner 2026-12-17, PR 33)
+
+The old check counted the words of the product name and required the first one to be present, so "Hydra-Essentiel"
+alone looked like Clarins' Hydra-Essentiel Bi-Phase Serum, and an XC40 photo whose description also mentioned
+"Volvo" could pass for an XC90. This module compares a product (brand + name, and its variant when Studio knows it)
+with the words that describe one photo, in four levels:
+
+* "tacno"      — full match: every model code, the product type and most of the distinctive words are named;
+* "delimicno"  — partial: some of it is named (the line, the model without the type...), nothing contradicts it;
+* "nepoznato"  — the text says nothing about the product: NOT wrong, but never shown as confirmed;
+* "pogresno"   — the text names something else: another model of the same family (XC40 vs XC90, Q5 vs Q7, S24 vs
+                 S25), another product type (serum vs krema, maskara vs ajlajner), a night or eye cream for a cream,
+                 EDT for EDP, another shade number of the same line.
+
+Only words that are really there count: nothing is guessed, and a text match is never a visual check or a
+confirmation of rights. Serbian (Latin and Cyrillic), English, French, Italian and German names of product types are
+understood.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+
+CYR = dict(zip("абвгдђежзијклљмнњопрстћуфхцчџш", ["a", "b", "v", "g", "d", "dj", "e", "z", "z", "i", "j", "k", "l", "lj", "m",
+                                                  "n", "nj", "o", "p", "r", "s", "t", "c", "u", "f", "h", "c", "c", "dz", "s"]))
+
+# product types: words of one group name the same type in several languages (folded: no accents)
+TYPE_GROUPS: dict[str, set[str]] = {
+    "serum": {"serum", "seruma", "serumi", "serume", "siero", "concentrate", "koncentrat", "ampule", "ampoule"},
+    "krema": {"krema", "kreme", "kremu", "cream", "creme", "crema", "creams", "balm", "balzam", "baume", "gel-krema"},
+    "fluid": {"fluid", "fluide", "emulsion", "emulzija", "lotion", "losion", "milk", "mleko", "lait"},
+    "maskara": {"maskara", "maskaru", "mascara", "mascaras", "wimperntusche"},
+    "ajlajner": {"eyeliner", "ajlajner", "ajlajnera", "liner", "kajal", "khol", "kohl"},
+    "karmin": {"karmin", "karmina", "ruz", "lipstick", "labial", "lippenstift", "rossetto"},
+    "sjaj za usne": {"gloss", "sjaj", "lipgloss"},
+    "puder": {"puder", "powder", "poudre", "cipria"},
+    "tecni puder": {"foundation", "fondotinta", "fond"},
+    "korektor": {"korektor", "concealer", "correcteur", "anticernes"},
+    "rumenilo": {"rumenilo", "blush", "blusher"},
+    "senka": {"senka", "senke", "eyeshadow", "shadow", "palette", "paleta"},
+    "ulje": {"ulje", "oil", "huile", "olio", "ol"},
+    "maska": {"maska", "mask", "masque", "maschera"},
+    "tonik": {"tonik", "toner", "tonique", "tonico", "essence", "esencija"},
+    "cistac": {"cleanser", "cistac", "nettoyant", "demaquillant", "micelarna", "micellar", "micellaire", "umivanje"},
+    "sampon": {"sampon", "shampoo", "shampooing", "shampoing"},
+    "regenerator": {"regenerator", "conditioner", "apres-shampooing"},
+    "parfem": {"parfem", "perfume", "fragrance", "miris", "eau", "parfum", "profumo"},
+    "dezodorans": {"dezodorans", "deodorant", "deo", "antiperspirant"},
+    "sat": {"sat", "watch", "montre", "orologio", "uhr"},
+    "naocare": {"naocare", "sunglasses", "glasses", "lunettes"},
+    "torba": {"torba", "tasna", "bag", "handbag", "sac", "borsa"},
+    "patike": {"patike", "sneakers", "sneaker", "trainers"},
+    "cipele": {"cipele", "shoes", "chaussures", "boots", "cizme"},
+}
+# words that change which product of a line it is (a night cream is not the day cream)
+MODIFIERS: dict[str, set[str]] = {
+    "nocna": {"nocna", "nocni", "nocnu", "night", "nuit", "notte", "nacht"},
+    "za oci": {"oci", "eye", "eyes", "yeux", "occhi", "augen", "contour", "kontura"},
+    "za telo": {"telo", "body", "corps", "corpo"},
+    "za usne": {"usne", "lip", "lips", "levres", "labbra"},
+    "za ruke": {"ruke", "hand", "hands", "mains"},
+    "za sunčanje": {"spf", "sun", "solaire", "suncanje"},
+}
+CONCENTRATION = [("edp", re.compile(r"\b(?:edp|eau de parfum)\b")), ("edt", re.compile(r"\b(?:edt|eau de toilette)\b")),
+                 ("edc", re.compile(r"\b(?:edc|eau de cologne)\b")), ("ekstrakt", re.compile(r"\b(?:extrait de parfum|elixir)\b"))]
+VOLUME = re.compile(r"\b(\d{1,4}(?:[.,]\d)?)\s?(ml|g|l|oz)\b")
+CODE = re.compile(r"^([a-z]{1,4})(\d{1,4})([a-z]{0,2})$")      # xc90, q7, s25, x3, a6, glc300
+CODE_AFTER = re.compile(r"^()(\d{1,4})([a-z]{1,3})$")            # 350h, 220d, 300e (not 50ml, 100g)
+FILE_PREFIXES = {"img", "dsc", "pic", "im", "ph", "sl", "bg", "id", "v", "ver", "rev", "ts", "hd", "uhd", "fhd", "sku", "ean",
+                 "web", "mob", "jpg", "png", "cdn", "res", "px", "dpi", "mm", "cm", "kw", "ps", "nm", "kg", "mg", "ml"}
+UNITS = {"ml", "g", "l", "oz", "kg", "mg", "cm", "mm", "x", "px", "w", "k"}
+
+
+def _code(w: str):
+    m = CODE.match(w) or CODE_AFTER.match(w)
+    if not m or (not m.group(1) and m.group(3) in UNITS):
+        return None
+    return m
+NUMBER = re.compile(r"^\d{2,4}$")
+GENERIC = {"the", "and", "za", "i", "sa", "od", "de", "la", "le", "les", "du", "des", "of", "for", "with", "new", "novi",
+           "nova", "novo", "edition", "izdanje", "set", "mini", "travel", "size", "original", "classic", "by", "a", "en",
+           "di", "et", "und", "ml", "g", "oz", "spf", "pa", "plus"}
+LEVELS = ("tacno", "delimicno", "nepoznato", "pogresno")
+LEVEL_LABEL = {"tacno": "potpuno podudaranje u tekstu", "delimicno": "delimično podudaranje u tekstu",
+               "nepoznato": "nepoznato: tekst oko slike ne imenuje proizvod", "pogresno": "pogrešan proizvod po tekstu"}
+LEVEL_RANK = {"tacno": 3, "delimicno": 2, "nepoznato": 1, "pogresno": 0}
+
+
+def fold(s: str) -> str:
+    """lowercase ASCII words; Serbian Cyrillic transliterated: "Крема за лице" -> "krema za lice"."""
+    s = "".join(CYR.get(ch, ch) for ch in (s or "").lower())
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = re.sub(r"['’`]", "", s)
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def words(s: str) -> list[str]:
+    return fold(s).split()
+
+
+def _split_codes(ws: list[str]) -> list[str]:
+    """"glc" "300" stay; "xc90" stays; also join a letter code and its number written apart ("q 7" -> "q7")."""
+    out = []
+    for i, w in enumerate(ws):
+        out.append(w)
+        if i + 1 < len(ws) and re.fullmatch(r"[a-z]{1,2}", w) and re.fullmatch(r"\d{1,3}", ws[i + 1]):
+            out.append(w + ws[i + 1])
+    return out
+
+
+def types_in(ws: set[str]) -> set[str]:
+    return {g for g, vocab in TYPE_GROUPS.items() if ws & vocab}
+
+
+def modifiers_in(ws: set[str]) -> set[str]:
+    return {m for m, vocab in MODIFIERS.items() if ws & vocab}
+
+
+def concentration_in(text: str) -> set[str]:
+    t = " " + fold(text) + " "
+    return {k for k, rx in CONCENTRATION if rx.search(t)}
+
+
+class Identity:
+    """What identifies one product, from its brand and name (and variant/shade when Studio has them). Nothing is
+    added that the product's own data does not say."""
+
+    def __init__(self, product: dict) -> None:
+        self.brand = product.get("brand") or ""
+        name = product.get("name") or ""
+        variant = " ".join(str(product.get(k) or "") for k in ("variant", "shade", "color", "nijansa", "size")).strip()
+        self.brand_words = set(words(self.brand))
+        ws = [w for w in _split_codes(words(name)) if w not in self.brand_words]
+        self.all_words = ws
+        self.types = types_in(set(ws) | set(words(product.get("category") or "")))
+        type_vocab = set().union(*TYPE_GROUPS.values())
+        mod_vocab = set().union(*MODIFIERS.values())
+        self.modifiers = modifiers_in(set(ws))
+        self.concentration = concentration_in(name)
+        self.codes = [w for w in ws if _code(w)]
+        self.numbers = [(ws[i - 1] if i else "", w) for i, w in enumerate(ws) if NUMBER.match(w)
+                        and not (i + 1 < len(ws) and ws[i + 1] in ("ml", "g", "l", "oz"))]
+        self.volume = {f"{m.group(1)}{m.group(2)}" for m in VOLUME.finditer(fold(name))}
+        conc_words = {"edp", "edt", "edc", "eau", "de", "parfum", "toilette", "cologne"} if self.concentration else set()
+        self.distinct = [w for w in ws if w not in GENERIC and w not in type_vocab and w not in mod_vocab and w not in conc_words
+                         and w not in self.codes and not NUMBER.match(w) and (len(w) >= 2) and not w.isdigit()]
+        self.variant_words = [w for w in words(variant) if w not in GENERIC]
+
+    @property
+    def empty(self) -> bool:
+        return not (self.codes or self.distinct or self.types or self.numbers)
+
+    def label(self) -> str:
+        return f"{self.brand} {' '.join(self.all_words)}".strip()
+
+
+def _hay(text: str) -> tuple[set[str], str]:
+    ws = _split_codes(words(text))
+    return set(ws), " " + " ".join(ws) + " "
+
+
+def compare(ident: Identity, text: str) -> tuple[str, list[str], list[str]]:
+    """(level, what matches, what contradicts) for one piece of text (a photo's description and file name, its
+    product card, or a page's title and address)."""
+    ws, joined = _hay(text)
+    squashed = joined.replace(" ", "")
+    if not ws:
+        return "nepoznato", [], []
+    wrong: list[str] = []
+    hits: list[str] = []
+    # model codes of the same family: XC90 vs XC40, Q7 vs Q5, S25 vs S24
+    for code in ident.codes:
+        m = _code(code)
+        found = code in ws or (len(code) >= 3 and code in squashed)
+        if found:
+            hits.append(code)
+            continue
+        # the same family: the same letters before the number (XC, Q, S) or after it (h in 350h)
+        others = sorted({w for w in ws if (n := _code(w)) and n.group(1) == m.group(1) and w != code and n.group(2) != m.group(2)
+                         and (m.group(1) or n.group(3) == m.group(3))})
+        if not others and not any(c in ws or c in squashed for c in ident.codes):
+            # another model of the brand written with other letters (EX30 for an XC90): a code with 2+ digits
+            plain_ws = set(words(text))   # as written, not letters joined to a number by _split_codes
+            others = sorted({w for w in plain_ws if (n := CODE.match(w)) and 2 <= len(n.group(1)) <= 3 and 2 <= len(n.group(2)) <= 3
+                             and n.group(1) not in FILE_PREFIXES and w not in ident.codes and w not in ident.brand_words})
+        if others:
+            wrong.append(f"drugi model ({', '.join(others[:3]).upper()} umesto {code.upper()})")
+    # numbers after a word of the name (a shade, a model number): "rouge dior 999" vs "rouge dior 720"
+    plain = " " + " ".join(w for w in joined.split() if w not in ident.brand_words) + " "
+    for prev, num in ident.numbers:
+        if num in ws:
+            hits.append(num)
+        elif prev and (m_other := re.search(rf" {re.escape(prev)} (\d{{2,4}}) ", plain)):
+            other = m_other.group(1)
+            if other != num:
+                wrong.append(f"drugi broj, nijansa ili model ({prev} {other} umesto {prev} {num})")
+    # product type and what kind of that type
+    their_types = types_in(ws)
+    if ident.types:
+        if ident.types & their_types:
+            hits += sorted(ident.types & their_types)
+        elif their_types:
+            wrong.append(f"druga vrsta proizvoda ({', '.join(sorted(their_types))} umesto {', '.join(sorted(ident.types))})")
+    their_mods = modifiers_in(ws)
+    extra_mods = their_mods - ident.modifiers
+    if extra_mods and (not ident.types or ident.types & their_types):
+        wrong.append(f"drugi proizvod iste vrste ({', '.join(sorted(extra_mods))})")
+    hits += sorted(ident.modifiers & their_mods)
+    conc = concentration_in(text)
+    if ident.concentration and conc:
+        if ident.concentration & conc:
+            hits += sorted(ident.concentration & conc)
+        else:
+            wrong.append(f"druga koncentracija ({', '.join(sorted(conc)).upper()} umesto {', '.join(sorted(ident.concentration)).upper()})")
+    if ident.variant_words:
+        v_hits = [w for w in ident.variant_words if w in ws]
+        hits += v_hits
+    dist_hits = [w for w in ident.distinct if w in ws or (len(w) >= 4 and w in squashed)]
+    hits += dist_hits
+    if wrong:
+        return "pogresno", hits, wrong
+    need_codes = all(c in hits for c in ident.codes)
+    need_type = not ident.types or bool(ident.types & their_types)
+    share = len(dist_hits) / len(ident.distinct) if ident.distinct else 1.0
+    if ident.codes and need_codes:   # the model code names it; trim words (Core, Plus) may be missing
+        enough_words = share >= 0.5 or not ident.distinct
+    else:
+        enough_words = share >= (1.0 if len(ident.distinct) <= 2 else 0.6)
+    anchored = bool(ident.codes and need_codes) or bool(dist_hits) or bool([n for _, n in ident.numbers if n in hits])
+    if ident.codes or ident.distinct or ident.numbers:
+        if need_codes and need_type and enough_words and anchored and all(n in hits for _, n in ident.numbers):
+            return "tacno", hits, []
+    elif ident.types and need_type:   # a product known only by its type ("krema"): the type alone is weak
+        return "delimicno", hits, []
+    if hits and (dist_hits or any(c in hits for c in ident.codes) or any(n in hits for _, n in ident.numbers)):
+        return "delimicno", hits, []
+    return "nepoznato", hits, []
+
+
+def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_page: bool = False) -> dict:
+    """The level of one photo, looking at its own words first (alt, title, file name), then its product card (or the
+    structured data of the product it belongs to), then, on a product's own page only, the page's title and address.
+    On a category, collection or campaign page the page's title says nothing about one photo."""
+    if ident.empty:
+        return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": "proizvod nema naziv po kom se prepoznaje"}
+    lv_own, h_own, w_own = compare(ident, own)
+    lv_card, h_card, w_card = compare(ident, card) if card else ("nepoznato", [], [])
+    if w_own or w_card:
+        wrong = w_own or w_card
+        return {"level": "pogresno", "scope": "fotografija" if w_own else "kartica", "hits": h_own + h_card, "wrong": wrong,
+                "reason": "; ".join(wrong)}
+    best = max((lv_own, "fotografija", h_own), (lv_card, "kartica", h_card), key=lambda x: LEVEL_RANK[x[0]])
+    lv_both, h_both, w_both = compare(ident, own + " " + card)
+    if not w_both and LEVEL_RANK[lv_both] > LEVEL_RANK[best[0]]:
+        best = (lv_both, "fotografija i kartica", h_both)
+    if best[0] in ("tacno", "delimicno"):
+        return {"level": best[0], "scope": best[1], "hits": sorted(set(best[2])), "wrong": [],
+                "reason": f"{LEVEL_LABEL[best[0]]} ({best[1]}: {', '.join(sorted(set(best[2])))[:80]})"}
+    if product_page and page:
+        lv_p, h_p, w_p = compare(ident, page)
+        if w_p:
+            return {"level": "pogresno", "scope": "stranica", "hits": h_p, "wrong": w_p,
+                    "reason": "stranica proizvoda je o drugom proizvodu: " + "; ".join(w_p)}
+        if lv_p == "tacno":
+            return {"level": "delimicno", "scope": "stranica", "hits": h_p, "wrong": [],
+                    "reason": "na stranici ovog proizvoda; sama fotografija ga ne imenuje"}
+    return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": LEVEL_LABEL["nepoznato"]}
+
+
+def variant_key(text: str) -> str:
+    """Words that tell two variants apart (shade numbers, colours, volumes, codes): two photos with different keys are
+    never treated as duplicates."""
+    ws = words(text)
+    keep = [w for w in ws if NUMBER.match(w) or _code(w) or w in COLOR_WORDS] + [f"{a}{b}" for a, b in VOLUME.findall(fold(text))]
+    return " ".join(sorted(set(keep)))
+
+
+COLOR_WORDS = {"crna", "crni", "black", "noir", "nero", "bela", "beli", "white", "blanc", "bianco", "crvena", "crveni", "red",
+               "rouge", "rosso", "plava", "plavi", "blue", "bleu", "zelena", "zeleni", "green", "vert", "siva", "sivi", "grey",
+               "gray", "gris", "roze", "pink", "rose", "nude", "bez", "beige", "braon", "brown", "smeda", "zlatna", "gold",
+               "srebrna", "silver", "ljubicasta", "purple", "violet", "zuta", "yellow", "narandzasta", "orange", "bordo",
+               "burgundy", "coral", "koral", "berry", "plum", "mauve", "taupe", "navy", "teget", "kamel", "camel", "ivory"}

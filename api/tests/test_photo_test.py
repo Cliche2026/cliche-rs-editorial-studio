@@ -31,6 +31,15 @@ def _jpeg(w, h) -> bytes:
     return b.getvalue()
 
 
+def _logo_png() -> bytes:
+    b = io.BytesIO()
+    img = Image.new("RGBA", (1200, 300), (0, 0, 0, 0))
+    from PIL import ImageDraw
+    ImageDraw.Draw(img).rectangle((100, 100, 1100, 200), fill=(20, 40, 90, 255))
+    img.save(b, "PNG")
+    return b.getvalue()
+
+
 PAGES = {
     "/xc90": (200, "text/html", b"""<html><head><title>Volvo XC90 Nordic Core</title>
       <meta property="og:image" content="/media/xc90-nordic-core-front.jpg"></head><body>
@@ -38,6 +47,8 @@ PAGES = {
       <img src="/media/xc90-interior.jpg" alt="XC90 enterijer" width="1600"></body></html>"""),
     "/media/xc90-nordic-core-front.jpg": (200, "image/jpeg", _jpeg(2400, 1350)),
     "/media/xc90-interior.jpg": (200, "image/jpeg", _jpeg(600, 400)),   # says 1600 on the page, is really 600 px
+    "/media/logo-volvo.png": (200, "image/png", _logo_png()),         # a real standalone logo (PR 33: checked, not guessed)
+    "/media/thumb.jpg": (200, "image/jpeg", _jpeg(300, 200)),
     "/q7": (403, "text/html", b"Access Denied"),
 }
 
@@ -116,7 +127,12 @@ def test_photo_test_reports_and_changes_nothing(site, owner_headers):
     assert cand["preview"].startswith("data:image/jpeg;base64,") and cand["page_url"].endswith("/xc90")
     assert cand["name_match"] == "da"   # "xc90 nordic core" in the file name
     reasons = " | ".join(x["reason"] for x in volvo["rejected"])
-    assert "logo" in reasons and "premala na stranici (300 px" in reasons and "premala (600x400)" in reasons
+    assert "samostalni logo" in reasons
+    # PR 33: relevant photos under 800 px are leads with limited resolution, not candidates
+    assert sorted((x["width"], x["height"]) for x in volvo["limited"]) == [(300, 200), (600, 400)]
+    assert all("ograničena rezolucija" in x["reason"] for x in volvo["limited"])
+    assert cand["match"] == "tacno" and cand["found_via"] == "og:image" and cand["image_host"] == "volvocars.test"
+    assert volvo["counts"]["addresses"] == 4 and volvo["counts"]["downloaded"] == 4 and volvo["counts"]["usable"] == 1
     assert volvo["heading"] == "Volvo XC90 Nordic Core za porodicu"
     # rights belong to the candidate's own page, in neutral words: where it was found, not who owns it
     assert cand["rights"]["kind"] == "pretpostavljeni zvanični sajt brenda" and cand["rights"]["page_url"] == cand["page_url"]
@@ -151,12 +167,15 @@ def test_one_test_at_a_time_and_only_articles(site, owner_headers):
 
 
 def test_name_match_is_text_only():
-    p = {"name": "NX 350h"}
-    # the page title is shared by every photo of the page, so it proves nothing about one photo
-    assert photo_test._name_match(p, {"image_url": "https://lexus.test/hero.jpg", "page_title": "Lexus NX 350h"})[0] == "ne"
-    assert photo_test._name_match(p, {"image_url": "https://lexus.test/nx-350h-white.jpg"})[0] == "da"
-    assert photo_test._name_match(p, {"image_url": "https://lexus.test/nx-front.jpg"})[0] == "delimično"
-    assert photo_test._name_match(p, {"image_url": "https://lexus.test/hero.jpg"})[0] == "ne"
+    from app.services import product_match as pm
+    ident = pm.Identity({"brand": "Lexus", "name": "NX 350h"})
+    # the page title is shared by every photo of the page: on a category page it says nothing about one photo
+    assert pm.judge(ident, "hero jpg", "", "Lexus NX 350h", product_page=False)["level"] == "nepoznato"
+    # on the product's own page it is a partial match only, never full
+    assert pm.judge(ident, "hero jpg", "", "Lexus NX 350h", product_page=True)["level"] == "delimicno"
+    assert pm.judge(ident, "nx 350h white jpg")["level"] == "tacno"
+    assert pm.judge(ident, "nx front jpg")["level"] == "delimicno"
+    assert pm.judge(ident, "ux 300h jpg")["level"] == "pogresno"
 
 
 def test_page_candidates_unchanged_by_refactor(monkeypatch):

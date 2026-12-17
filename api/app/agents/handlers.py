@@ -866,7 +866,9 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             c["unusable"] = str(e)[:100]
     for s in slots:   # a product text: its featured photo may only be a photo of its products or of the brand
         if s.get("product_text") and s["slot"] == "featured":
-            per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + [i for i in by_id if i.startswith("p")]))
+            # PR 33: only photos that fill the featured size (seed web_featured) by cropping, never enlarged
+            fits = [i for i in by_id if i.startswith("p") and (by_id[i].get("formats") or {}).get("featured", {}).get("ok", True)]
+            per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + fits))
     for s in slots:
         if s["source"] == "product" and per_slot[s["slot"]] and not any(by_id[i].get("preview") for i in per_slot[s["slot"]]):
             bad = next((by_id[i]["unusable"] for i in per_slot[s["slot"]] if by_id[i].get("unusable")), "")
@@ -891,7 +893,9 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
         return {}
     product_text = any(s["source"] == "product" or s.get("product_text") for s in slots)
     cand_info = [{"id": i, "za_mesta": [s for s, ids in per_slot.items() if i in ids], "izvor": by_id[i].get("publisher"),
-                  "opis": by_id[i].get("alt", ""), "stranica": by_id[i].get("page_title", "")} for i in offered]
+                  "opis": by_id[i].get("alt", ""), "stranica": by_id[i].get("page_title", ""),
+                  # PR 33: what the text around the photo says (a hint only: the look at the photo decides)
+                  **({"provera_teksta": by_id[i]["match"]["reason"]} if by_id[i].get("match") else {})} for i in offered]
     task = {"korak": "izbor_fotografija",
             "uputstvo": ("Pogledaj priložene slike. Za svako mesto izaberi candidate_id fotografije koja zaista prikazuje ono o "
                          "čemu je to mesto (naslov sekcije, opis), u Cliché stilu. Ako nijedna ne odgovara, vrati 'none'. "

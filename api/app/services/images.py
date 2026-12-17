@@ -20,6 +20,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+import tldextract
 from PIL import Image
 
 from ..config import get_settings
@@ -166,9 +167,26 @@ class _PageParser(HTMLParser):
             self._ld += data
 
 
+# Owner 2026-12-17 (PR 33): which site an address belongs to is decided by the Public Suffix List, from the copy
+# bundled with tldextract (never downloaded while Studio runs). "Last two labels" was wrong for co.uk, com.au, co.rs,
+# org.rs...: it made every .co.uk host one site and, through an RSS source, one "media site".
+_PSL = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_psl_private_domains=True)
+
+
 def _site(host: str) -> str:
-    """press.brend.com and www.brend.com are the same site (last two labels)."""
-    return ".".join(_base_host(host).split(".")[-2:])
+    """The registrable domain: press.brend.com and www.brend.com -> brend.com; images.netdirector.co.uk ->
+    netdirector.co.uk; d123.cloudfront.net stays its own site (a hosting platform's subdomains belong to different
+    owners). A name the list does not know (a test or local name) follows the list's default rule: its last two labels.
+    An IP address is its own site."""
+    h = _base_host(host).rstrip(".")
+    if not h or re.fullmatch(r"[\d.]+|\[?[0-9a-f:]+\]?", h):
+        return h
+    r = _PSL(h)
+    if r.suffix and r.domain:
+        return f"{r.domain}.{r.suffix}"
+    if r.suffix:   # the host is itself a public suffix (co.uk)
+        return h
+    return ".".join(h.split(".")[-2:])
 
 
 def press_links(links: list[str], page_url: str, limit: int = FOLLOW_PER_PAGE) -> list[str]:
@@ -288,8 +306,10 @@ def media_hosts() -> set[str]:
         h = _base_host(urlsplit(r["url"]).hostname or "")
         if h:
             hosts.add(h)
-            hosts.add(".".join(h.split(".")[-2:]))
-    return hosts
+            site = _site(h)
+            if site and site != h:
+                hosts.add(site)   # feeds.vogue.com -> vogue.com; never a public suffix such as co.uk
+    return {x for x in hosts if x and _PSL(x).domain}   # a bare suffix never blocks a whole namespace
 
 
 def is_media(url: str, extra: set[str] | None = None) -> bool:
@@ -466,7 +486,10 @@ def license_for(c: dict) -> str:
                 f"Potpis fotografa se objavljuje uz sliku.")
     from .product_sources import KIND_LABEL   # lazy: product_sources imports this module
     where = KIND_LABEL.get(c.get("source_kind") or "", "stranica brenda ili mesta")
-    return (f"Tuđa fotografija — izvor: {where}, {c.get('page_url')}. Fotografija je pronađena na navedenom izvoru. Vlasnik autorskih prava "
+    found = ""
+    if c.get("image_host") and c.get("found_via"):   # PR 33: the page is the source; the photo server is only where the file is
+        found = f" Fajl fotografije: {c['image_host']} (pronađen na stranici kao: {c['found_via']})."
+    return (f"Tuđa fotografija — izvor: {where}, {c.get('page_url')}.{found} Fotografija je pronađena na navedenom izvoru. Vlasnik autorskih prava "
             f"i dozvola za ponovno objavljivanje nisu automatski potvrđeni. Potrebno je proveriti uslove korišćenja. "
             f"Navođenje izvora nije zamena za dozvolu.")
 
