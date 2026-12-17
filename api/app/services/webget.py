@@ -35,6 +35,10 @@ class TooLarge(Exception):
     pass
 
 
+class Refused(Exception):
+    """A redirect target the caller does not allow (robots.txt, request budget): not followed."""
+
+
 @dataclass
 class Page:
     status: int
@@ -43,7 +47,7 @@ class Page:
     url: str          # final URL after redirects
 
 
-def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float) -> tuple[int, str, str, bytes]:
+def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats: dict) -> tuple[int, str, str, bytes]:
     """(status, content-type, location, body). The host is pinned to ip with CURLOPT_RESOLVE (TLS still checks the name)."""
     u = urlsplit(url)
     port = u.port or (443 if u.scheme == "https" else 80)
@@ -59,6 +63,7 @@ def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float) -> tu
             buf = bytearray()
             for chunk in r.iter_content():
                 buf += chunk
+                stats["bytes"] = stats.get("bytes", 0) + len(chunk)   # counted as read, also when the transfer fails later
                 if len(buf) > limit:
                     raise TooLarge("datoteka je prevelika")
             return r.status_code, r.headers.get("content-type", ""), loc, bytes(buf)
@@ -68,7 +73,7 @@ def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float) -> tu
         s.close()
 
 
-def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float) -> tuple[int, str, str, bytes]:
+def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats: dict) -> tuple[int, str, str, bytes]:
     target, host_header, ext = _pinned(url, ip)
     with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as c:
         with c.stream("GET", target, extensions=ext, headers={"User-Agent": FALLBACK_UA, "Accept": accept,
@@ -79,30 +84,38 @@ def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float) -> t
             buf = bytearray()
             for chunk in r.iter_bytes():
                 buf += chunk
+                stats["bytes"] = stats.get("bytes", 0) + len(chunk)
                 if len(buf) > limit:
                     raise TooLarge("datoteka je prevelika")
             return r.status_code, r.headers.get("content-type", ""), loc, bytes(buf)
 
 
-def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_redirects: int = 6) -> Page:
-    """GET a public URL like a browser. Redirects are followed by hand (each target checked). A status >= 400 is
-    returned with an empty body, not raised; UnsafeUrl / TooLarge / connection errors are raised."""
+def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_redirects: int = 6,
+        check_redirect=None, stats: dict | None = None) -> Page:
+    """GET a public URL like a browser. Redirects are followed by hand (each target checked; check_redirect(url) may
+    refuse one with a reason, raising Refused). A status >= 400 is returned with an empty body, not raised;
+    UnsafeUrl / TooLarge / connection errors are raised. stats["bytes"] counts every byte read, failed attempts
+    included; stats["hops"] the redirects followed."""
     timeout = timeout or get_settings().http_timeout / 2
-    for _ in range(max_redirects + 1):
+    stats = stats if stats is not None else {}
+    for hop in range(max_redirects + 1):
+        if hop and check_redirect and (why := check_redirect(url)):
+            raise Refused(why)
         ip = check_public_url(url)
         status = ctype = loc = None
         body = b""
         if curl_requests is not None:
             try:
-                status, ctype, loc, body = _curl_once(url, ip, accept, limit, timeout)
+                status, ctype, loc, body = _curl_once(url, ip, accept, limit, timeout, stats)
             except TooLarge:
                 raise
             except Exception:  # noqa: BLE001 - curl could not connect: one more try with httpx below
                 status = None
         if status is None:
-            status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout)
+            status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout, stats)
         if 300 <= status < 400 and loc:
             url = urljoin(url, loc)
+            stats["hops"] = stats.get("hops", 0) + 1
             continue
         return Page(status, ctype or "", body, url)
     raise UnsafeUrl("previše preusmeravanja")

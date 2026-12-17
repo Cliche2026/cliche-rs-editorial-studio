@@ -106,9 +106,10 @@ def test_ipv4_is_preferred(monkeypatch):
 
 
 def test_owner_sees_why_a_product_photo_is_missing(monkeypatch):
-    def refused(url, *, exclude_hosts=None, limit=5):
-        return [], ["www.bmw.rs je vratio 403 (sajt odbija automatsko preuzimanje)"]
-    monkeypatch.setattr(images, "product_candidates", refused)
-    slots = [{"slot": "1", "source": "product", "page": "https://www.bmw.rs/x3", "want": "BMW X3"}]
+    def refused(url, accept, limit, timeout=None, **k):
+        raise images.ImageRejected("www.bmw.rs je vratio 403 (sajt odbija automatsko preuzimanje)")
+    monkeypatch.setattr(images, "_get", refused)
+    slots = [{"slot": "1", "source": "product", "page": "https://www.bmw.rs/x3", "want": "BMW X3",
+              "product": {"brand": "BMW", "name": "X3", "url": "https://www.bmw.rs/x3", "link_ok": True}}]
     by_id, per_slot = h._collect(slots, {}, {"extra": {}, "sources": []}, True, problems := [])
     assert per_slot == {"1": []} and "403" in slots[0]["why"] and problems

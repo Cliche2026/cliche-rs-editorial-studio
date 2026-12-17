@@ -83,7 +83,7 @@ def _article(base: str) -> str:
     a = db.one("insert into articles(kind, title, state) values ('article', 'Porodični auto', 'awaiting_approval') returning id")
     extra = {"products": [
         {"brand": "Volvo", "name": "XC90 Nordic Core", "url": base + "/xc90", "link_ok": True},
-        {"brand": "Audi", "name": "Q7", "url": base + "/q7", "link_ok": True},
+        {"brand": "Audi", "name": "Q7", "url": base.replace("volvocars", "audi") + "/q7", "link_ok": True},
         {"brand": "Lexus", "name": "NX 350h", "link_ok": False},
     ]}
     vid = db.val("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title,
@@ -117,11 +117,14 @@ def test_photo_test_reports_and_changes_nothing(site, owner_headers):
     assert cand["name_match"] == "da"   # "xc90 nordic core" in the file name
     reasons = " | ".join(x["reason"] for x in volvo["rejected"])
     assert "logo" in reasons and "premala na stranici (300 px" in reasons and "premala (600x400)" in reasons
-    assert volvo["heading"] == "Volvo XC90 Nordic Core za porodicu" and volvo["rights"]["kind"] == "brend"
+    assert volvo["heading"] == "Volvo XC90 Nordic Core za porodicu"
+    # rights belong to the candidate's own page, in neutral words: where it was found, not who owns it
+    assert cand["rights"]["kind"] == "pretpostavljeni zvanični sajt brenda" and cand["rights"]["page_url"] == cand["page_url"]
+    assert "nisu automatski potvrđeni" in cand["rights"]["note"] and "pripada" not in cand["rights"]["note"]
     assert "403" in audi["reason"] and audi["pages"][0]["ok"] is False
-    assert "nije radio" in lexus["reason"] and not lexus["pages"]
+    assert "nijednu adresu sajta ovog brenda" in lexus["reason"] and lexus["pages"][0]["role"] == "rezervna pretraga"
     assert lexus["heading"] == "Lexus NX za grad" and "placement_note" not in lexus
-    assert rep["package"]["product_slots"] == 2 and rep["package"]["empty_product_slots"] == 2
+    assert rep["package"]["product_slots"] == 3 and rep["package"]["empty_product_slots"] == 3
 
     # the last test can be opened again without running it
     again = c.get(f"/api/articles/{aid}/photo-test", headers=owner_headers).json()
@@ -166,13 +169,13 @@ def test_limits_time_and_bytes(site, owner_headers, monkeypatch):
     aid = _article(site)
     monkeypatch.setattr(photo_test, "DEADLINE", -1)
     rep = c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers).json()
-    assert all(not p["pages"] for p in rep["products"] if p.get("url"))
-    assert all("vremensko ograničenje" in p["reason"] for p in rep["products"] if p.get("url"))
+    assert all(not p["candidates"] and "ograničenje" in p["reason"] for p in rep["products"] if p.get("url"))
     monkeypatch.setattr(photo_test, "DEADLINE", 120)
-    monkeypatch.setattr(photo_test, "MAX_TEST_BYTES", 1)   # the page counts; its photos are then skipped
+    monkeypatch.setattr(photo_test, "MAX_TEST_BYTES", 2_000)   # the page fits; its photos are then skipped
     rep = c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers).json()
     volvo = rep["products"][0]
-    assert not volvo["candidates"] and any("MB" in r["reason"] for r in volvo["rejected"])
+    assert volvo["pages"][0]["ok"] is True and not volvo["candidates"]
+    assert any("MB preuzetih podataka" in r["reason"] for r in volvo["rejected"]) and rep["downloaded_mb"] <= 0.002
 
 
 def test_one_test_on_the_whole_server_and_ids(site, owner_headers):

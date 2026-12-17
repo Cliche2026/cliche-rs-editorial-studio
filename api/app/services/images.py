@@ -54,12 +54,15 @@ class ImageRejected(Exception):
     pass
 
 
-def _get(url: str, accept: str, limit: int, timeout: float | None = None) -> tuple[bytes, str, str]:
+def _get(url: str, accept: str, limit: int, timeout: float | None = None, *, check_redirect=None,
+         stats: dict | None = None) -> tuple[bytes, str, str]:
     """Public-internet GET like a browser (services/webget), with a size limit. Returns (body, content-type, final url)."""
     try:
-        page = webget.get(url, accept, limit, timeout=timeout)
+        page = webget.get(url, accept, limit, timeout=timeout, check_redirect=check_redirect, stats=stats)
     except webget.TooLarge as e:
         raise ImageRejected("datoteka je prevelika") from e
+    except webget.Refused as e:
+        raise ImageRejected(f"preusmerenje nije praćeno: {e}") from e
     except UnsafeUrl:
         raise
     except Exception as e:  # noqa: BLE001 - connection errors: short, readable for the owner
@@ -461,8 +464,11 @@ def license_for(c: dict) -> str:
     if c.get("stock") == "pexels":
         return (f"Pexels licenca (besplatno, i za komercijalnu upotrebu), {c.get('page_url')}. "
                 f"Potpis fotografa se objavljuje uz sliku.")
-    return (f"Tuđa fotografija — zvanična stranica brenda/mesta {c.get('page_url')}. "
-            f"Objavljuje se samo sa potpisom izvora; vlasnik proverava pre odobravanja.")
+    from .product_sources import KIND_LABEL   # lazy: product_sources imports this module
+    where = KIND_LABEL.get(c.get("source_kind") or "", "stranica brenda ili mesta")
+    return (f"Tuđa fotografija — izvor: {where}, {c.get('page_url')}. Fotografija je pronađena na navedenom izvoru. Vlasnik autorskih prava "
+            f"i dozvola za ponovno objavljivanje nisu automatski potvrđeni. Potrebno je proveriti uslove korišćenja. "
+            f"Navođenje izvora nije zamena za dozvolu.")
 
 
 # ------------------------------------------------------------------ AI photos: Cliché house style (owner 2026-12-14)
@@ -514,6 +520,14 @@ def _norm(s: str) -> str:
     return re.sub(r"[^\w]+", " ", (s or "").lower()).strip()
 
 
+def _fold(s: str) -> str:
+    """lowercase ASCII words, markdown links reduced to their text: for finding a product's name in a paragraph."""
+    import unicodedata
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s or "")
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", " ", re.sub(r"['’`]", "", s)).strip()
+
+
 def compose(body_md: str, inline: list[dict]) -> list[dict]:
     """Split the body into parts [{"md": …}, {"asset": …}, …]. An image goes at the END of the section whose
     heading it names (as in the older cliche.rs pieces: the photo closes the section it illustrates). Images with
@@ -533,8 +547,35 @@ def compose(body_md: str, inline: list[dict]) -> list[dict]:
 
     unplaced = []
     used: set[int] = set()
+    # paragraphs (a run of text lines, a whole list counts as one) for photos placed after the paragraph that names a
+    # product: placement "¶ <words>" (owner 2026-12-17: products are often named in a paragraph or list, not a heading)
+    blocks: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() and not re.match(r"^#{1,6}\s", lines[i].strip()):
+            j = i
+            while j + 1 < len(lines) and lines[j + 1].strip() and not re.match(r"^#{1,6}\s", lines[j + 1].strip()):
+                j += 1
+            while j + 2 < len(lines) and not lines[j + 1].strip() and re.match(r"^\s*(?:[-*+]|\d+[.)])\s", lines[j + 2]) \
+                    and re.match(r"^\s*(?:[-*+]|\d+[.)])\s", lines[j]):   # a loose list stays one block
+                j += 2
+                while j + 1 < len(lines) and lines[j + 1].strip() and not re.match(r"^#{1,6}\s", lines[j + 1].strip()):
+                    j += 1
+            blocks.append((i, j, " " + _fold("\n".join(lines[i:j + 1])) + " "))
+            i = j + 1
+        else:
+            i += 1
     for a in inline:
-        key = _norm(a.get("placement") or "")
+        pl = a.get("placement") or ""
+        if pl.startswith("¶"):
+            needle = " " + _fold(pl[1:]) + " "
+            hit = next((b for b in blocks if needle.strip() and needle in b[2]), None)
+            if hit:
+                at.setdefault(hit[1] + 1, []).append(a)
+            else:
+                unplaced.append(a)
+            continue
+        key = _norm(pl)
         hit = next((n for n, (_, _, t) in enumerate(heads) if key and t == key and n not in used), None)
         if hit is None:
             hit = next((n for n, (_, _, t) in enumerate(heads) if key and (key in t or t in key) and t and n not in used), None)
