@@ -759,6 +759,11 @@ def _product_pages(v: dict) -> list[str]:
 MAX_PRODUCT_IMAGES = 6
 
 
+def _is_product_text(v: dict) -> bool:
+    """A text about concrete products (Milica listed them): decided from the text alone, never from the search settings."""
+    return any(isinstance(p, dict) and (p.get("name") or p.get("brand")) for p in ((v.get("extra") or {}).get("products") or []))
+
+
 def _product_slots(v: dict, headings: list[str], limit: int = MAX_PRODUCT_IMAGES) -> list[dict]:
     """Owner 2026-12-15 („5 maskara … pokažeš slike“): in a product text each product gets a photo of that product.
     Owner 2026-12-17: the place does not depend on headings. In order: the heading that names the product, the first
@@ -797,13 +802,19 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
     candidate ids per slot). Each image candidate gets a small preview for the Designer to look at."""
     by_id: dict[str, dict] = {}
     per_slot: dict[str, list[str]] = {s["slot"]: [] for s in slots}
+    product_text = any(s["source"] == "product" for s in slots)
     if not research:
+        for s in slots:   # owner 2026-12-17: without the search a product still never gets a stand-in
+            if s["source"] == "product" or s.get("product_text"):
+                s["why"] = "pretraga fotografija je isključena (podešavanje ili probni režim)"
         return by_id, per_slot
     brand: list[dict] = []
     # product pages from the text (checked when it was written) carry the brand's own product photos: read them first
     pages = list(dict.fromkeys(_product_pages(v)[:2] + [u for u in (o.get("brand_pages") or []) if isinstance(u, str)]))
     media = product_sources.media_hosts_for(v)
-    if any(s["source"] in ("brand", "instagram") for s in slots) and pages:
+    net = product_sources.production_budget()   # every request of the product search, robots and sitemaps included
+    # a product text takes its photos only through the product search (classified, checked sources): no general brand pages
+    if not product_text and any(s["source"] in ("brand", "instagram") for s in slots) and pages:
         brand, bp = images.gather_candidates(pages, exclude_hosts=media)
         problems += bp
         for c in brand:
@@ -817,11 +828,12 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         if s["source"] == "brand":
             ids = [c["id"] for c in brand if c["kind"] == "image"]
         if s["source"] == "product":   # that product's own pages: Milica's link, then official fallbacks (owner 17.12.)
-            found, attempts = product_sources.search(s.get("product") or {}, v, media, product_sources.production_reader(media))
+            found, attempts, bad = product_sources.search(s.get("product") or {}, v, media, net, product_sources.production_prepare)
             s["attempts"] = attempts
-            failed = [f"{a['role']}: {a.get('result', '')}" for a in attempts if not a.get("ok")]
+            failed = [f"{a['role']}: {a.get('result', '')}" for a in attempts if a.get("ok") is False]
             problems += [f"{s.get('want', '')} — {x}"[:200] for x in failed[:3]]
-            s["why"] = "" if found else ("; ".join(failed[:2]) or "na stranicama nema dovoljno velikih fotografija")
+            s["why"] = "" if found else ("; ".join(failed[:2]) or (f"nijedna pronađena fotografija nije upotrebljiva ({bad[0]['reason']})"
+                                                                   if bad else "na stranicama nema dovoljno velikih fotografija"))
             for i, c in enumerate(found):
                 c["id"] = f"p{s['slot']}{i + 1}"
                 by_id[c["id"]] = c
@@ -877,6 +889,7 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
     offered = sorted({i for ids in per_slot.values() for i in ids if by_id[i]["kind"] == "image"})
     if not offered:
         return {}
+    product_text = any(s["source"] == "product" or s.get("product_text") for s in slots)
     cand_info = [{"id": i, "za_mesta": [s for s, ids in per_slot.items() if i in ids], "izvor": by_id[i].get("publisher"),
                   "opis": by_id[i].get("alt", ""), "stranica": by_id[i].get("page_title", "")} for i in offered]
     task = {"korak": "izbor_fotografija",
@@ -886,7 +899,9 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
                          "proizvode na belom bez atmosfere za naslovnu, mutne ili male slike. Prednost imaju kampanjske i "
                          "editorijalne fotografije sa atmosferom i dobrim svetlom. Naslovna se seče na skoro kvadratni "
                          "isečak sa sredine: glavni motiv mora biti u sredini. Ako nijedna nije dovoljno dobra, 'none' je "
-                         "bolji izbor od slabe slike: tada sliku pravi AI u Cliché stilu. Za mesto proizvoda (kandidati p…) izaberi "
+                         "bolji izbor od slabe slike: " + ("tada mesto ostaje prazno i vlasnica dodaje fotografiju (tekst je o "
+                         "stvarnim proizvodima: AI i besplatne fotografije se ne koriste). " if product_text else
+                         "tada sliku pravi AI u Cliché stilu. ") + "Za mesto proizvoda (kandidati p…) izaberi "
                          "sliku na kojoj je baš taj proizvod, oštru i veliku; čist kadar proizvoda tu je dobar izbor. Za svaki izbor upiši "
                          "identity: 'tacan' samo kada si sigurna da je na slici baš taj proizvod, model i varijanta (ili baš "
                          "to mesto), 'slican' kada je to isti brend ali drugi model ili varijanta, 'nesigurno' kada ne možeš "
@@ -961,7 +976,8 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
            "visual_brief": v["visual_brief"], "body_md": v["body_md"][:6000], "kind": a["kind"],
            "headings": [m.group(2).strip() for m in re.finditer(r"^(#{2,4})\s+(.*)$", v["body_md"] or "", re.M)]}
     level = budget.status()["level"]
-    ai_allowed = _ai_ok(level)
+    product_text = a["kind"] == "article" and _is_product_text(v)
+    ai_allowed = _ai_ok(level) and not product_text   # a real product is never drawn by AI (owner 2026-12-17)
     research = a["kind"] == "article" and _research_enabled()
     res = run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level,
                                       # owner 2026-12-14: 3–4 photos per text (featured + body images)
@@ -979,8 +995,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     base_prompt = fp.get("image_prompt") or o.get("image_prompt") or ""
     slots: list[dict] = []
     if a["kind"] == "article":
-        product = _product_slots(v, art["headings"]) if research else []
-        product_text = bool(product)   # owner 2026-12-17: a text about concrete products, whatever its category
+        # owner 2026-12-17: a text about concrete products, whatever its category and whether the search runs or not
+        product = _product_slots(v, art["headings"])
+        product_text = bool(product)
         if fp.get("source") in ("brand", "stock") or product_text:
             slots.append({"slot": "featured", "source": "brand" if product_text else fp["source"],
                           "stock_query": fp.get("stock_query"), "no_stock": product_text, "product_text": product_text,
@@ -998,7 +1015,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     picks = _pick(slots, by_id, per_slot, art, trigger=trigger, user_id=user_id, execution_id=execution_id, problems=problems)
 
     photo, photo_origin, photo_source = None, None, None
-    product_text = a["kind"] == "article" and any(x["source"] == "product" for x in slots)
+    product_text = a["kind"] == "article" and _is_product_text(v)
     if a["kind"] == "article":
         if "featured" in picks:
             c = by_id[picks["featured"]]
@@ -1008,8 +1025,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             except Exception as e:  # noqa: BLE001
                 problems.append(f"naslovna: {c.get('host')}: {str(e)[:100]}")
         if photo is None and product_text:   # a real product never gets an AI or stock stand-in (owner 2026-12-17)
-            notes.append("Naslovna: nije nađena potvrđena fotografija proizvoda ili brenda; AI i besplatne fotografije se "
-                         "za tekstove o proizvodima ne koriste. Dodaj fotografiju pre odobravanja.")
+            fwhy = next((x.get("why") for x in slots if x["slot"] == "featured" and x.get("why")), "")
+            notes.append("Naslovna: nije nađena potvrđena fotografija proizvoda ili brenda" + (f" ({fwhy})" if fwhy else "")
+                         + "; AI i besplatne fotografije se za tekstove o proizvodima ne koriste. Dodaj fotografiju pre odobravanja.")
         elif photo is None and ai_allowed:   # no photo found or none planned: the Designer makes it (owner 14.12.)
             prompt = base_prompt or f"Editorial magazine photograph for the article: {v['headline']}"
             photo, photo_origin = _ai_image(prompt, res.run_id, FEATURED_SIZE, _ai_quality("featured", level),

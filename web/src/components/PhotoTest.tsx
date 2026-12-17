@@ -36,7 +36,7 @@ function Product({ p }: { p: any }) {
             className={g.ok === true ? "text-[var(--color-ok)]" : g.ok === false ? "text-[var(--color-err)]" : "text-[var(--color-muted)]"}>
             {g.ok === true ? "✓" : g.ok === false ? "✗" : "–"}</span>
           <span className="min-w-0">
-            <span className="text-xs text-[var(--color-muted)]">{g.role === "Miličin link za proizvod" ? "Glavni izvor" : "Rezervni izvor"}: {g.role}</span>
+            <span className="text-xs text-[var(--color-muted)]">{g.role === "Miličin link za proizvod" ? "Glavni izvor: " + g.role : g.role === "stari članak" ? "Napomena (stari članak)" : "Rezervni izvor: " + g.role}</span>
             {g.kind && <span className="badge ml-1">{g.kind}</span>}<br />
             {g.url && <a href={g.url} target="_blank" rel="noreferrer noopener" className="underline break-all">{host(g.url)}</a>}
             <span className="text-[var(--color-muted)]">{g.url ? " — " : ""}{g.result}</span></span></li>)}</ol></div>}
@@ -52,10 +52,12 @@ function Product({ p }: { p: any }) {
             <div><a href={c.page_url} target="_blank" rel="noreferrer noopener" className="underline">izvorna stranica</a> · <a href={c.image_url} target="_blank" rel="noreferrer noopener" className="underline">fotografija</a></div>
           </div></div>))}</div>}
 
-      {p.rights && <div className="mt-3 text-xs rounded-lg bg-[var(--color-ivory)] border border-[var(--color-line)] p-2">
-        <b>Prava korišćenja ({p.rights.kind}):</b> {p.rights.note}
-        {p.rights.page_says?.length > 0 ? <div className="mt-1">Stranica navodi: {p.rights.page_says.join(" · ")}</div>
-          : <div className="mt-1 text-[var(--color-muted)]">Stranica ne navodi licencu: potrebna je dodatna provera.</div>}</div>}
+      {ok && <div className="mt-3 text-xs rounded-lg bg-[var(--color-ivory)] border border-[var(--color-line)] p-2">
+        <b>Prava korišćenja:</b> {p.candidates[0]?.rights?.note || "Vlasnik autorskih prava i dozvola nisu automatski potvrđeni."}
+        {p.candidates.map((c: any) => c.rights).filter((r: any, i: number, all: any[]) => r && all.findIndex((x: any) => x?.page_url === r.page_url) === i)
+          .map((r: any, i: number) => <div key={i} className="mt-1">
+            <span className="text-[var(--color-muted)]">{host(r.page_url)} ({r.kind}):</span>{" "}
+            {r.page_says?.length > 0 ? <>stranica navodi {r.page_says.join(" · ")}</> : <>stranica ne navodi licencu</>}</div>)}</div>}
 
       {p.rejected?.length > 0 && <details className="mt-3 text-xs"><summary className="cursor-pointer text-[var(--color-muted)]">Odbačene fotografije ({p.rejected.length})</summary>
         <ul className="mt-1 space-y-1">{p.rejected.map((r: any, i: number) => <li key={i}>
@@ -90,7 +92,7 @@ export function PhotoTestReport({ r }: { r: any }) {
       <div className="text-xs rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2">
         Svi pronađeni kandidati su <b>nepotvrđeni</b>: test ne plaća AI pregled slika, pa ne može da potvrdi da je na slici baš taj model ili varijanta.
         Oznaka „naziv se poklapa“ znači samo da se naziv proizvoda vidi u opisu, nazivu fajla ili naslovu stranice.
-        Zvaničan izvor ne znači da su prava korišćenja potvrđena. U produkciji Nina uzima samo fotografiju za koju je sigurna da je baš taj model,
+        Vrsta sajta pokazuje gde je fotografija nađena, a ne ko je njen vlasnik. U produkciji Nina uzima samo fotografiju za koju je sigurna da je baš taj model,
         a za tekstove o proizvodima nikad ne stavlja AI ni Pixabay zamenu.</div>
       <div className="space-y-3">{r.products.map((p: any, i: number) => <Product key={i} p={p} />)}</div>
       <ul className="text-xs text-[var(--color-muted)] list-disc ml-5">{r.rules.map((x: string) => <li key={x}>{x}</li>)}</ul>

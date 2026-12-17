@@ -31,6 +31,7 @@ def _page(title: str, img: str, extra: str = "") -> bytes:
 
 
 SITES: dict[str, dict[str, tuple[int, str, bytes]]] = {}
+html_ = lambda b: (200, "text/html", b)  # noqa: E731
 SEEN: list[str] = []
 
 
@@ -42,6 +43,9 @@ class _H(http.server.BaseHTTPRequestHandler):
         status, ctype, body = site.get(self.path) or (
             (200, "image/jpeg", JPG) if self.path.endswith(".jpg") and host in SITES else (404, "text/html", b""))
         self.send_response(status)
+        if status in (301, 302):
+            self.send_header("Location", body.decode())
+            body = b""
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -58,7 +62,7 @@ def web(monkeypatch):
     port = srv.server_address[1]
     monkeypatch.setattr(webget, "check_public_url", lambda url: "127.0.0.1")   # every *.test name -> this machine
     u = lambda host, path="": f"http://{host}:{port}{path}"  # noqa: E731
-    html = lambda b: (200, "text/html", b)  # noqa: E731
+    html = html_
     SITES.clear()
     SEEN.clear()
     SITES.update({
@@ -111,13 +115,13 @@ Mercedes-Benz GLC 220 d 4MATIC je izbor za grad, a Lexus NX 350h FWD za tihe hib
 Noćenje? Hotel Moskva u centru Beograda. Za proveru, pročitajte i test Toyota RAV4."""
 
 
-def _article(u, products, body=None, sources=None, link_check=None) -> tuple[str, dict]:
+def _article(u, products, body=None, sources=None, link_check=None, run_id=None) -> tuple[str, dict]:
     a = db.one("insert into articles(kind, title, state) values ('article', 'Zimski put', 'awaiting_approval') returning id")
     extra = {"products": products, "link_check": link_check or []}
     body = body or BODY.format(xc90=u("volvocars.test", "/rs/xc90"))
     vid = db.val("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title,
-                    meta_description, sources, extra) values (%s, 0, 'agent', 'Zimski put', %s, %s, 'SEO', 'Meta', %s, %s)
-                    returning id""", [a["id"], body, "zima-" + str(a["id"])[:8], Jsonb(sources or []), Jsonb(extra)])
+                    meta_description, sources, extra, run_id) values (%s, 0, 'agent', 'Zimski put', %s, %s, 'SEO', 'Meta', %s, %s, %s)
+                    returning id""", [a["id"], body, "zima-" + str(a["id"])[:8], Jsonb(sources or []), Jsonb(extra), run_id])
     db.exec("update articles set current_version_id = %s where id = %s", [vid, a["id"]])
     return str(a["id"]), db.one("select * from article_versions where id = %s", [vid])
 
@@ -153,15 +157,29 @@ SOURCES = lambda u: [{"url": u("volvocars.test", "/rs/xc90"), "title": "Volvo XC
     ("https://shop.mango.com/rs/zene/kaput", "Mango", "brend"),
     ("https://www.samsung.com/rs/smartphones/galaxy-s25-ultra/", "Samsung", "brend"),
     ("https://www.hotelmoskva.rs/sobe", "Hotel Moskva", "brend"),
-    ("https://www.dm.rs/loreal-telescopic-p123", "L'Oréal Paris", "prodavac"),
-    ("https://www.bmwblog.com/x3-review", "BMW", "prodavac"),      # not BMW's site (and not on the media list)
-    ("https://www.audible.com/x", "Audi", "prodavac"),             # "audi" inside another word is not Audi
-    ("https://www.hotels.com/moskva", "Hotel Moskva", "prodavac"),   # "hotel" alone names no brand
+    ("https://www.dm.rs/loreal-telescopic-p3600523", "L'Oréal Paris", "prodavac"),
+    # not the brand's site and not a shop: an unknown, unconfirmed source (owner's review 2026-12-17: a blog about BMW
+    # is neither BMW nor a shop; it used to be called a "shop")
+    ("https://www.bmwblog.com/x3-review", "BMW", "nepoznat"),
+    ("https://www.audible.com/x", "Audi", "nepoznat"),             # "audi" inside another word is not Audi
+    ("https://www.hotels.com/moskva", "Hotel Moskva", "nepoznat"),   # "hotel" alone names no brand
+    ("https://www.carsguide.example/volvo-xc90", "Volvo", "nepoznat"),
     ("https://www.vogue.com/article/x", "Zara", "medij"),
     ("https://www.blic.rs/auto/volvo", "Volvo", "medij"),
 ])
 def test_classify_official_sites_for_every_category(url, brand, kind):
-    assert ps.classify(url, [brand], images.MEDIA_HOSTS) == kind
+    assert ps.classify(url, brand, images.MEDIA_HOSTS) == kind
+
+
+def test_classify_is_for_this_products_brand_and_needs_evidence_for_shops():
+    # a Volvo page is not a source for the BMW in the same text
+    assert ps.classify("https://www.volvocars.com/rs/xc90", "BMW", set(), other_brands=["Volvo", "BMW"]) == "drugi_brend"
+    # an unknown site becomes a shop only with evidence on the page (a product with an offer)
+    page = '<script type="application/ld+json">{"@type":"Product","name":"X","offers":{"price":"10"}}</script>'
+    assert ps.classify("https://www.example-shop.rs/maskara-telescopic", "L'Oréal Paris", set()) == "nepoznat"
+    assert ps.classify("https://www.example-shop.rs/maskara-telescopic", "L'Oréal Paris", set(), page=page) == "prodavac"
+    # a name match is only a presumption, and it says so
+    assert ps.KIND_LABEL["brend"].startswith("pretpostavljeni")
 
 
 def test_cited_brand_sites_are_no_longer_media_but_cited_portals_are():
@@ -192,7 +210,7 @@ def test_photo_test_finds_every_category_and_blocks_media(web, monkeypatch):
     ]
     monkeypatch.setattr(photo_test, "MAX_PRODUCTS", 12)
     aid, v = _article(u, prods, sources=SOURCES(u),
-                      link_check=[f"Proizvod „BMW X3 20 xDrive“ nema ispravan link: stranica ne postoji (404)"])
+                      link_check=["Proizvod „BMW X3 20 xDrive“ nema ispravan link: stranica ne postoji (404)"])
     rep = photo_test.run(aid)
     by = {p["product"]: p for p in rep["products"]}
     found = {k for k, p in by.items() if p["candidates"]}
@@ -206,7 +224,7 @@ def test_photo_test_finds_every_category_and_blocks_media(web, monkeypatch):
     assert by["BMW X3 20 xDrive"]["candidates"][0]["page_url"].endswith("/rs/x3/")
     assert not any("x3-staro" in s for s in SEEN)   # a page that is gone (404) is not opened again
     assert by["Lexus NX 350h FWD"]["candidates"][0]["page_url"].endswith("/nx-350h/")
-    assert by["Volvo XC90 Nordic Core"]["candidates"][0]["source_kind"] == "zvanični sajt brenda"
+    assert by["Volvo XC90 Nordic Core"]["candidates"][0]["source_kind"] == "pretpostavljeni zvanični sajt brenda"
     # the independent portal stays blocked and is never requested
     rav = by["Toyota RAV4"]
     assert not rav["candidates"] and rav["pages"][0]["kind"].startswith("medijski") and not any("automagazin" in s for s in SEEN)
@@ -249,7 +267,7 @@ def test_product_text_uses_only_product_photos(web, monkeypatch):
     inline = [r for r in rows if r["format"] == "web_inline"]
     assert feat["third_party"] and feat["origin"] != "ai_generated" and not ai
     assert len(inline) >= 3 and all(r["origin"] == "source_image" for r in inline)
-    assert all("Zvaničan izvor ne znači da su prava korišćenja potvrđena" in r["license"] for r in inline)
+    assert all("nisu automatski potvrđeni" in r["license"] and "pripada" not in r["license"] for r in inline)
     assert any(r["placement"].startswith("¶") for r in inline)
 
 
@@ -269,3 +287,177 @@ def test_unsure_identity_is_not_used(web, monkeypatch):
     h.design(aid, move_state=False)
     assert db.val("select count(*) from visual_assets where article_id = %s and active and third_party", [aid]) == 0
     assert "drugi model ili varijanta" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+
+
+# ------------------------------------------------------------------ owner's review 2026-12-17 (round 2)
+def test_photo_addresses_that_fail_do_not_stop_the_search(web, monkeypatch):
+    """A page names photos that can't be downloaded or are too small: the search goes on to the brand's sitemap."""
+    u = web
+    small = _jpeg(500, 300)
+    SITES["volvocars.test"].update({
+        "/rs/ex30": html_(_page("Volvo EX30", "/m/ex30-broken.jpg", "<img src='/m/ex30-small.jpg' width='1600'>")),
+        "/m/ex30-broken.jpg": (404, "text/html", b""),
+        "/m/ex30-small.jpg": (200, "image/jpeg", small),
+        "/sitemap.xml": (200, "application/xml", f"<urlset><url><loc>{u('volvocars.test', '/rs/modeli/ex30/')}</loc></url></urlset>".encode()),
+        "/rs/modeli/ex30/": html_(_page("Volvo EX30 Ultra", "/m/ex30-ultra.jpg")),
+    })
+    aid, v = _article(u, [{"brand": "Volvo", "name": "EX30", "url": u("volvocars.test", "/rs/ex30"), "link_ok": True}],
+                      body="Volvo EX30 je mali električni SUV.")
+    rep = photo_test.run(aid)
+    p = rep["products"][0]
+    assert [c["page_url"].endswith("/rs/modeli/ex30/") for c in p["candidates"]] == [True]
+    reasons = " | ".join(r["reason"] for r in p["rejected"])
+    assert "404" in reasons and "premala (500x300)" in reasons
+    assert p["pages"][0]["ok"] is True and "nema upotrebljive fotografije" in p["pages"][0]["result"]
+
+
+def test_more_official_pages_when_photos_do_not_name_the_product(web):
+    """Usable photos without any sign of the model: the fallbacks are read too; each candidate keeps its own page,
+    kind and rights."""
+    u = web
+    SITES["samsung.test"] = {
+        "/rs/ponuda/": html_(b"<html><head><title>Ponuda</title><meta name='copyright' content='Samsung Electronics'>"
+                             b"<meta property='og:image' content='/m/hero-1.jpg'></head><body><img src='/m/hero-2.jpg' width='1600'></body></html>"),
+        "/robots.txt": (200, "text/plain", f"Sitemap: {u('samsung.test', '/sm.xml')}\n".encode()),
+        "/sm.xml": (200, "application/xml", f"<urlset><url><loc>{u('samsung.test', '/rs/galaxy-z-flip7/')}</loc></url></urlset>".encode()),
+        "/rs/galaxy-z-flip7/": html_(b'<html><head><title>Galaxy Z Flip7</title><script type="application/ld+json">'
+                                     b'{"@type":"ImageObject","contentUrl":"/m/flip7.jpg","license":"https://samsung.test/uslovi"}</script></head></html>'),
+    }
+    aid, v = _article(u, [{"brand": "Samsung", "name": "Galaxy Z Flip7", "url": u("samsung.test", "/rs/ponuda/"), "link_ok": True}],
+                      body="Samsung Galaxy Z Flip7 staje u džep.")
+    p = photo_test.run(aid)["products"][0]
+    pages = {c["page_url"] for c in p["candidates"]}
+    assert pages == {u("samsung.test", "/rs/ponuda/"), u("samsung.test", "/rs/galaxy-z-flip7/")}
+    by_page = {c["page_url"]: c["rights"] for c in p["candidates"]}
+    assert any("Samsung Electronics" in x for x in by_page[u("samsung.test", "/rs/ponuda/")]["page_says"])
+    assert any("license" in x for x in by_page[u("samsung.test", "/rs/galaxy-z-flip7/")]["page_says"])
+    assert all(r["note"].startswith("Fotografija je pronađena na navedenom izvoru") for r in by_page.values())
+
+
+def test_unknown_site_is_not_a_photo_source(web):
+    u = web
+    SITES["autoportal.test"] = {"/volvo-xc60": html_(_page("Volvo XC60", "/m/xc60.jpg"))}
+    aid, v = _article(u, [{"brand": "Volvo", "name": "XC60", "url": u("autoportal.test", "/volvo-xc60"), "link_ok": True}],
+                      body="Volvo XC60 za porodicu.")
+    p = photo_test.run(aid)["products"][0]
+    assert not p["candidates"] and p["pages"][0]["kind"] == "nepoznat, nepotvrđen izvor"
+    assert "fotografije se ne uzimaju automatski" in p["pages"][0]["result"]
+    assert not any("xc60.jpg" in x for x in SEEN)   # its photos are not even downloaded
+
+
+def test_redirect_to_another_site_is_checked_at_the_final_address(web):
+    u = web
+    SITES["mercedes-benz.test"]["/rs/eqa"] = (302, "text/html", u("autoportal.test", "/eqa").encode())
+    SITES["autoportal.test"] = {"/eqa": html_(_page("EQA", "/m/eqa.jpg"))}
+    aid, v = _article(u, [{"brand": "Mercedes-Benz", "name": "EQA", "url": u("mercedes-benz.test", "/rs/eqa"), "link_ok": True}],
+                      body="Mercedes-Benz EQA.")
+    p = photo_test.run(aid)["products"][0]
+    assert not p["candidates"] and "preusmereno na autoportal.test" in p["pages"][0]["result"]
+
+
+def test_sitemap_pages_on_other_sites_and_robots_rules(web):
+    u = web
+    SITES["lexus.test"] = {
+        "/": html_(b"<html></html>"),
+        "/robots.txt": (200, "text/plain", f"User-agent: *\nDisallow: /privatno/\nSitemap: {u('lexus.test', '/sm.xml')}\n".encode()),
+        "/sm.xml": (200, "application/xml", (f"<urlset><url><loc>{u('drugi-sajt.test', '/lexus/rx-500h/')}</loc></url>"
+                                             f"<url><loc>{u('lexus.test', '/privatno/rx-500h/')}</loc></url></urlset>").encode()),
+        "/privatno/rx-500h/": html_(_page("RX", "/m/rx.jpg")),
+    }
+    aid, v = _article(u, [{"brand": "Lexus", "name": "RX 500h", "link_ok": False}], body="Lexus RX 500h.",
+                      sources=[{"url": u("lexus.test", "/"), "title": "Lexus"}])
+    p = photo_test.run(aid)["products"][0]
+    assert not p["candidates"]
+    assert any("1 adresa na drugom sajtu se ne otvara" in x["result"] for x in p["pages"])
+    assert any("robots.txt" in x["result"] for x in p["pages"])
+    assert not any(x.startswith("drugi-sajt.test") or "/privatno/" in x for x in SEEN)
+
+
+def test_one_budget_for_every_request_of_the_test(web, monkeypatch):
+    """robots.txt, sitemaps, pages and photos all count; products read in parallel share the limit."""
+    monkeypatch.setattr(photo_test, "MAX_REQUESTS", 7)
+    monkeypatch.setattr(photo_test, "MAX_PRODUCTS", 12)
+    aid, v = _article(web, _all_products(web), sources=SOURCES(web),
+                      link_check=["Proizvod „BMW X3 20 xDrive“ nema ispravan link: stranica ne postoji (404)"])
+    rep = photo_test.run(aid)
+    assert rep["requests"] == len(SEEN) <= 7
+    assert any("ograničenje od 7 zahteva" in x["result"] for p in rep["products"] for x in p["pages"]) or \
+        any("ograničenje od 7 zahteva" in p["reason"] for p in rep["products"])
+    # bytes: a limit smaller than one photo lets pages through and skips the photos
+    SEEN.clear()
+    monkeypatch.setattr(photo_test, "MAX_REQUESTS", 48)
+    monkeypatch.setattr(photo_test, "MAX_TEST_BYTES", 3_000)
+    rep = photo_test.run(aid)
+    assert rep["downloaded_mb"] <= 0.003 and not any(p["candidates"] for p in rep["products"])
+
+
+def test_budget_is_strict_under_parallel_requests(monkeypatch):
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+    calls = []
+    monkeypatch.setattr(images, "_get", lambda url, accept, limit, timeout=None: (calls.append(limit), _t.sleep(0.01), (b"x" * min(limit, 400), "text/html", url))[2])
+    b = ps.Budget(requests=10, max_bytes=1_000, seconds=30, per_request=5)
+
+    def one(i):
+        try:
+            return len(b.get(f"https://a.test/{i}", "*/*", 300)[0])
+        except images.ImageRejected:
+            return 0
+    with ThreadPoolExecutor(8) as ex:
+        got = list(ex.map(one, range(40)))
+    assert len(calls) <= 10 and sum(got) <= 1_000 and b.bytes <= 1_000
+
+
+def test_old_article_without_url_removed_uses_the_saved_writer_output(web):
+    """Texts written before PR 32: the product's removed link is read from the writer's saved output (never invented)."""
+    u = web
+    SITES["bmw.test"]["/rs/x5-staro"] = (200, "text/html", _page("BMW X5", "/m/x5.jpg"))
+    agent = db.val("select id from agents where key = 'content_writer'")
+    run = db.val("""insert into agent_runs(agent_id, trigger, status, output) values (%s, 'workflow', 'succeeded', %s) returning id""",
+                 [agent, Jsonb({"products": [{"brand": "BMW", "name": "X5", "url": u("bmw.test", "/rs/x5-staro")},
+                                             {"brand": "Audi", "name": "Q8", "url": u("audi.test", "/q8-staro")}]})])
+    aid, v = _article(u, [{"brand": "BMW", "name": "X5", "link_ok": False}, {"brand": "Audi", "name": "Q8", "link_ok": False},
+                          {"brand": "Lexus", "name": "LX", "link_ok": False}],
+                      body="BMW X5. Audi Q8. Lexus LX.",
+                      link_check=["Proizvod „BMW X5“ nema ispravan link: prodavnica ne dozvoljava proveru (403), a pretraga je nije našla",
+                                  "Proizvod „Audi Q8“ nema ispravan link: stranica ne postoji (404)",
+                                  "Proizvod „Lexus LX“ nema ispravan link: stranica ne postoji (404)"], run_id=run)
+    by = {p["product"]: p for p in photo_test.run(aid)["products"]}
+    bmw = by["BMW X5"]
+    assert bmw["candidates"] and bmw["candidates"][0]["page_url"].endswith("/rs/x5-staro")
+    assert bmw["pages"][0]["role"] == "stari članak" and "sačuvanog zapisa pisanja" in bmw["pages"][0]["result"]
+    # gone (404): not retried, but its site is known, so the brand's sitemap is read
+    assert not any("q8-staro" in x for x in SEEN) and any(x.startswith("audi.test/") for x in SEEN)
+    # no record at all: said plainly, nothing invented
+    assert "nije sačuvan" in by["Lexus LX"]["pages"][0]["result"] and not by["Lexus LX"]["candidates"]
+
+
+def test_product_text_without_research_gets_no_stand_ins(web, monkeypatch):
+    """Owner 2026-12-17: a product text never gets AI or free-library stand-ins, also when the search is off."""
+    monkeypatch.setattr(h, "_research_enabled", lambda: False)
+    monkeypatch.setattr(h, "_stock", lambda: ("pixabay", "kljuc"))
+    monkeypatch.setattr(images, "stock_search", lambda *a: pytest.fail("Pixabay se ne koristi za tekst o proizvodima"))
+    ai = []
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: (ai.append(1), (None, None))[1])
+    aid, _ = _article(web, _all_products(web)[:2])
+    h.design(aid, move_state=False)
+    assert not ai and not SEEN   # no AI image, and no page opened either
+    assert db.val("""select count(*) from visual_assets where article_id = %s and active and social_post_id is null
+                     and (origin in ('ai_generated', 'stock_photo') or format = 'web_inline')""", [aid]) == 0
+    note = db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+    assert "pretraga fotografija je isključena" in note and "AI i besplatne fotografije se za tekstove o proizvodima ne koriste" in note
+
+
+def test_pick_instruction_has_no_ai_promise_for_product_texts(web, monkeypatch):
+    seen = {}
+    _research(monkeypatch)
+    real = h.run_agent
+
+    def spy(key, task=None, **k):
+        if (task or {}).get("korak") == "izbor_fotografija":
+            seen["uputstvo"] = task["uputstvo"]
+        return real(key, task=task, **k)
+    monkeypatch.setattr(h, "run_agent", spy)
+    aid, _ = _article(web, _all_products(web)[:1])
+    h.design(aid, move_state=False)
+    assert "pravi AI" not in seen["uputstvo"] and "mesto ostaje prazno" in seen["uputstvo"]

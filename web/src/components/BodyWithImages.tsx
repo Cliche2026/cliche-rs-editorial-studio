@@ -12,7 +12,7 @@ export function ThirdPartyNote({ a }: { a: any }) {
   return <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
     <span className="badge badge-gold">{(a.source_page_url || "").includes("pixabay.com") ? "Pixabay (besplatna licenca)"
       : (a.source_page_url || "").includes("pexels.com") ? "Pexels (besplatna licenca)"
-      : a.format === "web_embed" ? "Instagram objava brenda" : "Tuđa fotografija · zvanični sajt"}</span>
+      : a.format === "web_embed" ? "Instagram objava brenda" : "Tuđa fotografija · prava nisu potvrđena"}</span>
     <span className="text-[var(--color-ink-2)]">{a.credit}</span>
     {a.source_page_url && <a className="underline text-[var(--color-muted)]" href={a.source_page_url} target="_blank" rel="noreferrer noopener">izvor: {host(a.source_page_url)}</a>}
   </div>;

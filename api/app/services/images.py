@@ -461,10 +461,11 @@ def license_for(c: dict) -> str:
     if c.get("stock") == "pexels":
         return (f"Pexels licenca (besplatno, i za komercijalnu upotrebu), {c.get('page_url')}. "
                 f"Potpis fotografa se objavljuje uz sliku.")
-    where = {"brend": "zvanični sajt brenda", "press": "press centar brenda",
-             "prodavac": "prodavnica ili distributer (prava pripadaju brendu)"}.get(c.get("source_kind") or "", "zvanična stranica brenda/mesta")
-    return (f"Tuđa fotografija — {where}, {c.get('page_url')}. Zvaničan izvor ne znači da su prava korišćenja potvrđena: "
-            f"objavljuje se samo sa potpisom izvora, a vlasnik proverava uslove pre odobravanja.")
+    from .product_sources import KIND_LABEL   # lazy: product_sources imports this module
+    where = KIND_LABEL.get(c.get("source_kind") or "", "stranica brenda ili mesta")
+    return (f"Tuđa fotografija — izvor: {where}, {c.get('page_url')}. Fotografija je pronađena na navedenom izvoru. Vlasnik autorskih prava "
+            f"i dozvola za ponovno objavljivanje nisu automatski potvrđeni. Potrebno je proveriti uslove korišćenja. "
+            f"Navođenje izvora nije zamena za dozvolu.")
 
 
 # ------------------------------------------------------------------ AI photos: Cliché house style (owner 2026-12-14)
