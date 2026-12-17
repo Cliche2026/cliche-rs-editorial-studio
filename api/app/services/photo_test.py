@@ -190,6 +190,7 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                 "page_title": c.get("page_title"), "alt": c.get("alt") or "", "source_role": c.get("source_role"),
                 "source_kind": product_sources.KIND_LABEL.get(c.get("source_kind") or "", ""),
                 "width": c["width"], "height": c["height"], "preview": c["preview"],
+                "evidence": product_sources.EVIDENCE_LABEL.get(c.get("evidence") or "", ""),
                 "rights": rights.get(c["page_url"]) or _rights("", c["page_url"], c.get("source_kind") or "")}
         item["name_match"], item["name_hits"] = _name_match(prod, c)
         out["candidates"].append(item)

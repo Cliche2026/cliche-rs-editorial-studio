@@ -64,7 +64,9 @@ SHOP_PAGE = re.compile(r'"@type"\s*:\s*"Product"[\s\S]{0,4000}?"offers"|property
 KIND_LABEL = {"brend": "pretpostavljeni zvanični sajt brenda", "press": "pretpostavljeni press centar brenda",
               "prodavac": "prodavnica", "medij": "medijski sajt (blokiran)",
               "drugi_brend": "sajt drugog brenda iz teksta", "nepoznat": "nepoznat, nepotvrđen izvor"}
-USABLE_KINDS = {"brend", "press", "prodavac"}   # only these give photos; "nepoznat" never automatically
+USABLE_KINDS = {"brend", "press", "prodavac"}
+PROTECTION = re.compile(r"(?i)captcha|checking your browser|just a moment\.\.\.|access denied|attention required|"
+                        r"verify you are human|cf-challenge|px-captcha")   # only these give photos; "nepoznat" never automatically
 UA_TOKEN = "ClicheEditorialStudio"
 ENOUGH = 2               # usable photos of this product that end the search (when one of them names the product)
 MAX_PAGES = 4            # product pages opened per product (primary + fallbacks)
@@ -77,7 +79,13 @@ ROBOTS_BYTES = 200_000
 
 class Budget:
     """Network limits for one search (the photo test, or one article in production), shared by its threads. Every
-    request reserves its slot, its bytes (the size limit it may read) and its time BEFORE it starts, under a lock."""
+    request reserves its slot, its bytes (the size limit it may read) and its time BEFORE it starts, under a lock; each
+    redirect it follows takes one more slot. Bytes are counted as read (webget stats), failed and cut transfers too.
+
+    Source rules (owner 2026-12-17): robots.txt is honoured for every request — pages, sitemaps, photos and every
+    redirect target — following RFC 9309: no robots.txt (4xx) means no rules; a robots.txt that can't be read because
+    of a server (5xx) or network error means "everything disallowed" for that site in this search. Refused requests
+    are reported, never repeated."""
 
     def __init__(self, *, requests: int, max_bytes: int, seconds: int, per_request: float) -> None:
         self.max_requests, self.max_bytes, self.seconds, self.per_request = requests, max_bytes, seconds, per_request
@@ -85,7 +93,7 @@ class Budget:
         self.requests = 0
         self.bytes = 0          # bytes read, plus bytes reserved by requests still running
         self._l = threading.Lock()
-        self._robots: dict[str, tuple[RobotFileParser | None, str]] = {}
+        self._robots: dict[str, tuple[RobotFileParser | None, str, str]] = {}
 
     def left(self) -> str | None:
         if time.monotonic() > self.until - 1:
@@ -96,7 +104,16 @@ class Budget:
             return f"preskočeno: dostignuto ograničenje od {self.max_bytes / 1_000_000:g} MB preuzetih podataka"
         return None
 
-    def get(self, url: str, accept: str, limit: int) -> tuple[bytes, str, str]:
+    def _slot(self) -> str | None:
+        with self._l:
+            if (stop := self.left()):
+                return stop
+            self.requests += 1
+        return None
+
+    def get(self, url: str, accept: str, limit: int, *, robots: bool = True) -> tuple[bytes, str, str]:
+        if robots and (why := self.refused(url)):
+            raise images.ImageRejected(why)
         with self._l:
             if (stop := self.left()):
                 raise images.ImageRejected(stop)
@@ -104,45 +121,56 @@ class Budget:
             reserve = min(limit, self.max_bytes - self.bytes)
             self.bytes += reserve
         timeout = max(1.0, min(self.per_request, self.until - time.monotonic()))
-        used = reserve
+        stats: dict = {}
+
+        def hop(target: str) -> str | None:   # each redirect: one more request, and the target's robots.txt
+            return self._slot() or (self.refused(target) if robots else None)
         try:
-            body, ctype, final = images._get(url, accept, reserve, timeout=timeout)
-            used = len(body)
-            return body, ctype, final
-        except UnsafeUrl:
-            used = 0
-            raise
+            return images._get(url, accept, reserve, timeout=timeout, check_redirect=hop, stats=stats)
         except images.ImageRejected as e:
-            if "prevelika" not in str(e):
-                used = 0      # refused or failed: what little was read is not worth counting
             if reserve < limit and "prevelika" in str(e):
                 raise images.ImageRejected(f"preskočeno: ukupno ograničenje od {self.max_bytes / 1_000_000:g} MB preuzetih podataka") from e
             raise
         finally:
             with self._l:
-                self.bytes += used - reserve
+                self.bytes += stats.get("bytes", 0) - reserve   # what was really read (a cut transfer too)
 
-    def robots(self, base: str) -> tuple[RobotFileParser | None, str]:
-        """The site's robots.txt (parsed, raw), read once per site; (None, "") when it has none or can't be read."""
+    def robots(self, base: str) -> tuple[RobotFileParser | None, str, str]:
+        """(rules, raw text, refusal) for a site, read once per search. rules None = no rules; refusal = the site's
+        robots.txt could not be read because of a server or network error (RFC 9309: then nothing is read there)."""
         if base in self._robots:
             return self._robots[base]
-        parsed, raw = None, ""
+        parsed, raw, refusal = None, "", ""
         try:
-            body, _, _ = self.get(base + "/robots.txt", "text/plain,*/*", ROBOTS_BYTES)
+            body, _, _ = self.get(base + "/robots.txt", "text/plain,*/*", ROBOTS_BYTES, robots=False)
             raw = body.decode("utf-8", "replace")
             parsed = RobotFileParser()
             parsed.parse(raw.splitlines())
         except UnsafeUrl:
             raise
-        except Exception:  # noqa: BLE001 - no robots.txt (404) or unreadable: no rules (RFC 9309)
-            pass
-        self._robots[base] = (parsed, raw)
-        return parsed, raw
+        except images.ImageRejected as e:
+            m = re.search(r"vratio (\d{3})", str(e))
+            if m and 400 <= int(m.group(1)) < 500:
+                pass   # "unavailable" (404, 403...): no rules apply
+            elif str(e).startswith("preskočeno"):
+                refusal = str(e)   # out of budget: nothing more is read anyway
+            else:
+                refusal = (f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); po pravilu RFC 9309 "
+                           "sajt se tada ne čita")
+        except Exception as e:  # noqa: BLE001
+            refusal = f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); sajt se tada ne čita"
+        self._robots[base] = (parsed, raw, refusal)
+        return self._robots[base]
 
-    def allowed(self, url: str) -> bool:
+    def refused(self, url: str) -> str | None:
+        """Why robots.txt does not let Studio read this address, or None."""
         p = urlsplit(url)
-        rules, _ = self.robots(f"{p.scheme}://{p.netloc}")
-        return rules is None or rules.can_fetch(UA_TOKEN, url)
+        rules, _, refusal = self.robots(f"{p.scheme}://{p.netloc}")
+        if refusal:
+            return refusal
+        if rules is not None and not rules.can_fetch(UA_TOKEN, url):
+            return f"robots.txt sajta {p.hostname} ne dozvoljava automatsko čitanje ove adrese"
+        return None
 
 
 def production_budget() -> Budget:
@@ -305,14 +333,66 @@ def _score(url: str, words: list[str], text: str = "") -> int:
     return len(hits) if words and words[0] in hits else 0
 
 
-def names_product(c: dict, product: dict) -> bool:
-    """Text evidence that a photo is of this product: the model in the photo's description or file name, or in its
-    page's address or title. Evidence for the search only: the Designer's visual check still decides."""
+def _ld_product_images(html: str, product: dict) -> set[str]:
+    """Photo addresses that the page's own structured data gives for THIS product (schema.org Product whose name
+    names the model)."""
+    import json
+
+    words = model_words(product)
+    out: set[str] = set()
+
+    def imgs(x) -> list[str]:
+        if isinstance(x, str):
+            return [x]
+        if isinstance(x, list):
+            return [u for y in x for u in imgs(y)]
+        if isinstance(x, dict):
+            return [u for k in ("url", "contentUrl") for u in imgs(x.get(k))]
+        return []
+
+    def walk(n, depth=0) -> None:
+        if depth > 6:
+            return
+        if isinstance(n, list):
+            for y in n:
+                walk(y, depth + 1)
+        elif isinstance(n, dict):
+            t = n.get("@type")
+            if (t == "Product" or (isinstance(t, list) and "Product" in t)) and words and \
+                    _score("", words, str(n.get("name") or "") + " " + str(n.get("model") or "")):
+                out.update(imgs(n.get("image")))
+            for v in n.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+    for m in re.finditer(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', html[:2_000_000], re.S | re.I):
+        try:
+            walk(json.loads(m.group(1)))
+        except Exception:  # noqa: BLE001 - broken structured data proves nothing
+            continue
+    return out
+
+
+def evidence(c: dict, product: dict, ld: set[str] | None = None) -> str:
+    """How strongly the text around a photo says it shows this product (owner 2026-12-17): "fotografija" when the
+    photo's own description, its file name or the page's structured data for this product names it; "stranica" when
+    only the page's address or title does (every photo of the page shares that, so it proves little); "" otherwise.
+    Text evidence only: the Designer's visual check still decides."""
+    from urllib.parse import urljoin
+
     words = model_words(product)
     if not words:
-        return True   # a place or a brand with no model name: its own pages are about it
-    return bool(_score(c.get("image_url") or "", words, c.get("alt") or "")
-                or _score(c.get("page_url") or "", words, c.get("page_title") or ""))
+        return "stranica"   # a place or a brand with no model name: its own pages are about it
+    if _score(c.get("image_url") or "", words, c.get("alt") or ""):
+        return "fotografija"
+    if ld and any(urljoin(c.get("page_url") or "", u) == c.get("image_url") for u in ld):
+        return "fotografija"
+    if _score(c.get("page_url") or "", words, c.get("page_title") or ""):
+        return "stranica"
+    return ""
+
+
+EVIDENCE_LABEL = {"fotografija": "naziv u opisu, imenu fajla ili podacima proizvoda", "stranica": "naziv samo u naslovu ili adresi stranice",
+                  "": "bez naziva proizvoda"}
 
 
 def _gone(why: str) -> bool:
@@ -324,7 +404,7 @@ def _sitemap_pages(base: str, words: list[str], attempts: list[dict], budget: Bu
     """Pages of the brand's own sitemap (base = scheme://host) whose address names the model (best first). Every file
     goes through the budget; only pages on the same site as base are returned."""
     site = images._site(_host(base))
-    _, raw = budget.robots(base)
+    _, raw, _ = budget.robots(base)
     queue = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", raw)[:3] or [base + "/sitemap.xml"]
     seen, hits = set(), []
     while queue and len(seen) < MAX_SITEMAPS and not budget.left():
@@ -422,7 +502,8 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
     opened = 0
 
     def done() -> bool:
-        return len(usable) >= MAX_USABLE or (len(usable) >= enough and any(names_product(c, product) for c in usable))
+        # the page's title or address is not enough: at least one photo must name the product itself
+        return len(usable) >= MAX_USABLE or (len(usable) >= enough and any(c.get("evidence") == "fotografija" for c in usable))
 
     def try_page(url: str, role: str) -> None:
         nonlocal opened
@@ -439,8 +520,8 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
             att.update(ok=False, result=stop if opened < MAX_PAGES else f"preskočeno: već je otvoreno {MAX_PAGES} stranice za ovaj proizvod")
             return
         try:
-            if not budget.allowed(url):
-                att.update(ok=False, result="nije otvarano: robots.txt sajta ne dozvoljava automatsko čitanje ove stranice")
+            if (why := budget.refused(url)):
+                att.update(ok=False, result="nije otvarano: " + why)
                 return
             opened += 1
             body, ctype, final = budget.get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
@@ -460,21 +541,26 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
         moved = images._site(_host(final)) != images._site(_host(url))
         if moved or fkind != kind:
             att.update(kind=fkind, kind_label=KIND_LABEL[fkind])
-        note = ""
-        if re.search(r"(?i)captcha|checking your browser|just a moment\.\.\.|access denied|attention required", html[:20000]) \
-                and len(html) < 60000:
-            note = "sajt je verovatno pokazao zaštitnu stranicu umesto proizvoda (Studio je ne zaobilazi)"
+        if PROTECTION.search(html[:20000]) and len(html) < 60000:
+            att.update(ok=False, result="sajt je pokazao zaštitnu stranicu (CAPTCHA ili provera pregledača) umesto proizvoda: "
+                                        "stranica se ne obrađuje i ne pokušava ponovo")
+            return
         if fkind not in USABLE_KINDS or (moved and kind in ("brend", "press") and fkind not in ("brend", "press")):
             where = f"preusmereno na {_host(final)}: " if moved else ""
             att.update(ok=False, result=where + f"{KIND_LABEL[fkind]}, fotografije se ne uzimaju automatski")
             return
         found = [c for c in images.candidates_from_html(body, final, brand=True)
                  if c["kind"] == "image" and not images.is_media(c["image_url"], media) and c["image_url"] not in tried_imgs]
+        ld = _ld_product_images(html, product)
+        for c in found:
+            c["evidence"] = evidence(c, product, ld)
+        # photos that name the product themselves first (description, file name, the product's structured data)
+        found.sort(key=lambda c: {"fotografija": 0, "stranica": 1}.get(c["evidence"], 2))
         if on_page:
             on_page(url, final, html, fkind, found)
         got = 0
-        for c in found[:PER_PAGE]:
-            if done():
+        for c in found[:PER_PAGE]:   # up to PER_PAGE candidates of an opened page are checked (owner 2026-12-17)
+            if len(usable) >= MAX_USABLE:
                 break
             tried_imgs.add(c["image_url"])
             try:
@@ -493,8 +579,7 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
         for c in found[PER_PAGE:]:
             rejected.append({"image_url": c["image_url"], "page_url": final, "reason": f"preko ograničenja od {PER_PAGE} slika po stranici"})
         bad = len([r for r in rejected if r.get("page_url") == final])
-        att.update(ok=True, found=got, result=(note + "; " if note else "")
-                   + (f"{got} upotrebljivih fotografija" if got else "nema upotrebljive fotografije")
+        att.update(ok=True, found=got, result=(f"{got} upotrebljivih fotografija" if got else "nema upotrebljive fotografije")
                    + (f" ({len(found)} pronađeno, {bad} odbačeno)" if found and bad else ""))
 
     for url, role in candidate_pages(product, v):

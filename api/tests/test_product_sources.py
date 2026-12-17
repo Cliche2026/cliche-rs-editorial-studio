@@ -395,7 +395,7 @@ def test_budget_is_strict_under_parallel_requests(monkeypatch):
     import time as _t
     from concurrent.futures import ThreadPoolExecutor
     calls = []
-    monkeypatch.setattr(images, "_get", lambda url, accept, limit, timeout=None: (calls.append(limit), _t.sleep(0.01), (b"x" * min(limit, 400), "text/html", url))[2])
+    monkeypatch.setattr(images, "_get", lambda url, accept, limit, timeout=None, **k: (calls.append(limit), _t.sleep(0.01), (b"x" * min(limit, 400), "text/html", url))[2])
     b = ps.Budget(requests=10, max_bytes=1_000, seconds=30, per_request=5)
 
     def one(i):
@@ -461,3 +461,93 @@ def test_pick_instruction_has_no_ai_promise_for_product_texts(web, monkeypatch):
     aid, _ = _article(web, _all_products(web)[:1])
     h.design(aid, move_state=False)
     assert "pravi AI" not in seen["uputstvo"] and "mesto ostaje prazno" in seen["uputstvo"]
+
+
+# ------------------------------------------------------------------ owner's final check 2026-12-17
+def test_page_title_alone_does_not_end_the_search(web):
+    """Photos whose only link to the product is the page's title: the search goes on; a photo that names the product
+    itself (file name, description, the product's structured data) ranks first; up to five per opened page."""
+    u = web
+    SITES["bmw.test"].update({
+        "/rs/x7/": html_(b"<html><head><title>BMW X7</title><meta property='og:image' content='/m/hero-1.jpg'></head>"
+                         b"<body><img src='/m/hero-2.jpg' width='1600'></body></html>"),
+        "/robots.txt": (200, "text/plain", f"Sitemap: {u('bmw.test', '/sm-x7.xml')}\n".encode()),
+        "/sm-x7.xml": (200, "application/xml", f"<urlset><url><loc>{u('bmw.test', '/rs/x7-galerija/')}</loc></url></urlset>".encode()),
+        "/rs/x7-galerija/": html_(b'<html><head><title>Galerija</title><script type="application/ld+json">{"@type":"Product",'
+                                  b'"name":"BMW X7 M60i","image":["/m/p-01.jpg"]}</script></head><body>'
+                                  b"<img src='/m/a.jpg' width='1600'><img src='/m/b.jpg' width='1600'>"
+                                  b"<img src='/m/x7-front.jpg' width='1600' alt='BMW X7 spreda'><img src='/m/c.jpg' width='1600'></body></html>"),
+    })
+    aid, v = _article(u, [{"brand": "BMW", "name": "X7", "url": u("bmw.test", "/rs/x7/"), "link_ok": True}], body="BMW X7.")
+    p = photo_test.run(aid)["products"][0]
+    gal = [c for c in p["candidates"] if c["page_url"].endswith("/x7-galerija/")]
+    assert len(p["candidates"]) == 5 and len(gal) == 3   # 2 from the first page, then up to the limit of 5
+    assert {c["image_url"].rsplit("/", 1)[1] for c in gal[:2]} == {"p-01.jpg", "x7-front.jpg"}   # named photos first
+    assert all(c["evidence"].startswith("naziv u opisu") for c in gal[:2])
+    assert p["candidates"][0]["evidence"] == "naziv samo u naslovu ili adresi stranice"
+
+
+def test_robots_rules_for_photos_sitemaps_and_redirects(web):
+    u = web
+    SITES["zara.test"].update({
+        "/robots.txt": (200, "text/plain", f"User-agent: *\nDisallow: /m/\nDisallow: /tajno\nSitemap: {u('zara.test', '/tajno-sm.xml')}\n".encode()),
+        "/rs/kaput-x": html_(_page("Zara kaput X", "/m/kaput-x.jpg")),
+        "/rs/kaput-y": (302, "text/html", u("zara.test", "/tajno/kaput-y").encode()),
+        "/tajno-sm.xml": (200, "application/xml", b"<urlset></urlset>"),
+    })
+    aid, v = _article(u, [{"brand": "Zara", "name": "kaput X", "url": u("zara.test", "/rs/kaput-x"), "link_ok": True},
+                          {"brand": "Zara", "name": "kaput Y", "url": u("zara.test", "/rs/kaput-y"), "link_ok": True}],
+                      body="Zara kaput X. Zara kaput Y.")
+    by = {p["product"]: p for p in photo_test.run(aid)["products"]}
+    x, y = by["Zara kaput X"], by["Zara kaput Y"]
+    assert not x["candidates"] and any("robots.txt" in r["reason"] for r in x["rejected"])     # photo path disallowed
+    assert "robots.txt" in y["pages"][0]["result"] and "preusmerenje nije praćeno" in y["pages"][0]["result"]
+    assert any(a["role"] == "mapa sajta brenda" and "robots.txt" in a["result"] for a in x["pages"] + y["pages"])
+    assert not any(s.startswith("zara.test/m/") or s.startswith("zara.test/tajno") for s in SEEN)
+
+
+def test_missing_robots_is_no_rules_but_unreachable_robots_stops_the_site(web):
+    u = web
+    SITES["mercedes-benz.test"]["/robots.txt"] = (503, "text/plain", b"")
+    aid, v = _article(u, [{"brand": "Mercedes-Benz", "name": "GLC 220 d 4MATIC", "url": u("mercedes-benz.test", "/rs/glc"), "link_ok": True},
+                          {"brand": "Volvo", "name": "XC90 Nordic Core", "url": u("volvocars.test", "/rs/xc90"), "link_ok": True}],
+                      body="Mercedes-Benz GLC 220 d 4MATIC. Volvo XC90 Nordic Core.")
+    by = {p["product"]: p for p in photo_test.run(aid)["products"]}
+    assert "RFC 9309" in by["Mercedes-Benz GLC 220 d 4MATIC"]["pages"][0]["result"]
+    assert not any(s.startswith("mercedes-benz.test/rs/") for s in SEEN)
+    assert by["Volvo XC90 Nordic Core"]["candidates"]   # volvocars.test has no robots.txt (404): no rules
+
+
+def test_protection_page_stops_that_page(web):
+    u = web
+    SITES["audi.test"]["/rs/a6"] = html_(b"<html><title>Just a moment...</title><body>Checking your browser"
+                                         b"<img src='/m/a6.jpg' width='1600'></body></html>")
+    aid, v = _article(u, [{"brand": "Audi", "name": "A6", "url": u("audi.test", "/rs/a6"), "link_ok": True}], body="Audi A6.")
+    p = photo_test.run(aid)["products"][0]
+    assert p["pages"][0]["ok"] is False and "zaštitnu stranicu" in p["pages"][0]["result"]
+    assert not any("a6.jpg" in s for s in SEEN)
+
+
+def test_production_downloads_each_photo_once(web, monkeypatch):
+    _research(monkeypatch)
+    aid, _ = _article(web, _all_products(web)[:2])
+    h.design(aid, move_state=False)
+    photos = [s for s in SEEN if s.endswith(".jpg")]
+    assert photos and len(photos) == len(set(photos))
+
+
+def test_budget_counts_cut_transfers_and_redirects(web, monkeypatch):
+    b = ps.Budget(requests=10, max_bytes=10_000_000, seconds=30, per_request=5)
+    SITES["volvocars.test"].update({"/r1": (302, "text/html", web("volvocars.test", "/r2").encode()),
+                                    "/r2": (302, "text/html", web("volvocars.test", "/rs/xc90").encode())})
+    b.get(web("volvocars.test", "/r1"), "text/html", 100_000, robots=False)
+    assert b.requests == 3   # the page and its two redirects
+
+    def cut(url, accept, limit, timeout=None, *, check_redirect=None, stats=None):
+        stats["bytes"] = 4_321   # read before the connection broke
+        raise images.ImageRejected("x.test: veza nije uspela (ReadError)")
+    monkeypatch.setattr(images, "_get", cut)
+    before = b.bytes
+    with pytest.raises(images.ImageRejected):
+        b.get("https://x.test/big.jpg", "image/*", 5_000_000, robots=False)
+    assert b.bytes - before == 4_321

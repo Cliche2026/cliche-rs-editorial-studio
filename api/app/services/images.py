@@ -54,12 +54,15 @@ class ImageRejected(Exception):
     pass
 
 
-def _get(url: str, accept: str, limit: int, timeout: float | None = None) -> tuple[bytes, str, str]:
+def _get(url: str, accept: str, limit: int, timeout: float | None = None, *, check_redirect=None,
+         stats: dict | None = None) -> tuple[bytes, str, str]:
     """Public-internet GET like a browser (services/webget), with a size limit. Returns (body, content-type, final url)."""
     try:
-        page = webget.get(url, accept, limit, timeout=timeout)
+        page = webget.get(url, accept, limit, timeout=timeout, check_redirect=check_redirect, stats=stats)
     except webget.TooLarge as e:
         raise ImageRejected("datoteka je prevelika") from e
+    except webget.Refused as e:
+        raise ImageRejected(f"preusmerenje nije praćeno: {e}") from e
     except UnsafeUrl:
         raise
     except Exception as e:  # noqa: BLE001 - connection errors: short, readable for the owner

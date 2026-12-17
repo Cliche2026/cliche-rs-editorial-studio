@@ -106,7 +106,7 @@ def test_ipv4_is_preferred(monkeypatch):
 
 
 def test_owner_sees_why_a_product_photo_is_missing(monkeypatch):
-    def refused(url, accept, limit, timeout=None):
+    def refused(url, accept, limit, timeout=None, **k):
         raise images.ImageRejected("www.bmw.rs je vratio 403 (sajt odbija automatsko preuzimanje)")
     monkeypatch.setattr(images, "_get", refused)
     slots = [{"slot": "1", "source": "product", "page": "https://www.bmw.rs/x3", "want": "BMW X3",

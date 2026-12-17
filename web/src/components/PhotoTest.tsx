@@ -49,6 +49,7 @@ function Product({ p }: { p: any }) {
               <span className={`badge ${MATCH[c.name_match]?.[0] || ""}`}>{MATCH[c.name_match]?.[1]}</span></div>
             <div><b>{c.width} × {c.height} px</b></div>
             {(c.source_kind || c.source_role) && <div className="text-[var(--color-muted)]">{[c.source_kind, c.source_role].filter(Boolean).join(" · ")}</div>}
+            {c.evidence && <div className="text-[var(--color-muted)]">Dokaz u tekstu: {c.evidence}</div>}
             <div><a href={c.page_url} target="_blank" rel="noreferrer noopener" className="underline">izvorna stranica</a> · <a href={c.image_url} target="_blank" rel="noreferrer noopener" className="underline">fotografija</a></div>
           </div></div>))}</div>}
 
