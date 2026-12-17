@@ -29,8 +29,7 @@ from urllib.parse import urljoin, urlsplit
 from PIL import Image
 
 from .. import db
-from . import images, storage
-from .rss import UnsafeUrl
+from . import images, product_sources, storage
 
 MAX_PRODUCTS = 8
 PER_PRODUCT = 5          # photos taken from one product page, as in production (product_candidates limit)
@@ -108,27 +107,22 @@ def _name_match(product: dict, cand: dict) -> tuple[str, list[str]]:
     return ("da" if len(hits) == len(words) else "delimično" if hits else "ne"), hits
 
 
-def _brand_site(host: str, brand: str) -> bool:
-    b = images._norm(brand).replace(" ", "")
-    h = (host or "").lower().replace("-", "")
-    return bool(b) and len(b) >= 3 and b in h
-
-
 LICENSE_KEYS = re.compile(r'"(license|copyrightNotice|copyrightHolder|creditText|acquireLicensePage)"\s*:\s*"([^"]{2,200})"')
 META_COPYRIGHT = re.compile(r'<meta[^>]+name=["\'](?:copyright|dcterms\.rights|rights)["\'][^>]*content=["\']([^"\']{2,200})', re.I)
 
 
-def _rights(text: str, page_url: str, brand: str) -> dict:
-    """What the page itself says about rights, and what the owner still has to check. Nothing here grants a right."""
+def _rights(text: str, page_url: str, brand: str, kind: str = "") -> dict:
+    """What the page itself says about rights, and what the owner still has to check. Nothing here grants a right:
+    an official source does not mean the rights are confirmed."""
     found = [f"{k}: {v}" for k, v in LICENSE_KEYS.findall(text)][:3] + [f"copyright: {m}" for m in META_COPYRIGHT.findall(text)][:2]
-    host = (urlsplit(page_url).hostname or "").removeprefix("www.")
-    if images.PRESS_PATH.search(urlsplit(page_url).path):
-        kind, note = "press", "Press/medijska stranica brenda: obično dozvoljena urednička upotreba uz potpis, ali proveri uslove te stranice."
-    elif _brand_site(host, brand):
-        kind, note = "brend", "Zvanični sajt brenda: fotografija pripada brendu. Za objavu proveri uslove korišćenja ili press pravila brenda."
+    if kind == "press":
+        label, note = "press centar brenda", "Press fotografije su obično namenjene medijima uz potpis, ali proveri uslove te stranice."
+    elif kind == "brend":
+        label, note = "zvanični sajt brenda", "Fotografija pripada brendu. Zvaničan sajt ne znači dozvolu: proveri uslove korišćenja ili press pravila brenda."
     else:
-        kind, note = "treća strana", "Sajt prodavca ili treće strane: prava pripadaju brendu ili fotografu, potrebna je dodatna provera."
-    return {"kind": kind, "note": note, "page_says": found}
+        label, note = f"prodavnica ili distributer ({product_sources.shop_hint(page_url)})", \
+            "Prava pripadaju brendu ili fotografu, ne prodavcu: potrebna je dodatna provera."
+    return {"kind": label, "note": note, "page_says": found}
 
 
 def _skip_reason(src: str, width: int) -> str | None:
@@ -169,67 +163,68 @@ def _web(u: str) -> bool:
 
 
 # ------------------------------------------------------------------ one product
-def _check_product(prod: dict, heading: str | None, media: set[str], budget: _Budget | None = None) -> dict:
+def _link_note(prod: dict, v: dict) -> str:
+    """Why the link check removed this product's link, from the text's own link check notes."""
+    label = images._fold(f"{prod.get('brand', '')} {prod.get('name', '')}")
+    for n in (v.get("extra") or {}).get("link_check") or []:
+        if label and label in images._fold(n):
+            return n
+    return ""
+
+
+def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budget: _Budget | None = None) -> dict:
+    """The same search production makes (product_sources.search: Milica's link, then official fallbacks), with every
+    page, photo and refusal reported."""
     budget = budget or _Budget()
     label = f"{prod.get('brand', '')} {prod.get('name', '')}".strip()
+    place = (slot or {}).get("after_heading") or ""
     out = {"product": label, "brand": prod.get("brand") or "", "name": prod.get("name") or "", "url": prod.get("url"),
-           "heading": heading, "pages": [], "candidates": [], "rejected": [], "rights": None, "reason": ""}
-    if not heading:
-        out["placement_note"] = ("Nijedan podnaslov u tekstu ne pominje ovaj proizvod ni brend, pa Nina u produkciji "
-                                 "za njega ne traži sliku.")
-    url = prod.get("url")
-    if not url:
-        out["reason"] = ("Milicin link za proizvod nije radio pa je uklonjen" if prod.get("link_ok") is False
-                         else "Milica nije dala link do stranice proizvoda")
-        return out
-    if images.is_media(url, media):
-        out["reason"] = "link vodi na medijski sajt; odatle se slike ne preuzimaju"
-        out["pages"].append({"url": url, "result": "nije otvarano (medijski sajt)"})
-        return out
-    if (stop := budget.left()):
-        out["reason"] = stop
-        return out
-    try:
+           "heading": place[1:].strip() if place.startswith("¶") else place, "placement_kind": "pasus" if place.startswith("¶") else
+           ("podnaslov" if place else ""), "pages": [], "candidates": [], "rejected": [], "rights": None, "reason": "",
+           "link_note": _link_note(prod, v) if not prod.get("url") else ""}
+    if not place:
+        out["placement_note"] = ("Naziv proizvoda ni brenda nije nađen u tekstu, pa Nina raspoređuje njegovu fotografiju "
+                                 "ravnomerno kroz tekst.")
+
+    def read_page(url: str, kind: str):
+        if (stop := budget.left()):
+            raise images.ImageRejected(stop)
         body, ctype, final = images._get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES, timeout=REQUEST_TIMEOUT)
         budget.add(len(body))
-    except (images.ImageRejected, UnsafeUrl) as e:
-        out["pages"].append({"url": url, "result": str(e)[:160], "ok": False})
-        out["reason"] = f"stranica proizvoda se nije otvorila: {str(e)[:120]}"
-        return out
-    page = {"url": url, "final_url": final, "ok": True, "result": "otvorena"}
-    out["pages"].append(page)
-    if "html" not in (ctype or "").lower():
-        page.update(ok=False, result=f"nije HTML stranica ({ctype[:40]})")
-        out["reason"] = "link ne vodi na stranicu sa slikama"
-        return out
-    text = body.decode("utf-8", "replace")
-    if re.search(r"(?i)captcha|checking your browser|just a moment\.\.\.|access denied|attention required", text[:20000]) \
-            and len(text) < 60000:
-        page["result"] = "otvorena, ali sajt je verovatno pokazao zaštitnu stranicu umesto proizvoda (Studio je ne zaobilazi)"
-    out["rights"] = _rights(text, final, out["brand"])
+        if "html" not in (ctype or "").lower():
+            return [], final, f"nije HTML stranica ({(ctype or '')[:40]})"
+        text = body.decode("utf-8", "replace")
+        note = ""
+        if re.search(r"(?i)captcha|checking your browser|just a moment\.\.\.|access denied|attention required", text[:20000]) \
+                and len(text) < 60000:
+            note = "sajt je verovatno pokazao zaštitnu stranicu umesto proizvoda (Studio je ne zaobilazi)"
+        if out["rights"] is None:
+            out["rights"] = _rights(text, final, out["brand"], kind)
+        cands = images.candidates_from_html(body, final, brand=True)
+        usable = [c for c in cands if c["kind"] == "image" and not images.is_media(c["image_url"], media)]
+        for c in usable[PER_PRODUCT:]:
+            out["rejected"].append({"image_url": c["image_url"], "reason": f"preko ograničenja od {PER_PRODUCT} slika po stranici"})
+        for c in cands:
+            if c["kind"] == "image" and images.is_media(c["image_url"], media):
+                out["rejected"].append({"image_url": c["image_url"], "reason": "slika je na medijskom sajtu"})
+        pp = images._PageParser()
+        pp.feed(text)
+        cand_urls = {c["image_url"] for c in cands}
+        for im in pp.imgs:   # what the page held that never became a candidate, and why
+            u = urljoin(final, im["src"].strip())
+            why = _skip_reason(im["src"], im["width"])
+            if why and _web(u) and u not in cand_urls and len(out["rejected"]) < MAX_REJECTED * 2:
+                out["rejected"].append({"image_url": u, "reason": why})
+        return usable[:PER_PRODUCT], final, note
 
-    cands = images.candidates_from_html(body, final, brand=True)
-    usable = [c for c in cands if c["kind"] == "image" and not images.is_media(c["image_url"], media)]
-    taken = usable[:PER_PRODUCT]
-    for c in usable[PER_PRODUCT:]:
-        out["rejected"].append({"image_url": c["image_url"], "reason": f"preko ograničenja od {PER_PRODUCT} slika po stranici"})
-    for c in cands:
-        if c["kind"] == "image" and images.is_media(c["image_url"], media):
-            out["rejected"].append({"image_url": c["image_url"], "reason": "slika je na medijskom sajtu"})
-
-    # what the page held that never became a candidate, and why
-    pp = images._PageParser()
-    pp.feed(text)
-    cand_urls = {c["image_url"] for c in cands}
-    for im in pp.imgs:
-        u = urljoin(final, im["src"].strip())
-        why = _skip_reason(im["src"], im["width"])
-        if why and _web(u) and u not in cand_urls and len(out["rejected"]) < MAX_REJECTED * 2:
-            out["rejected"].append({"image_url": u, "reason": why})
-
-    for c in taken:
+    found, attempts = product_sources.search(prod, v, media, read_page, enough=1,
+                                             deadline_ok=lambda: budget.left() is None)
+    out["pages"] = [{"url": x.get("final_url") or x["url"], "role": x["role"], "kind": x.get("kind_label") or "",
+                     "ok": x.get("ok"), "result": x.get("result", "")} for x in attempts]
+    for c in found[:PER_PRODUCT]:
         item = {"label": LABEL, "image_url": c["image_url"], "page_url": c["page_url"], "publisher": c.get("publisher"),
-                "page_title": c.get("page_title"), "alt": c.get("alt") or ""}
+                "page_title": c.get("page_title"), "alt": c.get("alt") or "", "source_role": c.get("source_role"),
+                "source_kind": product_sources.KIND_LABEL.get(c.get("source_kind") or "", "")}
         if (stop := budget.left()):
             out["rejected"].append({"image_url": c["image_url"], "reason": stop})
             continue
@@ -247,8 +242,15 @@ def _check_product(prod: dict, heading: str | None, media: set[str], budget: _Bu
         out["candidates"].append(item)
     out["rejected"] = out["rejected"][:MAX_REJECTED]
     if not out["candidates"]:
-        out["reason"] = ("na stranici nema nijedne fotografije od najmanje "
-                         f"{images.MIN_WIDTH} px koja se može preuzeti") if not taken else "nijedna fotografija sa stranice nije mogla da se preuzme"
+        failed = [f"{p['role']}: {p['result']}" for p in out["pages"] if p.get("ok") is False]
+        if found:
+            out["reason"] = "nijedna pronađena fotografija nije mogla da se preuzme"
+        elif failed:
+            out["reason"] = "; ".join(failed[:3])
+        elif not out["pages"]:
+            out["reason"] = "tekst nema nijednu stranicu ovog proizvoda ni zvaničnog sajta brenda"
+        else:
+            out["reason"] = f"na otvorenim stranicama nema fotografije od najmanje {images.MIN_WIDTH} px"
     return out
 
 
@@ -295,31 +297,23 @@ def run(article_id: str, user: dict | None = None) -> dict:
         v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
         products = [p for p in ((v.get("extra") or {}).get("products") or []) if isinstance(p, dict)][:MAX_PRODUCTS]
         headings = [m.group(2).strip() for m in re.finditer(r"^(#{2,4})\s+(.*)$", v["body_md"] or "", re.M)]
-        slots = h._product_slots(v, headings)
-        by_label = {s["alt_text"]: s["after_heading"] for s in slots}
+        slots = h._product_slots(v, headings, limit=MAX_PRODUCTS)
+        by_label = {s["alt_text"]: s for s in slots}
 
-        def heading_for(p: dict) -> str | None:
-            """The production slot's heading; for a product production skips (no link), the heading that names it."""
-            label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
-            if label in by_label:
-                return by_label[label]
-            name, brand = images._norm(p.get("name") or ""), images._norm(p.get("brand") or "")
-            return next((hd for hd in headings if name and name in images._norm(hd)), None) or \
-                next((hd for hd in headings if brand and brand in images._norm(hd)), None)
-        media = images.media_hosts() | h._article_hosts(v)
+        media = product_sources.media_hosts_for(v)
 
         budget = _Budget()
 
         def one(p: dict) -> dict:
             label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
             try:
-                return _check_product(p, heading_for(p), media, budget)
+                return _check_product(p, by_label.get(label), v, media, budget)
             except Exception as e:  # noqa: BLE001 - one product never breaks the whole test
                 return {"product": label, "url": p.get("url"), "pages": [], "candidates": [], "rejected": [],
                         "reason": f"greška u testu: {str(e)[:120]}"}
         with ThreadPoolExecutor(max_workers=WORKERS) as ex:
             results = list(ex.map(one, products))
-        package = _package(article_id, slots)
+        package = _package(article_id, h._product_slots(v, headings))   # what production would place
         summary = {"products": len(products), "with_candidates": sum(1 for r in results if r["candidates"]),
                    "candidates": sum(len(r["candidates"]) for r in results),
                    "name_match": sum(1 for r in results if any(c.get("name_match") == "da" for c in r["candidates"])),

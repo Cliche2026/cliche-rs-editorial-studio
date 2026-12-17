@@ -461,8 +461,10 @@ def license_for(c: dict) -> str:
     if c.get("stock") == "pexels":
         return (f"Pexels licenca (besplatno, i za komercijalnu upotrebu), {c.get('page_url')}. "
                 f"Potpis fotografa se objavljuje uz sliku.")
-    return (f"Tuđa fotografija — zvanična stranica brenda/mesta {c.get('page_url')}. "
-            f"Objavljuje se samo sa potpisom izvora; vlasnik proverava pre odobravanja.")
+    where = {"brend": "zvanični sajt brenda", "press": "press centar brenda",
+             "prodavac": "prodavnica ili distributer (prava pripadaju brendu)"}.get(c.get("source_kind") or "", "zvanična stranica brenda/mesta")
+    return (f"Tuđa fotografija — {where}, {c.get('page_url')}. Zvaničan izvor ne znači da su prava korišćenja potvrđena: "
+            f"objavljuje se samo sa potpisom izvora, a vlasnik proverava uslove pre odobravanja.")
 
 
 # ------------------------------------------------------------------ AI photos: Cliché house style (owner 2026-12-14)
@@ -514,6 +516,14 @@ def _norm(s: str) -> str:
     return re.sub(r"[^\w]+", " ", (s or "").lower()).strip()
 
 
+def _fold(s: str) -> str:
+    """lowercase ASCII words, markdown links reduced to their text: for finding a product's name in a paragraph."""
+    import unicodedata
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s or "")
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", " ", re.sub(r"['’`]", "", s)).strip()
+
+
 def compose(body_md: str, inline: list[dict]) -> list[dict]:
     """Split the body into parts [{"md": …}, {"asset": …}, …]. An image goes at the END of the section whose
     heading it names (as in the older cliche.rs pieces: the photo closes the section it illustrates). Images with
@@ -533,8 +543,35 @@ def compose(body_md: str, inline: list[dict]) -> list[dict]:
 
     unplaced = []
     used: set[int] = set()
+    # paragraphs (a run of text lines, a whole list counts as one) for photos placed after the paragraph that names a
+    # product: placement "¶ <words>" (owner 2026-12-17: products are often named in a paragraph or list, not a heading)
+    blocks: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() and not re.match(r"^#{1,6}\s", lines[i].strip()):
+            j = i
+            while j + 1 < len(lines) and lines[j + 1].strip() and not re.match(r"^#{1,6}\s", lines[j + 1].strip()):
+                j += 1
+            while j + 2 < len(lines) and not lines[j + 1].strip() and re.match(r"^\s*(?:[-*+]|\d+[.)])\s", lines[j + 2]) \
+                    and re.match(r"^\s*(?:[-*+]|\d+[.)])\s", lines[j]):   # a loose list stays one block
+                j += 2
+                while j + 1 < len(lines) and lines[j + 1].strip() and not re.match(r"^#{1,6}\s", lines[j + 1].strip()):
+                    j += 1
+            blocks.append((i, j, " " + _fold("\n".join(lines[i:j + 1])) + " "))
+            i = j + 1
+        else:
+            i += 1
     for a in inline:
-        key = _norm(a.get("placement") or "")
+        pl = a.get("placement") or ""
+        if pl.startswith("¶"):
+            needle = " " + _fold(pl[1:]) + " "
+            hit = next((b for b in blocks if needle.strip() and needle in b[2]), None)
+            if hit:
+                at.setdefault(hit[1] + 1, []).append(a)
+            else:
+                unplaced.append(a)
+            continue
+        key = _norm(pl)
         hit = next((n for n, (_, _, t) in enumerate(heads) if key and t == key and n not in used), None)
         if hit is None:
             hit = next((n for n, (_, _, t) in enumerate(heads) if key and (key in t or t in key) and t and n not in used), None)

@@ -216,7 +216,7 @@ def _design(ctx: dict) -> dict:
         for slot, ids in (ctx.get("per_slot") or {}).items():
             c = next((i for i in ids if i not in used), "none")
             used.add(c)
-            picks.append({"slot": slot, "candidate_id": c, "reason": "test"})
+            picks.append({"slot": slot, "candidate_id": c, "reason": "test", "identity": "tacan"})
         return {"picks": picks}
     fashion = "moda" in (a.get("category") or "").lower()
     slides = [{"title": _cut(title, 60), "text": a.get("subtitle", "")}] + \

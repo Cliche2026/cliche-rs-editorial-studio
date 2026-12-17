@@ -160,8 +160,10 @@ def test_each_product_gets_its_own_photo_place():
         {"brand": "YSL", "name": "Lash Clash"}]}}
     heads = ["Zašto maskara", "Lancôme Lash Idôle", "Dior Diorshow Iconic Overcurl", "Chanel Le Volume", "YSL Lash Clash"]
     slots = h._product_slots(v, heads)
+    # owner 2026-12-17: a product without a working link keeps its place; Nina looks for official fallbacks
     assert [(s["after_heading"], s["page"]) for s in slots] == [
-        ("Lancôme Lash Idôle", "https://www.lancome.rs/lash-idole"), ("Dior Diorshow Iconic Overcurl", "https://www.dior.com/overcurl")]
+        ("Lancôme Lash Idôle", "https://www.lancome.rs/lash-idole"), ("Dior Diorshow Iconic Overcurl", "https://www.dior.com/overcurl"),
+        ("Chanel Le Volume", "https://www.chanel.com/le-volume"), ("YSL Lash Clash", None)]
     assert all(s["source"] == "product" for s in slots)
 
 

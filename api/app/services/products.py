@@ -105,7 +105,9 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
             p["link_ok"] = good
             if not good:
                 notes.append(f"Proizvod „{p.get('brand', '')} {p.get('name', '')}“ nema ispravan link: {why}")
-                p.pop("url")
+                # the link is not shown in the text, but its address stays known for Nina's search for official
+                # photos on the brand's own site (owner 2026-12-17)
+                p["url_removed"] = p.pop("url")
         out.append(p)
     kept = sorted({m.group(2) for m in LINK.finditer(body)})
     return body, out, kept, notes
