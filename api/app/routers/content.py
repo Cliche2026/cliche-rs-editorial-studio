@@ -363,6 +363,8 @@ def regenerate_visuals(aid: str, user: dict = Depends(require("edit_content"))):
 def run_photo_test(aid: str, user: dict = Depends(require("edit_content"))):
     """Owner 2026-12-17: Nina's photo search on this article as a test. Reads the product pages and photos; changes
     nothing, makes no AI call, publishes nothing (services/photo_test)."""
+    if not photo_test.valid_id(aid):
+        raise HTTPException(404, "article_not_found")
     a = db.one("select kind from articles where id = %s", [aid])
     if not a:
         raise HTTPException(404, "article_not_found")
@@ -371,11 +373,11 @@ def run_photo_test(aid: str, user: dict = Depends(require("edit_content"))):
     try:
         return photo_test.run(aid, user)
     except photo_test.Busy:
-        raise HTTPException(409, "test_already_running")
+        raise HTTPException(409, "Test fotografija je već u toku (jedan po jedan na serveru). Pokušaj ponovo za minut-dva.")
 
 
 @router.get("/articles/{aid}/photo-test")
-def last_photo_test(aid: str, user: dict = Depends(require("read"))):
+def last_photo_test(aid: str, user: dict = Depends(require("edit_content"))):
     return photo_test.last(aid) or {}
 
 

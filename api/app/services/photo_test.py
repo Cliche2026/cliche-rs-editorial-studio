@@ -20,6 +20,8 @@ import io
 import json
 import re
 import threading
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlsplit
@@ -35,8 +37,34 @@ PER_PRODUCT = 5          # photos taken from one product page, as in production 
 MAX_REJECTED = 12        # rejected photos listed per product
 PREVIEW_PX = 320
 LABEL = "Nepotvrđen kandidat"   # no visual check in the test: never shown as a confirmed original
+# limits that keep the test light on the 4 GB server (owner's check 2026-12-17)
+WORKERS = 2              # products read at the same time
+REQUEST_TIMEOUT = 15     # seconds per page or photo
+DEADLINE = 120           # seconds for the whole test; what is left after it is reported as skipped
+MAX_TEST_BYTES = 120_000_000   # downloaded in one test (pages + photos); then the remaining photos are skipped
+MAX_IMAGE_BYTES = 15_000_000   # one photo, as in production
 _running: set[str] = set()
 _lock = threading.Lock()
+
+
+class _Budget:
+    """Time and bytes for one test, shared by its workers."""
+
+    def __init__(self) -> None:
+        self.until = time.monotonic() + DEADLINE
+        self.bytes = 0
+        self._l = threading.Lock()
+
+    def left(self) -> str | None:
+        if time.monotonic() > self.until:
+            return f"preskočeno: test je dostigao vremensko ograničenje od {DEADLINE} s"
+        if self.bytes >= MAX_TEST_BYTES:
+            return f"preskočeno: test je već preuzeo {MAX_TEST_BYTES // 1_000_000} MB"
+        return None
+
+    def add(self, n: int) -> None:
+        with self._l:
+            self.bytes += n
 
 
 class Busy(Exception):
@@ -47,7 +75,16 @@ def _path(article_id: str) -> str:
     return f"tests/photo/{article_id}.json"
 
 
+def valid_id(article_id: str) -> bool:
+    try:
+        return str(uuid.UUID(article_id)) == article_id.lower()
+    except (ValueError, AttributeError):
+        return False
+
+
 def last(article_id: str) -> dict | None:
+    if not valid_id(article_id):   # the id becomes a file name: only a real UUID
+        return None
     p = storage.resolve(_path(article_id))
     return json.loads(p.read_text()) if p else None
 
@@ -104,12 +141,36 @@ def _skip_reason(src: str, width: int) -> str | None:
     return None
 
 
-def _preview(data: bytes) -> str:
-    return "data:image/jpeg;base64," + base64.b64encode(images.thumbnail(data, PREVIEW_PX)).decode()
+def _measure_and_preview(data: bytes) -> tuple[int, int, str]:
+    """(width, height, preview) with the same checks as production (a real image, not too large, at least MIN_WIDTH),
+    but without decoding the full photo: JPEGs are decoded at a reduced size (draft), so a 60 MP photo needs a few MB."""
+    try:
+        img = Image.open(io.BytesIO(data))
+        w, h = img.size
+    except Exception as e:  # noqa: BLE001
+        raise images.ImageRejected(f"nije ispravna slika: {str(e)[:80]}") from e
+    if w * h > images.MAX_PIXELS:
+        raise images.ImageRejected(f"slika je prevelika ({w}x{h})")
+    if w < images.MIN_WIDTH:
+        raise images.ImageRejected(f"slika je premala ({w}x{h}); najmanje {images.MIN_WIDTH} px širine")
+    try:
+        img.draft("RGB", (PREVIEW_PX, PREVIEW_PX))
+        img = img.convert("RGB")
+        img.thumbnail((PREVIEW_PX, PREVIEW_PX * 2))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=70)
+    except Exception as e:  # noqa: BLE001
+        raise images.ImageRejected(f"nije ispravna slika: {str(e)[:80]}") from e
+    return w, h, "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+def _web(u: str) -> bool:
+    return isinstance(u, str) and u.startswith(("https://", "http://"))
 
 
 # ------------------------------------------------------------------ one product
-def _check_product(prod: dict, heading: str | None, media: set[str]) -> dict:
+def _check_product(prod: dict, heading: str | None, media: set[str], budget: _Budget | None = None) -> dict:
+    budget = budget or _Budget()
     label = f"{prod.get('brand', '')} {prod.get('name', '')}".strip()
     out = {"product": label, "brand": prod.get("brand") or "", "name": prod.get("name") or "", "url": prod.get("url"),
            "heading": heading, "pages": [], "candidates": [], "rejected": [], "rights": None, "reason": ""}
@@ -125,8 +186,12 @@ def _check_product(prod: dict, heading: str | None, media: set[str]) -> dict:
         out["reason"] = "link vodi na medijski sajt; odatle se slike ne preuzimaju"
         out["pages"].append({"url": url, "result": "nije otvarano (medijski sajt)"})
         return out
+    if (stop := budget.left()):
+        out["reason"] = stop
+        return out
     try:
-        body, ctype, final = images._get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
+        body, ctype, final = images._get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES, timeout=REQUEST_TIMEOUT)
+        budget.add(len(body))
     except (images.ImageRejected, UnsafeUrl) as e:
         out["pages"].append({"url": url, "result": str(e)[:160], "ok": False})
         out["reason"] = f"stranica proizvoda se nije otvorila: {str(e)[:120]}"
@@ -159,19 +224,22 @@ def _check_product(prod: dict, heading: str | None, media: set[str]) -> dict:
     for im in pp.imgs:
         u = urljoin(final, im["src"].strip())
         why = _skip_reason(im["src"], im["width"])
-        if why and u not in cand_urls and len(out["rejected"]) < MAX_REJECTED * 2:
+        if why and _web(u) and u not in cand_urls and len(out["rejected"]) < MAX_REJECTED * 2:
             out["rejected"].append({"image_url": u, "reason": why})
 
     for c in taken:
         item = {"label": LABEL, "image_url": c["image_url"], "page_url": c["page_url"], "publisher": c.get("publisher"),
                 "page_title": c.get("page_title"), "alt": c.get("alt") or ""}
+        if (stop := budget.left()):
+            out["rejected"].append({"image_url": c["image_url"], "reason": stop})
+            continue
         try:
             data, _, _ = images._get(c["image_url"], "image/avif,image/webp,image/jpeg,image/png,image/*;q=0.8",
-                                     images.MAX_IMAGE_BYTES)
-            with Image.open(io.BytesIO(data)) as im:
-                w, h = im.size
-            images.normalize(data)   # the same checks production makes (real image, size limits, at least MIN_WIDTH)
-            item.update(width=w, height=h, preview=_preview(data))
+                                     MAX_IMAGE_BYTES, timeout=REQUEST_TIMEOUT)
+            budget.add(len(data))
+            w, h, preview = _measure_and_preview(data)
+            del data
+            item.update(width=w, height=h, preview=preview)
         except Exception as e:  # noqa: BLE001 - a photo that can't be used is listed with its reason
             out["rejected"].append({"image_url": c["image_url"], "reason": str(e)[:140]})
             continue
@@ -217,7 +285,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
     from ..agents import handlers as h   # read-only helpers (which heading belongs to which product)
 
     with _lock:
-        if article_id in _running:
+        if _running:   # one test at a time on the whole server: it stays light next to the production work
             raise Busy()
         _running.add(article_id)
     try:
@@ -240,14 +308,16 @@ def run(article_id: str, user: dict | None = None) -> dict:
                 next((hd for hd in headings if brand and brand in images._norm(hd)), None)
         media = images.media_hosts() | h._article_hosts(v)
 
+        budget = _Budget()
+
         def one(p: dict) -> dict:
             label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
             try:
-                return _check_product(p, heading_for(p), media)
+                return _check_product(p, heading_for(p), media, budget)
             except Exception as e:  # noqa: BLE001 - one product never breaks the whole test
                 return {"product": label, "url": p.get("url"), "pages": [], "candidates": [], "rejected": [],
                         "reason": f"greška u testu: {str(e)[:120]}"}
-        with ThreadPoolExecutor(max_workers=3) as ex:
+        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
             results = list(ex.map(one, products))
         package = _package(article_id, slots)
         summary = {"products": len(products), "with_candidates": sum(1 for r in results if r["candidates"]),
@@ -256,7 +326,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
                    "without": sum(1 for r in results if not r["candidates"]), "confirmed_in_test": 0,
                    "package_originals": package["originals"], "package_ai": package["ai"],
                    "package_empty": package["empty_product_slots"]}
-        report = {"article_id": str(article_id), "headline": v["headline"], "version_no": v["version_no"],
+        report = {"article_id": str(article_id), "downloaded_mb": round(budget.bytes / 1_000_000, 1), "headline": v["headline"], "version_no": v["version_no"],
                   "ran_at": datetime.now(timezone.utc).isoformat(), "by": (user or {}).get("name"),
                   "summary": summary, "package": package, "products": results,
                   "rules": ["Ništa u tekstu, slikama ni objavama nije promenjeno.", "Nijedan AI poziv: test je besplatan.",

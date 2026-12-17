@@ -54,10 +54,10 @@ class ImageRejected(Exception):
     pass
 
 
-def _get(url: str, accept: str, limit: int) -> tuple[bytes, str, str]:
+def _get(url: str, accept: str, limit: int, timeout: float | None = None) -> tuple[bytes, str, str]:
     """Public-internet GET like a browser (services/webget), with a size limit. Returns (body, content-type, final url)."""
     try:
-        page = webget.get(url, accept, limit)
+        page = webget.get(url, accept, limit, timeout=timeout)
     except webget.TooLarge as e:
         raise ImageRejected("datoteka je prevelika") from e
     except UnsafeUrl:

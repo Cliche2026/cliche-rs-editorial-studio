@@ -160,3 +160,38 @@ def test_page_candidates_unchanged_by_refactor(monkeypatch):
     page = b"<html><head><meta property='og:image' content='/a.jpg'></head></html>"
     monkeypatch.setattr(images, "_get", lambda url, accept, limit: (page, "text/html", url))
     assert [x["image_url"] for x in images.page_candidates("https://b.test/p", brand=True)] == ["https://b.test/a.jpg"]
+
+
+def test_limits_time_and_bytes(site, owner_headers, monkeypatch):
+    aid = _article(site)
+    monkeypatch.setattr(photo_test, "DEADLINE", -1)
+    rep = c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers).json()
+    assert all(not p["pages"] for p in rep["products"] if p.get("url"))
+    assert all("vremensko ograničenje" in p["reason"] for p in rep["products"] if p.get("url"))
+    monkeypatch.setattr(photo_test, "DEADLINE", 120)
+    monkeypatch.setattr(photo_test, "MAX_TEST_BYTES", 1)   # the page counts; its photos are then skipped
+    rep = c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers).json()
+    volvo = rep["products"][0]
+    assert not volvo["candidates"] and any("MB" in r["reason"] for r in volvo["rejected"])
+
+
+def test_one_test_on_the_whole_server_and_ids(site, owner_headers):
+    aid, other = _article(site), _article(site)
+    photo_test._running.add(other)
+    try:
+        r = c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers)
+        assert r.status_code == 409 and "jedan po jedan" in r.json()["detail"]
+    finally:
+        photo_test._running.discard(other)
+    assert c.get("/api/articles/..%2F..%2Fcache/photo-test", headers=owner_headers).status_code in (404, 200)
+    assert photo_test.last("../../cache/x") is None and not photo_test.valid_id("../x")
+    assert c.post("/api/articles/not-a-uuid/photo-test", headers=owner_headers).status_code == 404
+
+
+def test_large_photo_preview_is_light():
+    b = io.BytesIO()
+    Image.new("RGB", (6000, 4000), (10, 20, 30)).save(b, "JPEG", quality=80)
+    w, h, prev = photo_test._measure_and_preview(b.getvalue())
+    assert (w, h) == (6000, 4000) and prev.startswith("data:image/jpeg;base64,") and len(prev) < 40_000
+    with pytest.raises(images.ImageRejected, match="premala"):
+        photo_test._measure_and_preview(_jpeg(500, 300))
