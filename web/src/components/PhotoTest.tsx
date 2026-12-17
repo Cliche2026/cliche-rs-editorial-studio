@@ -1,0 +1,105 @@
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, post } from "../api";
+import { ErrorBox, Modal, dt, useAsync } from "./ui";
+
+// Owner 2026-12-17: Nina's photo search tested on one existing article. Changes nothing, no AI call, no publishing.
+
+const MATCH: Record<string, [string, string]> = {
+  da: ["badge-ok", "naziv se poklapa"], "delimično": ["badge-gold", "naziv se delimično poklapa"], ne: ["", "naziv se ne vidi u opisu"],
+};
+
+function Stat({ n, label, tone = "" }: { n: number | string; label: string; tone?: string }) {
+  return <div className="rounded-xl border border-[var(--color-line)] bg-white p-3">
+    <div className={`serif text-3xl leading-none ${tone}`}>{n}</div><div className="text-xs text-[var(--color-muted)] mt-1">{label}</div></div>;
+}
+
+const host = (u?: string) => { try { return new URL(u || "").hostname.replace(/^www\./, ""); } catch { return u || ""; } };
+
+function Product({ p }: { p: any }) {
+  const ok = p.candidates?.length > 0;
+  return (
+    <div className="rounded-xl border border-[var(--color-line)] bg-white p-4">
+      <div className="flex flex-wrap items-center gap-2 mb-2">
+        <span className={`badge ${ok ? "badge-ok" : "badge-err"}`}>{ok ? `${p.candidates.length} ${p.candidates.length === 1 ? "kandidat" : "kandidata"}` : "nema fotografije"}</span>
+        <b className="serif text-lg">{p.product}</b>
+      </div>
+      {p.heading ? <div className="text-xs text-[var(--color-muted)]">Mesto u tekstu: posle „{p.heading}“</div>
+        : p.placement_note && <div className="text-xs text-[var(--color-warn)]">{p.placement_note}</div>}
+      {!ok && p.reason && <p className="text-sm text-[var(--color-err)] mt-2">Zašto: {p.reason}</p>}
+
+      {p.pages?.length > 0 && <div className="mt-3 text-sm"><div className="label">Otvorene stranice</div>
+        {p.pages.map((g: any, i: number) => <div key={i} className="flex gap-2 items-baseline">
+          <span className={g.ok === false ? "text-[var(--color-err)]" : "text-[var(--color-ok)]"}>{g.ok === false ? "✗" : "✓"}</span>
+          <a href={g.final_url || g.url} target="_blank" rel="noreferrer noopener" className="underline break-all">{host(g.final_url || g.url)}</a>
+          <span className="text-[var(--color-muted)]">{g.result}</span></div>)}</div>}
+
+      {ok && <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-3 mt-3">{p.candidates.map((c: any, i: number) => (
+        <div key={i} className="rounded-lg border border-[var(--color-line)] overflow-hidden">
+          <img src={c.preview} alt={c.alt || p.product} className="w-full aspect-[4/3] object-cover bg-[var(--color-ivory-2)]" />
+          <div className="p-2 text-xs space-y-1">
+            <div className="flex flex-wrap gap-1"><span className="badge badge-gold">{c.label}</span>
+              <span className={`badge ${MATCH[c.name_match]?.[0] || ""}`}>{MATCH[c.name_match]?.[1]}</span></div>
+            <div><b>{c.width} × {c.height} px</b></div>
+            <div><a href={c.page_url} target="_blank" rel="noreferrer noopener" className="underline">izvorna stranica</a> · <a href={c.image_url} target="_blank" rel="noreferrer noopener" className="underline">fotografija</a></div>
+          </div></div>))}</div>}
+
+      {p.rights && <div className="mt-3 text-xs rounded-lg bg-[var(--color-ivory)] border border-[var(--color-line)] p-2">
+        <b>Prava korišćenja ({p.rights.kind}):</b> {p.rights.note}
+        {p.rights.page_says?.length > 0 ? <div className="mt-1">Stranica navodi: {p.rights.page_says.join(" · ")}</div>
+          : <div className="mt-1 text-[var(--color-muted)]">Stranica ne navodi licencu: potrebna je dodatna provera.</div>}</div>}
+
+      {p.rejected?.length > 0 && <details className="mt-3 text-xs"><summary className="cursor-pointer text-[var(--color-muted)]">Odbačene fotografije ({p.rejected.length})</summary>
+        <ul className="mt-1 space-y-1">{p.rejected.map((r: any, i: number) => <li key={i}>
+          <a href={r.image_url} target="_blank" rel="noreferrer noopener" className="underline break-all">{r.image_url.split("/").pop()?.slice(0, 60) || r.image_url}</a> — {r.reason}</li>)}</ul></details>}
+    </div>);
+}
+
+export function PhotoTestReport({ r }: { r: any }) {
+  const s = r.summary, pk = r.package;
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-[var(--color-muted)]">Test od {dt(r.ran_at)}{r.by ? ` · ${r.by}` : ""} · verzija teksta v{r.version_no}</p>
+      <div>
+        <div className="kicker mb-2">Probni nalaz</div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+          <Stat n={s.products} label="proizvoda u tekstu" />
+          <Stat n={s.with_candidates} label="sa pronađenim kandidatima" tone="text-[var(--color-ok)]" />
+          <Stat n={s.without} label="bez fotografije" tone={s.without ? "text-[var(--color-err)]" : ""} />
+          <Stat n={s.confirmed_in_test} label="potvrđeno u testu (test ne radi vizuelnu proveru)" />
+        </div>
+      </div>
+      <div>
+        <div className="kicker mb-2">Postojeći paket (slike koje su sada u tekstu)</div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+          <Stat n={pk.originals} label="originalne fotografije brenda" tone="text-[var(--color-ok)]" />
+          <Stat n={pk.empty_product_slots} label={`prazna mesta za proizvode (od ${pk.product_slots})`} tone={pk.empty_product_slots ? "text-[var(--color-err)]" : ""} />
+          <Stat n={pk.ai} label="AI fotografije" tone={pk.ai ? "text-[var(--color-warn)]" : ""} />
+          <Stat n={pk.stock + pk.owner_uploads} label="Pixabay i tvoje fotografije" />
+        </div>
+        {pk.featured === "ai" && <p className="text-xs text-[var(--color-warn)] mt-2">Naslovna fotografija ovog paketa je AI.</p>}
+      </div>
+      <div className="text-xs rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2">
+        Svi pronađeni kandidati su <b>nepotvrđeni</b>: test ne plaća AI pregled slika, pa ne može da potvrdi da je na slici baš taj model ili varijanta.
+        Oznaka „naziv se poklapa“ znači samo da se naziv proizvoda vidi u opisu, nazivu fajla ili naslovu stranice.</div>
+      <div className="space-y-3">{r.products.map((p: any, i: number) => <Product key={i} p={p} />)}</div>
+      <ul className="text-xs text-[var(--color-muted)] list-disc ml-5">{r.rules.map((x: string) => <li key={x}>{x}</li>)}</ul>
+    </div>);
+}
+
+export function PhotoTestButton({ id }: { id: string }) {
+  const [open, setOpen] = useState(false); const a = useAsync(); const qc = useQueryClient();
+  const { data } = useQuery({ queryKey: ["photo-test", id], queryFn: () => api(`/api/articles/${id}/photo-test`) });
+  const has = data && data.summary;
+  const run = () => a.run(async () => { const r = await post(`/api/articles/${id}/photo-test`); qc.setQueryData(["photo-test", id], r); setOpen(true); });
+  return (<>
+    <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={run}>{a.busy ? "Nina testira… (do 2 min)" : "Testiraj pronalaženje fotografija"}</button>
+    {has && !a.busy && <button className="text-xs underline text-[var(--color-muted)]" onClick={() => setOpen(true)}>
+      Poslednji test: {data.summary.with_candidates}/{data.summary.products} proizvoda sa kandidatima ({dt(data.ran_at)})</button>}
+    <ErrorBox error={a.error} />
+    <p className="text-xs text-[var(--color-muted)]">Besplatno. Ne menja tekst ni slike, ne pokreće druge agente i ništa ne objavljuje.</p>
+    <Modal open={open && !!has} onClose={() => setOpen(false)} title="Test pronalaženja fotografija" wide>
+      {has && <PhotoTestReport r={data} />}
+    </Modal>
+  </>);
+}

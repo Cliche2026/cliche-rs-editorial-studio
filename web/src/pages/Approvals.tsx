@@ -6,6 +6,7 @@ import { api, patch, post } from "../api";
 import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
+import { PhotoTestButton } from "../components/PhotoTest";
 import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
 
 export default function Approvals() {
@@ -155,6 +156,8 @@ export function ApprovalDetail() {
               {inReview && <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/regenerate-visuals`)}>Nove vizuale</button>}
               <UploadImage id={id!} onDone={refresh} />
             </div></Card>}
+          {can(u, "edit_content") && art.kind === "article" && <Card title="Nina · test fotografija">
+            <div className="grid gap-2"><PhotoTestButton id={id!} /></div></Card>}
           <Card title="Podaci">
             <div className="text-sm space-y-1">
               <div>AI trošak: <b>{eur(data.cost_eur, 4)}</b></div>

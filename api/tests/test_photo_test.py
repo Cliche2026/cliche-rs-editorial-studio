@@ -1,0 +1,162 @@
+"""Owner 2026-12-17: "Testiraj pronalaženje fotografija" runs Nina's product photo search on one existing article and
+changes nothing: no text, photo, visual or social post, no agent run, no AI call, no publication."""
+import http.server
+import io
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+from psycopg.types.json import Jsonb
+
+from app import db
+from app.main import app
+from app.services import images, photo_test, webget
+
+c = TestClient(app)
+
+
+@pytest.fixture
+def owner_headers():
+    from app.security import hash_password
+    u = db.one("""insert into app_users(email, name, password_hash, role) values ('owner-foto@test.rs', 'Vlasnica', %s, 'owner')
+                  on conflict (email) do update set name = 'Vlasnica' returning *""", [hash_password("Lozinka-123")])
+    r = c.post("/api/auth/login", json={"email": u["email"], "password": "Lozinka-123"})
+    return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
+def _jpeg(w, h) -> bytes:
+    b = io.BytesIO()
+    Image.new("RGB", (w, h), (90, 100, 110)).save(b, "JPEG")
+    return b.getvalue()
+
+
+PAGES = {
+    "/xc90": (200, "text/html", b"""<html><head><title>Volvo XC90 Nordic Core</title>
+      <meta property="og:image" content="/media/xc90-nordic-core-front.jpg"></head><body>
+      <img src="/media/logo-volvo.png"><img src="/media/thumb.jpg" width="300">
+      <img src="/media/xc90-interior.jpg" alt="XC90 enterijer" width="1600"></body></html>"""),
+    "/media/xc90-nordic-core-front.jpg": (200, "image/jpeg", _jpeg(2400, 1350)),
+    "/media/xc90-interior.jpg": (200, "image/jpeg", _jpeg(600, 400)),   # says 1600 on the page, is really 600 px
+    "/q7": (403, "text/html", b"Access Denied"),
+}
+
+
+class _H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        status, ctype, body = PAGES.get(self.path, (404, "text/html", b""))
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def site(monkeypatch):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(webget, "check_public_url", lambda url: "127.0.0.1")
+    yield f"http://www.volvocars.test:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+BODY = """Uvod.
+
+## Volvo XC90 Nordic Core za porodicu
+
+Tekst.
+
+## Audi Q7 za duge vožnje
+
+Tekst.
+
+## Lexus NX za grad
+
+Tekst."""
+
+
+def _article(base: str) -> str:
+    a = db.one("insert into articles(kind, title, state) values ('article', 'Porodični auto', 'awaiting_approval') returning id")
+    extra = {"products": [
+        {"brand": "Volvo", "name": "XC90 Nordic Core", "url": base + "/xc90", "link_ok": True},
+        {"brand": "Audi", "name": "Q7", "url": base + "/q7", "link_ok": True},
+        {"brand": "Lexus", "name": "NX 350h", "link_ok": False},
+    ]}
+    vid = db.val("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title,
+                    meta_description, sources, extra) values (%s, 0, 'agent', 'Porodični auto', %s, %s, 'SEO', 'Meta', '[]', %s)
+                    returning id""", [a["id"], BODY, "auto-" + str(a["id"])[:8], Jsonb(extra)])
+    db.exec("update articles set current_version_id = %s where id = %s", [vid, a["id"]])
+    return str(a["id"])
+
+
+def _state(aid: str) -> tuple:
+    return (db.val("select count(*) from visual_assets where article_id = %s", [aid]),
+            db.val("select count(*) from agent_runs"), db.val("select count(*) from social_posts where article_id = %s", [aid]),
+            db.val("select current_version_id::text || state::text from articles where id = %s", [aid]),
+            db.val("select count(*) from publication_jobs"))
+
+
+def test_photo_test_reports_and_changes_nothing(site, owner_headers):
+    aid = _article(site)
+    before = _state(aid)
+    r = c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers)
+    assert r.status_code == 200, r.text
+    rep = r.json()
+    assert _state(aid) == before, "test ne sme ništa da promeni"
+
+    s = rep["summary"]
+    assert (s["products"], s["with_candidates"], s["candidates"], s["without"], s["confirmed_in_test"]) == (3, 1, 1, 2, 0)
+    volvo, audi, lexus = rep["products"]
+    cand = volvo["candidates"][0]
+    assert cand["label"] == "Nepotvrđen kandidat" and (cand["width"], cand["height"]) == (2400, 1350)
+    assert cand["preview"].startswith("data:image/jpeg;base64,") and cand["page_url"].endswith("/xc90")
+    assert cand["name_match"] == "da"   # "xc90 nordic core" in the file name
+    reasons = " | ".join(x["reason"] for x in volvo["rejected"])
+    assert "logo" in reasons and "premala na stranici (300 px" in reasons and "premala (600x400)" in reasons
+    assert volvo["heading"] == "Volvo XC90 Nordic Core za porodicu" and volvo["rights"]["kind"] == "brend"
+    assert "403" in audi["reason"] and audi["pages"][0]["ok"] is False
+    assert "nije radio" in lexus["reason"] and not lexus["pages"]
+    assert lexus["heading"] == "Lexus NX za grad" and "placement_note" not in lexus
+    assert rep["package"]["product_slots"] == 2 and rep["package"]["empty_product_slots"] == 2
+
+    # the last test can be opened again without running it
+    again = c.get(f"/api/articles/{aid}/photo-test", headers=owner_headers).json()
+    assert again["summary"] == s and again["ran_at"] == rep["ran_at"]
+
+
+def test_no_ai_call_is_possible(site, monkeypatch, owner_headers):
+    from app.agents import handlers as h
+    monkeypatch.setattr(h, "run_agent", lambda *a, **k: pytest.fail("test fotografija ne sme da pozove AI"))
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: pytest.fail("test fotografija ne sme da pravi AI sliku"))
+    aid = _article(site)
+    assert c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers).status_code == 200
+
+
+def test_one_test_at_a_time_and_only_articles(site, owner_headers):
+    aid = _article(site)
+    photo_test._running.add(aid)
+    try:
+        assert c.post(f"/api/articles/{aid}/photo-test", headers=owner_headers).status_code == 409
+    finally:
+        photo_test._running.discard(aid)
+    hid = db.val("insert into articles(kind, title, state) values ('horoscope', 'H', 'awaiting_approval') returning id")
+    assert c.post(f"/api/articles/{hid}/photo-test", headers=owner_headers).status_code == 409
+
+
+def test_name_match_is_text_only():
+    p = {"name": "NX 350h"}
+    # the page title is shared by every photo of the page, so it proves nothing about one photo
+    assert photo_test._name_match(p, {"image_url": "https://lexus.test/hero.jpg", "page_title": "Lexus NX 350h"})[0] == "ne"
+    assert photo_test._name_match(p, {"image_url": "https://lexus.test/nx-350h-white.jpg"})[0] == "da"
+    assert photo_test._name_match(p, {"image_url": "https://lexus.test/nx-front.jpg"})[0] == "delimično"
+    assert photo_test._name_match(p, {"image_url": "https://lexus.test/hero.jpg"})[0] == "ne"
+
+
+def test_page_candidates_unchanged_by_refactor(monkeypatch):
+    page = b"<html><head><meta property='og:image' content='/a.jpg'></head></html>"
+    monkeypatch.setattr(images, "_get", lambda url, accept, limit: (page, "text/html", url))
+    assert [x["image_url"] for x in images.page_candidates("https://b.test/p", brand=True)] == ["https://b.test/a.jpg"]

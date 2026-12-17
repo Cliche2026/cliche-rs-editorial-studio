@@ -192,6 +192,11 @@ def page_candidates(page_url: str, *, brand: bool = False, follow: list[str] | N
     body, ctype, final = _get(page_url, "text/html,application/xhtml+xml", MAX_PAGE_BYTES)
     if "html" not in ctype.lower():
         return []
+    return candidates_from_html(body, final, brand=brand, follow=follow)
+
+
+def candidates_from_html(body: bytes, final: str, *, brand: bool = False, follow: list[str] | None = None) -> list[dict]:
+    """page_candidates() for a page already downloaded (final = its URL after redirects)."""
     p = _PageParser()
     text = body.decode("utf-8", "replace")
     p.feed(text)
