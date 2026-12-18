@@ -28,6 +28,24 @@ MAX_IMAGES = 80          # photo addresses ranked per page (after placeholders, 
 MAX_RAW = 600            # elements read per page before that (bounded memory and time on huge pages)
 ICON = re.compile(r"(?:^|[/_.-])(?:icons?|sprite|favicon|flag|flags|badge|rating|stars?|arrow|chevron|social|payment|"
                   r"pictogram|piktogram)(?:[/_.-]|$)", re.I)
+# PR 34: social networks, share buttons and payment marks: never a product photo, never downloaded
+SOCIAL = re.compile(r"(?:^|[/_.\s-])(?:facebook|fb|instagram|insta|ig|youtube|yt|tiktok|twitter|x-logo|pinterest|pin|linkedin|"
+                    r"whatsapp|viber|telegram|snapchat|threads|vimeo|share|sharing|social|follow|newsletter|visa|mastercard|"
+                    r"paypal|maestro|amex|app-?store|google-?play|qr)(?:[/_.\s-]|\d|$)", re.I)
+# tracking pixels of analytics and ad services (an address on these hosts is never a photo)
+TRACKING_HOST = re.compile(r"(?:^|\.)(?:facebook\.com|doubleclick\.net|google-analytics\.com|googletagmanager\.com|"
+                           r"googleadservices\.com|bat\.bing\.com|ads\.linkedin\.com|analytics\.\w+\.\w+|t\.co|"
+                           r"pixel\.\w+\.\w+|ct\.pinterest\.com|scorecardresearch\.com|hotjar\.com|criteo\.\w+)$", re.I)
+# page regions that hold navigation, not the product (PR 34): their photos never take the page's identity
+ZONE_TAGS = {"header", "footer", "nav", "aside"}
+ZONE_CLASS = re.compile(r"^(?:site|global|main|page|top|bottom|primary)?[-_]?(?:header|footer|nav|navbar|navigation|menu|"
+                        r"mega-?menu|submenu|breadcrumbs?|social|social-links|share|sharing|share-buttons|cookie|cookies|"
+                        r"newsletter|related|recommendations?|upsell|cross-?sell|recently-viewed|you-may-also-like)$", re.I)
+ZONE_ROLES = {"navigation", "banner", "contentinfo", "menu", "menubar"}
+SMALL = 160              # px: a photo the page declares this small on both sides is an icon or a thumbnail
+SIZE_IN_URL = re.compile(r"(?:^|[/_.,=-])(\d{2,4})x(\d{2,4})(?:[/_.,-]|$)", re.I)
+SIZE_PARAM = re.compile(r"(?:^|[?&;,/])(?:w|width|wid|imwidth)[=_](\d{2,4})(?:$|[&;,/])", re.I)
+SIZE_PARAM_H = re.compile(r"(?:^|[?&;,/])(?:h|height|hei)[=_](\d{2,4})(?:$|[&;,/])", re.I)
 MAX_LINKS = 400
 MAX_SCRIPT_URLS = 40
 CARD_TEXT = 300           # characters of a card's words kept per photo
@@ -59,6 +77,7 @@ CARD_CLASS = re.compile(r"card|product|tile|item|teaser|grid-cell|model|swatch|v
 VOID = {"img", "source", "meta", "link", "br", "hr", "input", "wbr", "area", "base", "col", "embed", "param", "track"}
 TEXT_SKIP = {"script", "style", "noscript", "template", "svg"}
 KIND_RANK = {"product": 0}
+STYLESHEET_HOW = "CSS grafika (stilovi stranice)"   # PR 34: from a <style> block, tied to no element of the page
 
 
 def is_image_url(u: str) -> bool:
@@ -77,6 +96,48 @@ def is_presumed_placeholder(u: str) -> bool:
 def is_placeholder(u: str) -> bool:
     """Either kind: used to prefer an element's real address over a stand-in."""
     return is_safe_placeholder(u) or is_presumed_placeholder(u)
+
+
+def declared_size(url: str, width: int = 0, height: int = 0) -> tuple[int, int]:
+    """(width, height) the page or the address declares for a photo BEFORE it is downloaded (attributes, a srcset
+    width, "200x113" or "w=200" in the address); 0 when unknown. Only a hint: the downloaded file decides."""
+    p = urlsplit(url)
+    w, h = width, height
+    m = SIZE_IN_URL.search(p.path) or SIZE_IN_URL.search(p.query)
+    if m and not (w or h):
+        w, h = int(m.group(1)), int(m.group(2))
+    if not w and (m2 := SIZE_PARAM.search("?" + p.query) or SIZE_PARAM.search(p.path)):
+        w = int(m2.group(1))
+    if not h and (m3 := SIZE_PARAM_H.search("?" + p.query) or SIZE_PARAM_H.search(p.path)):
+        h = int(m3.group(1))
+    return w, h
+
+
+def is_tracking(url: str) -> bool:
+    return bool(TRACKING_HOST.search(urlsplit(url).hostname or ""))
+
+
+def icon_reason(url: str, rec: dict, a: dict | None = None) -> str:
+    """Why a photo address is surely an icon, not a product photo ("" when it may be a photo), decided from the
+    address, its words and the size the page declares, without downloading it (PR 34). A small product photo is NOT
+    an icon: it is a lead to a larger original and is handled by the ranking."""
+    path = urlsplit(url).path
+    words = " ".join([path.rsplit("/", 2)[-1] if "/" in path else path, rec.get("alt") or "", rec.get("title") or "",
+                      (a or {}).get("class", "") if a else ""])
+    w, h = rec.get("dw") or 0, rec.get("dh") or 0
+    big = w >= 600 or h >= 600
+    if is_tracking(url):
+        return "praćenje posete (tracking piksel)"
+    if 0 < w <= 4 and 0 < h <= 4:
+        return "piksel za praćenje"
+    if SOCIAL.search(words) and not big:
+        return "ikonica društvene mreže, deljenja ili plaćanja"
+    small = (0 < w <= SMALL and (h == 0 or h <= SMALL)) or (0 < h <= SMALL // 2 and w == 0)
+    if ICON.search(path) and (small or not rec.get("alt")):
+        return "ikonica, sprite ili navigacijska grafika"
+    if 0 < w <= 100 and 0 < h <= 100:
+        return f"sićušna grafika ({w}×{h})"
+    return ""
 
 
 def parse_srcset(v: str) -> list[tuple[str, float]]:
@@ -133,8 +194,10 @@ class _Reader(HTMLParser):
                "noscript": self._noscript > 0, "placeholder_of": placeholder_of, "card": "", "card_id": id(card) if card else 0,
                "attrs": " ".join(str(v) for k, v in a.items() if k.startswith("data-") and len(str(v)) < 60)[:200]}
         rec["ids"] = {k.removeprefix("data-"): str(a[k]).strip()[:40] for k in ID_ATTRS if str(a.get(k, "")).strip()}
-        small = 0 < width <= 128 or str(a.get("height", "")).isdigit() and 0 < int(a["height"]) <= 128
-        rec["icon"] = bool(ICON.search(urlsplit(url).path)) and (small or not rec["alt"])
+        height = int(a["height"]) if str(a.get("height", "")).isdigit() else 0
+        rec["zone"] = next((e["zone"] for e in reversed(self.stack) if e.get("zone")), "")
+        rec["dw"], rec["dh"] = declared_size(url, width, height)
+        rec["icon"] = icon_reason(url, rec, a)
         if card is not None:
             card["imgs"].append(len(self.imgs))
         if self._link is not None:
@@ -187,6 +250,19 @@ class _Reader(HTMLParser):
                   + [u for u in real[:1] if u != best],
                   placeholder_of="")
 
+    def _zone(self, tag: str, a: dict) -> str:
+        """header / footer / nav / menu … when this element is a navigation region of the page (not inside the main
+        content: a <header> of an <article> or <main> is the content's own heading)."""
+        in_main = any(e["tag"] in ("main", "article") for e in self.stack)
+        if tag in ZONE_TAGS and not in_main:
+            return tag
+        if (a.get("role") or "").lower() in ZONE_ROLES and not in_main:
+            return a["role"].lower()
+        for tok in (a.get("class", "") + " " + a.get("id", "")).split():
+            if ZONE_CLASS.match(tok):
+                return tok.lower()[:30]
+        return ""
+
     # ---------------------------------------------------------------- parser events
     def handle_starttag(self, tag: str, attrs: list) -> None:
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -214,7 +290,7 @@ class _Reader(HTMLParser):
         if tag not in VOID:
             cls = a.get("class", "") + " " + a.get("id", "")
             card = tag in CARD_TAGS or bool(CARD_CLASS.search(cls)) or "itemtype" in a and "Product" in a.get("itemtype", "")
-            self.stack.append({"tag": tag, "card": card, "text": "", "imgs": []})
+            self.stack.append({"tag": tag, "card": card, "text": "", "imgs": [], "zone": self._zone(tag, a)})
             if len(self.stack) > 300:
                 self.stack.pop(0)
 
@@ -390,7 +466,11 @@ def read(html: str, final_url: str) -> dict:
             return
         if rec.get("icon"):
             if len(set_aside["icons"]) < 10:
-                set_aside["icons"].append(u)
+                set_aside["icons"].append({"url": u, "why": rec["icon"]})
+            set_aside["icon_count"] = set_aside.get("icon_count", 0) + 1
+            return
+        if is_tracking(u):
+            set_aside["placeholders"].append(u) if len(set_aside["placeholders"]) < 10 else None
             return
         old = by_url.get(u)
         if old is None:
@@ -408,6 +488,9 @@ def read(html: str, final_url: str) -> dict:
                 old[k] = rec[k]
         old["ids"] = {**(rec.get("ids") or {}), **(old.get("ids") or {})}
         old["width"] = max(old.get("width") or 0, rec.get("width") or 0)
+        old["dw"], old["dh"] = max(old.get("dw") or 0, rec.get("dw") or 0), max(old.get("dh") or 0, rec.get("dh") or 0)
+        if not rec.get("zone"):
+            old["zone"] = ""    # met in the page's content too: not only navigation
         old["larger"] = list(dict.fromkeys((old.get("larger") or []) + [x for x in rec.get("larger") or [] if x != u]))
         if rec.get("ld_product"):
             if not old.get("ld_product"):
@@ -417,8 +500,12 @@ def read(html: str, final_url: str) -> dict:
                 old.setdefault("ld_conflict", [old["ld_product"]["name"]]).append(rec["ld_product"]["name"])
 
     def plain(url: str, how: str, **kw) -> dict:
-        return {"url": urljoin(final_url, url), "how": how, "alt": kw.get("alt", ""), "title": "", "width": 0, "larger": [],
-                "noscript": False, "placeholder_of": "", "card": kw.get("card", ""), "card_id": 0, "attrs": ""}
+        u = urljoin(final_url, url)
+        rec = {"url": u, "how": how, "alt": kw.get("alt", ""), "title": "", "width": 0, "larger": [],
+               "noscript": False, "placeholder_of": "", "card": kw.get("card", ""), "card_id": 0, "attrs": "", "zone": ""}
+        rec["dw"], rec["dh"] = declared_size(u)
+        rec["icon"] = icon_reason(u, rec)
+        return rec
 
     for k in ("og:image:secure_url", "og:image", "twitter:image", "image"):
         if r.meta.get(k) and not is_placeholder(r.meta[k]):
@@ -438,7 +525,11 @@ def read(html: str, final_url: str) -> dict:
     for css in r.styles:
         for m in CSS_BG.finditer(css):
             if not is_placeholder(m.group(1)):
-                add(plain(m.group(1), "CSS pozadina"))
+                rec = plain(m.group(1), STYLESHEET_HOW)
+                rule = css[max(css.rfind("{", 0, m.start()), m.start() - 400, 0):css.find("}", m.end()) % (len(css) + 1) or len(css)]
+                if not rec["icon"] and re.search(r"background-position\s*:\s*-|sprite", rule, re.I):
+                    rec["icon"] = "CSS sprite (više ikonica u jednoj slici)"
+                add(rec)
     n = 0
     for sc in r.scripts:          # addresses in the page's own data (galleries, Next.js/Nuxt): read as text, never run
         for m in SCRIPT_IMG.finditer(sc):

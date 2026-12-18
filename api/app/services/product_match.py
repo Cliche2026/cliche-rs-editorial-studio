@@ -94,6 +94,17 @@ GENERIC = {"the", "and", "za", "i", "sa", "od", "de", "la", "le", "les", "du", "
            "nova", "novo", "edition", "izdanje", "set", "mini", "travel", "size", "original", "classic", "by", "a", "en",
            "di", "et", "und", "ml", "g", "oz", "spf", "pa", "plus"}
 TYPE_VOCAB: set[str] = set()   # filled below
+# PR 34: words that describe or advertise rather than name (several languages, folded). One of them alone is never
+# evidence of a product: "Complex" in Advanced Night Repair … Complex does not make a Double Wear photo a match.
+WEAK_WORDS = {"advanced", "ultimate", "intense", "intensive", "intensif", "perfect", "perfecting", "expert", "pro", "professional",
+              "care", "skin", "skincare", "daily", "essential", "essentials", "active", "activ", "boost", "booster", "glow",
+              "complex", "complexe", "multi", "recovery", "repair", "repairing", "reparateur", "hydra", "hydrating", "hydration",
+              "hydratant", "hydratante", "moisture", "moisturizing", "moisturising", "ultra", "super", "extra", "total", "age",
+              "anti", "youth", "radiance", "bright", "brightening", "lift", "lifting", "firming", "smooth", "soft", "sensitive",
+              "natural", "pure", "fresh", "light", "deep", "rich", "nourishing", "renewal", "renew", "regenerating", "power",
+              "double", "triple", "long", "lasting", "wear", "longwear", "matte", "limited", "signature", "premium", "luxury",
+              "line", "series", "face", "lice", "facial", "visage", "viso", "gesicht", "treatment", "tretman", "formula",
+              "technology", "system", "collection", "edition", "family", "porodicni"}
 LEVELS = ("tacno", "delimicno", "nepoznato", "pogresno")
 LEVEL_LABEL = {"tacno": "potpuno podudaranje u tekstu", "delimicno": "delimično podudaranje u tekstu",
                "nepoznato": "nepoznato: tekst oko slike ne imenuje proizvod", "pogresno": "pogrešan proizvod po tekstu"}
@@ -149,15 +160,36 @@ class Identity:
         self.types = types_in(set(ws) | set(words(f"{product.get('category') or ''} {product.get('product_type') or ''}")))
         type_vocab = set().union(*TYPE_GROUPS.values())
         mod_vocab = set().union(*MODIFIERS.values())
-        self.modifiers = modifiers_in(set(ws))
+        # PR 34: a modifier word INSIDE a commercial name ("Advanced Night Repair": between two words of the name that
+        # are not product types) is part of the line's name, not proof of a night cream; it counts as a (weak) name word
+        self.line_mods: set[str] = set()
+        line_words: list[str] = []
+        for i, w in enumerate(ws):
+            if w in mod_vocab and 0 < i < len(ws) - 1 and all(
+                    x not in type_vocab and x not in mod_vocab and x not in GENERIC for x in (ws[i - 1], ws[i + 1])):
+                self.line_mods |= modifiers_in({w})
+                line_words.append(w)
+        self.modifiers = modifiers_in(set(ws) - set(line_words))
+        # the type the ARTICLE gives all its products ("5 seruma …"): only to tell another type apart, never required
+        self.context_types = set() if self.types else types_in(set(words(str(product.get("context_type") or ""))))
         self.concentration = concentration_in(name)
         self.codes = [w for w in ws if _code(w)]
         self.numbers = [(ws[i - 1] if i else "", w) for i, w in enumerate(ws) if NUMBER.match(w)
                         and not (i + 1 < len(ws) and ws[i + 1] in ("ml", "g", "l", "oz"))]
         self.volume = volumes_in(f"{name} {product.get('volume') or ''}")
         conc_words = {"edp", "edt", "edc", "eau", "de", "parfum", "toilette", "cologne"} if self.concentration else set()
-        self.distinct = [w for w in ws if w not in GENERIC and w not in type_vocab and w not in mod_vocab and w not in conc_words
-                         and w not in self.codes and not NUMBER.match(w) and (len(w) >= 2) and not w.isdigit()]
+        self.distinct = [w for w in ws if w not in GENERIC and w not in type_vocab and (w not in mod_vocab or w in line_words)
+                         and w not in conc_words and w not in self.codes and not NUMBER.match(w) and (len(w) >= 2) and not w.isdigit()]
+        # PR 34: marketing and descriptive words (Advanced, Complex, Repair, Multi…) are weak: alone they never name a
+        # product; the distinctive words of the name (Génifique, Synchronized, Nordic, Core…) are strong
+        self.weak = [w for w in self.distinct if w in WEAK_WORDS or w in line_words]
+        self.strong = [w for w in self.distinct if w not in self.weak]
+        # model names written in capitals without a number (GLC, EQS, CLA): a same-length name that differs only in its
+        # last letter (GLE, GLA) is another model of the family. Not for a name written all in capitals.
+        raw = re.findall(r"[A-Za-z]+", name)
+        mixed = any(t != t.upper() for t in re.findall(r"[A-Za-z]+", f"{self.brand} {name}"))
+        self.letter_codes = [t.lower() for t in raw if mixed and 3 <= len(t) <= 4 and t.isupper() and t.lower() in ws
+                             and t.lower() not in GENERIC and t.lower() not in type_vocab and t.lower() not in conc_words]
         self.variant_words = [w for w in words(variant) if w not in GENERIC]
         self.variant_label = variant
         self.ids = {k: v for k in ID_KEYS if (v := norm_id(k, product.get(k)))}
@@ -225,36 +257,94 @@ def _hay(text: str) -> tuple[set[str], str]:
     return set(ws), " " + " ".join(ws) + " "
 
 
-def compare(ident: Identity, text: str, file_text: str = "") -> tuple[str, list[str], list[str]]:
-    """(level, what matches, what contradicts) for one piece of text (a photo's description, its product card, or a
-    page's title and address). file_text (a photo's file name) can only add matches and model codes: its numbers are
-    often sizes (1080x810, 400), so they never contradict a shade or a number of the name."""
+def _in_hay(w: str, ws: set[str], toks: list[str], ident: "Identity | None" = None) -> bool:
+    """A word of the name is in the text as a WHOLE word (PR 34): written apart ("hydra essentiel"), joined from
+    consecutive words ("hyalu" "b5" in "hyalub5", a token that is exactly consecutive words of the name), or split into
+    consecutive words ("multi recovery" for "multirecovery"). A longer word that only begins or ends with it is NOT it:
+    "complex" is not in "complexion", "mineral" is not in "mineralizing"."""
+    if w in ws:
+        return True
+    for n in (2, 3):
+        for i in range(len(toks) - n + 1):
+            if "".join(toks[i:i + n]) == w:
+                return True
+    if ident is not None:
+        name = ident.all_words
+        for n in (2, 3):
+            for i in range(len(name) - n + 1):
+                if w in name[i:i + n] and "".join(name[i:i + n]) in ws:
+                    return True
+    return False
+
+
+def _code_in(code: str, ws: set[str], toks: list[str]) -> bool:
+    """A model code as a word, or inside a word where no digit continues it: "xc90" in "volvoxc90" and "xc90nordic",
+    never "q7" in "q70" nor "x3" in "x30"."""
+    if code in ws:
+        return True
+    if len(code) < 3:
+        return False
+    for t in toks + ["".join(toks[i:i + 2]) for i in range(len(toks) - 1)]:
+        i = t.find(code)
+        while i >= 0:
+            before, after = t[i - 1:i] if i else "", t[i + len(code):i + len(code) + 1]
+            if not before.isdigit() and not after.isdigit() and not (code[0].isdigit() and before.isdigit()):
+                return True
+            i = t.find(code, i + 1)
+    return False
+
+
+def _phrase(ident: "Identity", toks: list[str]) -> int:
+    """The longest run of consecutive words of the name (codes and line words included, brand and generic words not)
+    that the text writes in the same order: "advanced night repair" = 3."""
+    name = [w for w in ident.all_words if w not in GENERIC]
+    best = 0
+    joined = " " + " ".join(toks) + " "
+    for i in range(len(name)):
+        for j in range(len(name), i + best, -1):
+            if j - i >= 2 and " " + " ".join(name[i:j]) + " " in joined:
+                best = j - i
+                break
+    return best
+
+
+def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
+    """compare() with what it rests on (PR 34): level, hits, wrong, missing words of the name, phrase length and a
+    strength that ranks two candidates of the same level (more distinctive words, the type and the line in order weigh
+    more than one generic word)."""
     fws = [w for w in words(file_text) if not DIMENSION.match(w)]
     text_only = text
     text = f"{text} {' '.join(fws)}"
-    ws, joined = _hay(text)
-    squashed = joined.replace(" ", "")
+    toks = _split_codes(words(text))
+    ws = set(toks)
+    out = {"level": "nepoznato", "hits": [], "wrong": [], "missing": [], "phrase": 0, "strength": 0}
     if not ws:
-        return "nepoznato", [], []
+        return out
     wrong: list[str] = []
     hits: list[str] = []
     # model codes of the same family: XC90 vs XC40, Q7 vs Q5, S25 vs S24
     for code in ident.codes:
         m = _code(code)
-        found = code in ws or (len(code) >= 3 and code in squashed)
-        if found:
+        if _code_in(code, ws, toks):
             hits.append(code)
             continue
         # the same family: the same letters before the number (XC, Q, S) or after it (h in 350h)
         others = sorted({w for w in ws if (n := _code(w)) and n.group(1) == m.group(1) and w != code and n.group(2) != m.group(2)
                          and (m.group(1) or n.group(3) == m.group(3))})
-        if not others and not any(c in ws or c in squashed for c in ident.codes):
+        if not others and not any(_code_in(c, ws, toks) for c in ident.codes):
             # another model of the brand written with other letters (EX30 for an XC90): a code with 2+ digits
             plain_ws = set(words(text))   # as written, not letters joined to a number by _split_codes
             others = sorted({w for w in plain_ws if (n := CODE.match(w)) and 2 <= len(n.group(1)) <= 3 and 2 <= len(n.group(2)) <= 3
                              and n.group(1) not in FILE_PREFIXES and w not in ident.codes and w not in ident.brand_words})
         if others:
             wrong.append(f"drugi model ({', '.join(others[:3]).upper()} umesto {code.upper()})")
+    # model names in capitals without a number (GLC): GLE, GLA… are other models of the family (PR 34)
+    for lc in ident.letter_codes:
+        if lc in ws:
+            continue
+        sib = sorted(w for w in ws if len(w) == len(lc) and w.isalpha() and w[:-1] == lc[:-1] and w != lc)
+        if sib:
+            wrong.append(f"drugi model ({', '.join(sib[:3]).upper()} umesto {lc.upper()})")
     # numbers after a word of the name (a shade, a model number): "rouge dior 999" vs "rouge dior 720"
     plain = " " + " ".join(w for w in _hay(text_only)[1].split() if w not in ident.brand_words) + " "
     for prev, num in ident.numbers:
@@ -271,8 +361,13 @@ def compare(ident: Identity, text: str, file_text: str = "") -> tuple[str, list[
             hits += sorted(ident.types & their_types)
         elif their_types:
             wrong.append(f"druga vrsta proizvoda ({', '.join(sorted(their_types))} umesto {', '.join(sorted(ident.types))})")
+    elif ident.context_types and their_types and not ident.context_types & their_types:
+        # PR 34: the article says what all its products are ("5 seruma"): a photo that names only another type
+        # (puder, foundation) is another product of the brand
+        wrong.append(f"druga vrsta proizvoda ({', '.join(sorted(their_types))} umesto {', '.join(sorted(ident.context_types))}, "
+                     "kako ih navodi tekst)")
     their_mods = modifiers_in(ws)
-    extra_mods = their_mods - ident.modifiers
+    extra_mods = their_mods - ident.modifiers - ident.line_mods
     if not ident.modifiers:
         extra_mods -= NEUTRAL_MODIFIERS
     if extra_mods and (not ident.types or ident.types & their_types):
@@ -285,28 +380,45 @@ def compare(ident: Identity, text: str, file_text: str = "") -> tuple[str, list[
         else:
             wrong.append(f"druga koncentracija ({', '.join(sorted(conc)).upper()} umesto {', '.join(sorted(ident.concentration)).upper()})")
     if ident.variant_words:
-        v_hits = [w for w in ident.variant_words if w in ws]
-        hits += v_hits
-    dist_hits = [w for w in ident.distinct if w in ws or (len(w) >= 4 and w in squashed)]
+        hits += [w for w in ident.variant_words if w in ws]
+    dist_hits = [w for w in ident.distinct if _in_hay(w, ws, toks, ident)]
     hits += dist_hits
+    strong_hits = [w for w in ident.strong if w in dist_hits]
+    phrase = _phrase(ident, toks)
+    code_hits = [c for c in ident.codes if c in hits]
+    num_hits = [n for _, n in ident.numbers if n in hits]
+    out.update(hits=hits, phrase=phrase, missing=[w for w in ident.distinct if w not in dist_hits],
+               strength=12 * len(code_hits) + 8 * len(strong_hits) + 6 * len(num_hits) + 3 * (len(dist_hits) - len(strong_hits))
+               + (6 if ident.types & their_types else 0) + (4 * phrase if phrase >= 2 else 0))
     if wrong:
-        return "pogresno", hits, wrong
+        out.update(level="pogresno", wrong=wrong)
+        return out
     need_codes = all(c in hits for c in ident.codes)
     need_type = not ident.types or bool(ident.types & their_types)
     share = len(dist_hits) / len(ident.distinct) if ident.distinct else 1.0
-    if ident.codes and need_codes:   # the model code names it; trim words (Core, Plus) may be missing
-        enough_words = share >= 0.5 or not ident.distinct
-    else:
-        enough_words = share >= (1.0 if len(ident.distinct) <= 2 else 0.6)
-    anchored = bool(ident.codes and need_codes) or bool(dist_hits) or bool([n for _, n in ident.numbers if n in hits])
+    # PR 34: every distinctive word of the name is needed for a full match (Core of XC90 Nordic Core too); of the
+    # descriptive words most are enough
+    enough_words = len(strong_hits) == len(ident.strong) and share >= (1.0 if len(ident.distinct) <= 2 else 0.6)
+    # one generic word is never an anchor: a code, a number, a distinctive word or two words of the name in order
+    anchored = bool(code_hits) or bool(strong_hits) or bool(num_hits) or phrase >= 2
     if ident.codes or ident.distinct or ident.numbers:
-        if need_codes and need_type and enough_words and anchored and all(n in hits for _, n in ident.numbers):
-            return "tacno", hits, []
+        if need_codes and need_type and enough_words and anchored and len(num_hits) == len(ident.numbers):
+            out["level"] = "tacno"
+            return out
     elif ident.types and need_type:   # a product known only by its type ("krema"): the type alone is weak
-        return "delimicno", hits, []
-    if hits and (dist_hits or any(c in hits for c in ident.codes) or any(n in hits for _, n in ident.numbers)):
-        return "delimicno", hits, []
-    return "nepoznato", hits, []
+        out["level"] = "delimicno"
+        return out
+    if anchored:
+        out["level"] = "delimicno"
+    return out
+
+
+def compare(ident: Identity, text: str, file_text: str = "") -> tuple[str, list[str], list[str]]:
+    """(level, what matches, what contradicts) for one piece of text (a photo's description, its product card, or a
+    page's title and address). file_text (a photo's file name) can only add matches and model codes: its numbers are
+    often sizes (1080x810, 400), so they never contradict a shade or a number of the name."""
+    d = detail(ident, text, file_text)
+    return d["level"], d["hits"], d["wrong"]
 
 
 def variant_check(ident: Identity, text: str, file_text: str = "", ids: dict | None = None) -> dict:
@@ -367,47 +479,53 @@ def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_
     """The level of one photo, looking at its own words first (alt, title; file_text = its file name), then its
     product card (or the structured data of the product it belongs to), then, on a product's own page only, the
     page's title and address. On a category, collection or campaign page the page's title says nothing about one
-    photo. A full match needs the exact variant too: a variant that is missing or different makes it partial."""
+    photo. A full match needs the exact variant too: a variant that is missing or different makes it partial.
+    PR 34: the result also says how strong the match is ("strength") and which words of the name are missing."""
+    def res(level, scope, d, reason, var=None, wrong=None):
+        return {"level": level, "scope": scope, "hits": sorted(set(d["hits"])) if d else [], "wrong": wrong or [],
+                "reason": reason, "variant": var or {"status": "", "note": ""}, "strength": d["strength"] if d else 0,
+                "missing": d["missing"] if d else [], "phrase": d["phrase"] if d else 0}
     if ident.empty:
-        return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": "proizvod nema naziv po kom se prepoznaje",
-                "variant": {"status": "", "note": ""}}
-    lv_own, h_own, w_own = compare(ident, own, file_text)
-    lv_card, h_card, w_card = compare(ident, card) if card else ("nepoznato", [], [])
-    if w_own or w_card:
-        wrong = w_own or w_card
-        return {"level": "pogresno", "scope": "fotografija" if w_own else "kartica", "hits": h_own + h_card, "wrong": wrong,
-                "reason": "; ".join(wrong), "variant": {"status": "", "note": ""}}
-    best = max((lv_own, "fotografija", h_own), (lv_card, "kartica", h_card), key=lambda x: LEVEL_RANK[x[0]])
-    lv_both, h_both, w_both = compare(ident, own + " " + card, file_text)
-    if not w_both and LEVEL_RANK[lv_both] > LEVEL_RANK[best[0]]:
-        best = (lv_both, "fotografija i kartica", h_both)
-    if best[0] in ("tacno", "delimicno"):
+        return res("nepoznato", "", None, "proizvod nema naziv po kom se prepoznaje")
+    d_own = detail(ident, own, file_text)
+    d_card = detail(ident, card) if card else {"level": "nepoznato", "hits": [], "wrong": [], "missing": [], "phrase": 0, "strength": 0}
+    if d_own["wrong"] or d_card["wrong"]:
+        d = d_own if d_own["wrong"] else d_card
+        d = {**d, "hits": d_own["hits"] + d_card["hits"]}
+        return res("pogresno", "fotografija" if d_own["wrong"] else "kartica", d, "; ".join(d["wrong"]), wrong=d["wrong"])
+    best = max((d_own, "fotografija"), (d_card, "kartica"), key=lambda x: (LEVEL_RANK[x[0]["level"]], x[0]["strength"]))
+    d_both = detail(ident, own + " " + card, file_text)
+    if not d_both["wrong"] and (LEVEL_RANK[d_both["level"]], d_both["strength"]) > (LEVEL_RANK[best[0]["level"]], best[0]["strength"]) \
+            and LEVEL_RANK[d_both["level"]] > LEVEL_RANK[best[0]["level"]]:
+        best = (d_both, "fotografija i kartica")
+    d, scope = best
+    if d["level"] in ("tacno", "delimicno"):
         var = variant_check(ident, own + " " + card, file_text, ids)
-        level = best[0]
-        reason = f"{LEVEL_LABEL[best[0]]} ({best[1]}: {', '.join(sorted(set(best[2])))[:80]})"
+        level = d["level"]
+        reason = f"{LEVEL_LABEL[level]} ({scope}: {', '.join(sorted(set(d['hits'])))[:80]})"
         if var["status"] == "druga":
             # PROVEN another variant (volume, shade, colour, size, identifier): never offered for this product's photo
-            return {"level": "pogresno", "scope": best[1], "hits": sorted(set(best[2])), "wrong": [var["note"]], "variant": var,
-                    "reason": f"dokazano druga varijanta: {var['note']}"}
+            return res("pogresno", scope, d, f"dokazano druga varijanta: {var['note']}", var, wrong=[var["note"]])
         if level == "tacno" and var["status"] == "nije potvrđena":
             level = "delimicno"
-            reason = f"{LEVEL_LABEL['delimicno']}: proizvod je imenovan, ali {var['note']} ({best[1]})"
+            reason = f"{LEVEL_LABEL['delimicno']}: proizvod je imenovan, ali {var['note']} ({scope})"
         elif var["note"]:
             reason += f"; {var['note']}"
-        return {"level": level, "scope": best[1], "hits": sorted(set(best[2])), "wrong": [], "reason": reason, "variant": var}
+        if level == "delimicno" and d["missing"]:
+            reason += f"; nije potvrđeno: {', '.join(d['missing'][:5])}"
+        return res(level, scope, d, reason, var)
     if product_page and page:
-        lv_p, h_p, w_p = compare(ident, page)
-        if w_p:
-            return {"level": "pogresno", "scope": "stranica", "hits": h_p, "wrong": w_p,
-                    "reason": "stranica proizvoda je o drugom proizvodu: " + "; ".join(w_p), "variant": {"status": "", "note": ""}}
-        if lv_p == "tacno":
+        d_p = detail(ident, page)
+        if d_p["wrong"]:
+            return res("pogresno", "stranica", d_p, "stranica proizvoda je o drugom proizvodu: " + "; ".join(d_p["wrong"]),
+                       wrong=d_p["wrong"])
+        if d_p["level"] == "tacno":
             var = variant_check(ident, page, "", ids)
             if var["status"] == "druga":
-                return {"level": "pogresno", "scope": "stranica", "hits": h_p, "wrong": [var["note"]], "variant": var,
-                        "reason": f"stranica je o drugoj varijanti: {var['note']}"}
-            return {"level": "delimicno", "scope": "stranica", "hits": h_p, "wrong": [], "variant": var,
-                    "reason": "na stranici ovog proizvoda; sama fotografija ga ne imenuje" + (f"; {var['note']}" if var["note"] else "")}
-    return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": LEVEL_LABEL["nepoznato"], "variant": {"status": "", "note": ""}}
+                return res("pogresno", "stranica", d_p, f"stranica je o drugoj varijanti: {var['note']}", var, wrong=[var["note"]])
+            return res("delimicno", "stranica", {**d_p, "strength": 0}, "na stranici ovog proizvoda; sama fotografija ga ne imenuje"
+                       + (f"; {var['note']}" if var["note"] else ""), var)
+    return res("nepoznato", "", None, LEVEL_LABEL["nepoznato"])
 
 
 def variant_key(text: str) -> str:

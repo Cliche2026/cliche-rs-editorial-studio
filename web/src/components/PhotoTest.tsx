@@ -25,6 +25,19 @@ function Where({ c }: { c: any }) {
     {c.found_via && <> · nađeno kao: {c.found_via}</>}</div>;
 }
 
+// PR 34: what this product's search used of the test's network budget, and how it ended
+function Network({ n }: { n: any }) {
+  const done = n.status === "završena";
+  return <div className="mt-2 text-xs rounded-lg border border-[var(--color-line)] p-2 space-y-1">
+    <div><b>Mreža:</b> {n.requests} zahteva · {n.downloaded_mb} MB · iz memorije testa (bez novog zahteva): {n.cache_hits}
+      {" · "}osnovna pretraga: <b className={n.basic_search ? "text-[var(--color-ok)]" : "text-[var(--color-err)]"}>{n.basic_search ? "da" : "ne"}</b>
+      {" · "}<span className={done ? "text-[var(--color-ok)]" : "text-[var(--color-err)]"}>{done ? "pretraga završena" : n.status}</span></div>
+    {n.rounds?.length > 0 && <div className="text-[var(--color-muted)]">{n.rounds.map((r: any, i: number) => <span key={i}>{i ? " · " : ""}
+      {r.label}: {r.requests} zahteva{r.cache_hits ? `, ${r.cache_hits} iz memorije` : ""}{r.new_usable ? `, +${r.new_usable} fotografija` : ""}
+      {r.stop ? ` (${r.stop})` : ""}</span>)}</div>}
+  </div>;
+}
+
 function Stat({ n, label, tone = "" }: { n: number | string; label: string; tone?: string }) {
   return <div className="rounded-xl border border-[var(--color-line)] bg-white p-3">
     <div className={`serif text-3xl leading-none ${tone}`}>{n}</div><div className="text-xs text-[var(--color-muted)] mt-1">{label}</div></div>;
@@ -71,6 +84,7 @@ function Product({ p }: { p: any }) {
           <div className="p-2 text-xs space-y-1">
             <div className="flex flex-wrap gap-1"><span className="badge badge-gold">{c.label}</span>
               <span className={`badge ${LEVEL[c.match]?.[0] || ""}`}>{LEVEL[c.match]?.[1] || c.match}</span></div>
+            {c.relevance_label && <div className={c.relevant ? "text-[var(--color-ok)]" : "text-[var(--color-warn)]"}>{c.relevance_label}</div>}
             <div><b>{c.width} × {c.height} px</b>{c.position ? <span className="text-[var(--color-muted)]"> · {c.position}. na stranici · ocena {c.score}</span> : null}</div>
             {c.match_reason && <div>Zašto izabrana: {c.match_reason}</div>}
             {c.variant_note && <div className="text-[var(--color-warn)]">Varijanta: {c.variant_note}</div>}
@@ -92,7 +106,11 @@ function Product({ p }: { p: any }) {
             {r.page_says?.length > 0 ? <>stranica navodi {r.page_says.join(" · ")}</> : <>stranica ne navodi licencu</>}</div>)}</div>}
 
       {p.counts && <div className="mt-2 text-xs text-[var(--color-muted)]">Adresa fotografija pronađeno: <b>{p.counts.addresses}</b> ·
-        preuzeto: <b>{p.counts.downloaded}</b> · upotrebljivo: <b>{p.counts.usable}</b>{p.counts.limited ? <> · ograničene rezolucije: <b>{p.counts.limited}</b></> : null}</div>}
+        preuzeto: <b>{p.counts.downloaded}</b> · tehnički upotrebljivo: <b>{p.counts.usable}</b>
+        {p.counts.relevant !== undefined && <> · od toga relevantno za ovaj proizvod: <b>{p.counts.relevant}</b></>}
+        {p.counts.limited ? <> · ograničene rezolucije: <b>{p.counts.limited}</b></> : null}
+        {p.counts.avoided ? <> · izbegnuto bez preuzimanja (ikonice, navigacija, sličice): <b>{p.counts.avoided}</b></> : null}</div>}
+      {p.network && <Network n={p.network} />}
 
       {p.limited?.length > 0 && <div className="mt-3"><div className="label">Ograničena rezolucija (ispod {800} px, ne koriste se automatski)</div>
         <div className="grid sm:grid-cols-3 md:grid-cols-4 gap-2">{p.limited.map((c: any, i: number) => (
@@ -119,11 +137,17 @@ export function PhotoTestReport({ r }: { r: any }) {
   return (
     <div className="space-y-4">
       <p className="text-xs text-[var(--color-muted)]">Test od {dt(r.ran_at)}{r.by ? ` · ${r.by}` : ""} · verzija teksta v{r.version_no}</p>
+      {r.limits && <div className="text-xs rounded-lg border border-[var(--color-line)] bg-white px-3 py-2">
+        <b>Mrežni budžet testa:</b> {r.requests} od {r.limits.requests} zahteva · {r.downloaded_mb} od {r.limits.mb} MB
+        {" · "}iz memorije testa: {r.cache_hits ?? 0} ({r.cache_mb_saved ?? 0} MB nije ponovo preuzeto)
+        {" · "}osnovnu pretragu dobili su {s.basic_search_all ? <b className="text-[var(--color-ok)]">svi proizvodi</b> : <b className="text-[var(--color-err)]">ne svi proizvodi</b>}
+        {s.interrupted ? <> · prekinuto ograničenjem: <b className="text-[var(--color-err)]">{s.interrupted}</b></> : null}
+        {r.stopped_by_limit ? <div className="text-[var(--color-err)]">{r.stopped_by_limit}</div> : null}</div>}
       <div>
         <div className="kicker mb-2">Probni nalaz</div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
           <Stat n={s.products} label="proizvoda u tekstu" />
-          <Stat n={s.with_candidates} label="sa pronađenim kandidatima" tone="text-[var(--color-ok)]" />
+          <Stat n={s.with_relevant ?? s.with_candidates} label={s.with_relevant !== undefined ? `sa relevantnim kandidatom (tehnički upotrebljivih: ${s.with_candidates})` : "sa pronađenim kandidatima"} tone="text-[var(--color-ok)]" />
           <Stat n={s.without} label="bez fotografije" tone={s.without ? "text-[var(--color-err)]" : ""} />
           <Stat n={s.confirmed_in_test} label="potvrđeno u testu (test ne radi vizuelnu proveru)" />
         </div>

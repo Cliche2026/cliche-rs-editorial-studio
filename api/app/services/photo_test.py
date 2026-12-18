@@ -21,7 +21,6 @@ import json
 import re
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from PIL import Image
@@ -34,7 +33,9 @@ PER_PRODUCT = 5          # photos taken from one product page, as in production 
 MAX_REJECTED = 16        # rejected photos listed per product
 MAX_LIMITED = 4          # relevant photos under the size standard listed per product (leads, never used)
 PREVIEW_PX = 480        # whole photo in the test report (shown uncropped, larger on click)
-LABEL = "Nepotvrđen kandidat"   # no visual check in the test: never shown as a confirmed original
+LABEL = "Nepotvrđen kandidat"
+RELEVANT = "Relevantan kandidat: tekst oko fotografije imenuje proizvod (nije vizuelna potvrda)"
+TECH_ONLY = "Tehnički ispravna fotografija; tekst je ne vezuje za ovaj proizvod (relevantnost nije potvrđena)"   # no visual check in the test: never shown as a confirmed original
 # limits that keep the test light on the 4 GB server (owner's check 2026-12-17)
 WORKERS = 2              # products read at the same time
 REQUEST_TIMEOUT = 15     # seconds per page or photo
@@ -133,11 +134,22 @@ def _limited(r: dict) -> dict:
             "label": "Ograničena rezolucija"}
 
 
+def _prepare(c: dict, data: bytes) -> None:
+    c["width"], c["height"], c["preview"] = _measure_and_preview(data)
+
+
+def _rights_hook(rights: dict):
+    def on_page(url: str, final: str, html: str, kind: str, ranked: list[dict]) -> None:
+        rights[final] = _rights(html, final, kind)
+    return on_page
+
+
 # ------------------------------------------------------------------ one product
-def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budget: product_sources.Budget | None = None) -> dict:
-    """The same search production makes (product_sources.search: Milica's link, then official fallbacks, every photo
-    downloaded and checked), with every page, photo and refusal reported. All requests share the test's budget."""
-    budget = budget or _Budget()
+def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budget: product_sources.Budget | None = None,
+                   search: "product_sources.ProductSearch | None" = None, rights: dict | None = None) -> dict:
+    """The same search production makes (product_sources: Milica's link, then official fallbacks, every photo
+    downloaded and checked), with every page, photo and refusal reported. search = this product's finished search
+    (search_many); without it the product is searched alone with the whole budget."""
     label = f"{prod.get('brand', '')} {prod.get('name', '')}".strip()
     place = (slot or {}).get("after_heading") or ""
     out = {"product": label, "brand": prod.get("brand") or "", "name": prod.get("name") or "", "url": prod.get("url"),
@@ -147,17 +159,17 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
     if not place:
         out["placement_note"] = ("Naziv proizvoda ni brenda nije nađen u tekstu, pa Nina raspoređuje njegovu fotografiju "
                                  "ravnomerno kroz tekst.")
-    rights: dict[str, dict] = {}
-
-    def on_page(url: str, final: str, html: str, kind: str, ranked: list[dict]) -> None:
-        rights[final] = _rights(html, final, kind)
-
-    def prepare(c: dict, data: bytes) -> None:
-        c["width"], c["height"], c["preview"] = _measure_and_preview(data)
-
-    # the same product fields production passes (handlers._product_slots): one identification logic for both
-    found, attempts, bad = product_sources.search(product_match.product_fields(prod), v, media, budget, prepare, on_page=on_page,
-                                                  keep_limited_preview=True)
+    rights = rights if rights is not None else {}
+    if search is None:
+        budget = budget or _Budget()
+        search = product_sources.search_many([product_match.product_fields(prod)], v, media, budget, _prepare, workers=1,
+                                             on_page_for=lambda i: _rights_hook(rights), keep_limited_preview=True)[0]
+    found, attempts, bad = search.finish()
+    use = search.report()
+    out["network"] = {"requests": use["requests"], "downloaded_mb": round(use["bytes"] / 1_000_000, 2),
+                      "cache_hits": use["cache_hits"], "avoided": use["avoided"], "basic_search": use["basic_search"],
+                      "status": use["status"], "rounds": [{k: r[k] for k in ("label", "requests", "cache_hits", "new_usable", "stop")}
+                                                          for r in use["rounds"]]}
     out["limited"] = [_limited(r) for r in bad if r.get("limited")][:MAX_LIMITED]
     plain = [r for r in bad if not r.get("limited")]
     out["rejected"] = [{k: r.get(k) for k in ("image_url", "page_url", "reason", "stage", "match", "found_via", "image_host",
@@ -166,7 +178,8 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
     out["pages"] = [{"url": x.get("final_url") or x["url"], "role": x["role"], "kind": x.get("kind_label") or "",
                      "page_kind": x.get("page_kind_label") or "", "ok": x.get("ok"), "result": x.get("result", "")} for x in attempts]
     out["counts"] = {"addresses": sum(x.get("addresses", 0) for x in attempts), "downloaded": sum(x.get("downloaded", 0) for x in attempts),
-                     "usable": len(found), "limited": len(out["limited"])}
+                     "usable": len(found), "relevant": sum(1 for c in found if product_sources.ProductSearch.relevant(c)),
+                     "limited": len(out["limited"]), "avoided": use["avoided"]}
     for c in found[:PER_PRODUCT]:
         m = c.get("match") or {}
         item = {"label": LABEL, "image_url": c["image_url"], "page_url": c["page_url"], "publisher": c.get("publisher"),
@@ -183,6 +196,9 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                 "variant": (m.get("variant") or {}).get("status", ""), "variant_note": (m.get("variant") or {}).get("note", ""),
                 "formats": c.get("formats") or {}, "match_note": product_sources.MATCH_NOTE,
                 "rights": rights.get(c["page_url"]) or _rights("", c["page_url"], c.get("source_kind") or "")}
+        # PR 34: a file that passes the technical checks is not, by that, a photo of this product
+        item["relevant"] = product_sources.ProductSearch.relevant(c)
+        item["relevance_label"] = (RELEVANT if item["relevant"] else TECH_ONLY)
         item["name_match"], item["name_hits"] = {"tacno": ("da", m.get("hits", [])), "delimicno": ("delimično", m.get("hits", []))}.get(
             m.get("level", ""), ("ne", []))
         out["candidates"].append(item)
@@ -248,24 +264,34 @@ def run(article_id: str, user: dict | None = None) -> dict:
         media = product_sources.media_hosts_for(v)
 
         budget = _Budget()
-
-        def one(p: dict) -> dict:
+        rights: list[dict] = [{} for _ in products]
+        # PR 34: every product gets its basic search first, then the ones without a good candidate, then more photos;
+        # products in parallel (WORKERS), shared pages read once
+        fields = [product_match.product_fields(p) for p in products]
+        searches = product_sources.search_many(fields, v, media, budget, _prepare, workers=WORKERS,
+                                               on_page_for=lambda i: _rights_hook(rights[i]), keep_limited_preview=True)
+        results = []
+        for i, p in enumerate(products):
             label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
             try:
-                return _check_product(p, by_label.get(label), v, media, budget)
+                results.append(_check_product(p, by_label.get(label), v, media, budget, search=searches[i], rights=rights[i]))
             except Exception as e:  # noqa: BLE001 - one product never breaks the whole test
-                return {"product": label, "url": p.get("url"), "pages": [], "candidates": [], "rejected": [],
-                        "reason": f"greška u testu: {str(e)[:120]}"}
-        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-            results = list(ex.map(one, products))
+                results.append({"product": label, "url": p.get("url"), "pages": [], "candidates": [], "rejected": [],
+                                "reason": f"greška u testu: {str(e)[:120]}"})
         package = _package(article_id, h._product_slots(v, headings))   # what production would place
         summary = {"products": len(products), "with_candidates": sum(1 for r in results if r["candidates"]),
+                   "with_relevant": sum(1 for r in results if any(c.get("relevant") for c in r["candidates"])),
+                   "basic_search_all": all((r.get("network") or {}).get("basic_search") for r in results),
+                   "interrupted": sum(1 for r in results if str((r.get("network") or {}).get("status", "")).startswith("prekinuta")),
                    "candidates": sum(len(r["candidates"]) for r in results),
                    "name_match": sum(1 for r in results if any(c.get("name_match") == "da" for c in r["candidates"])),
                    "without": sum(1 for r in results if not r["candidates"]), "confirmed_in_test": 0,
                    "package_originals": package["originals"], "package_ai": package["ai"],
                    "package_empty": package["empty_product_slots"]}
-        report = {"article_id": str(article_id), "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests, "headline": v["headline"], "version_no": v["version_no"],
+        report = {"article_id": str(article_id), "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests,
+                  "cache_hits": budget.cache_hits, "cache_mb_saved": round(budget.cache_bytes_saved / 1_000_000, 1),
+                  "limits": {"requests": MAX_REQUESTS, "mb": MAX_TEST_BYTES // 1_000_000, "seconds": DEADLINE},
+                  "stopped_by_limit": budget.left() or "", "headline": v["headline"], "version_no": v["version_no"],
                   "ran_at": datetime.now(timezone.utc).isoformat(), "by": (user or {}).get("name"),
                   "summary": summary, "package": package, "products": results,
                   "rules": ["Ništa u tekstu, slikama ni objavama nije promenjeno.", "Nijedan AI poziv: test je besplatan.",
