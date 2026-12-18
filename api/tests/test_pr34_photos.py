@@ -490,3 +490,65 @@ def test_serbian_and_english_names():
     assert _lv("Nivea", "Krema za ruke", "Nivea body lotion") == "pogresno"
     assert _lv("La Roche-Posay", "Hyalu B5 serum", "Hyalu B5 сеrum".replace("с", "s").replace("е", "e")) == "tacno"
     assert _lv("Vichy", "Minéral 89 serum", "Минерал 89 серум") == "tacno"   # Serbian Cyrillic
+
+
+# ------------------------------------------------------------------ owner 2026-12-18 12:21: car packages, round 3
+def test_car_equipment_packages():
+    """The text names the model in general: a photo of a package of it (EX30 Ultra, EX30 Core) is a partial match
+    with the package written down. The text names a package: another package is not a replacement. Another model
+    stays wrong, and the packages rule is only for cars (S25 Ultra, iPhone Pro Max stay other products)."""
+    ex30 = pm.Identity({"brand": "Volvo", "name": "EX30"})
+    for pkg in ("Ultra", "Core"):
+        r = pm.judge(ex30, f"Volvo EX30 {pkg} spreda")
+        assert r["level"] == "delimicno" and r["trim"] == pkg.lower() and f"paket opreme {pkg.upper()}" in r["reason"]
+    assert pm.judge(ex30, "Volvo EX30 spreda")["level"] == "tacno"
+    core = pm.Identity({"brand": "Volvo", "name": "EX30 Core"})
+    r = pm.judge(core, "Volvo EX30 Ultra")
+    assert r["level"] == "pogresno" and "drugi paket opreme" in r["reason"]
+    assert pm.judge(core, "Volvo EX30 Core")["level"] == "tacno"
+    xc90 = pm.Identity({"brand": "Volvo", "name": "XC90"})
+    assert pm.judge(xc90, "Volvo XC60")["level"] == "pogresno"
+    assert pm.judge(xc90, "Volvo XC60 Ultra")["level"] == "pogresno"
+    # a car known from the article, not from the brand list
+    auto = pm.Identity({"brand": "Zeekr", "name": "X1", "context_type": "automobil"})
+    assert pm.judge(auto, "Zeekr X1 Ultra")["level"] == "delimicno"
+    # not a car: Ultra / Pro Max / Plus remain other products
+    assert pm.judge(pm.Identity({"brand": "Samsung", "name": "Galaxy S25"}), "Samsung Galaxy S25 Ultra")["level"] == "pogresno"
+    assert pm.judge(pm.Identity({"brand": "Apple", "name": "iPhone 17 Pro"}), "Apple iPhone 17 Pro Max")["level"] == "pogresno"
+    assert pm.judge(pm.Identity({"brand": "Samsung", "name": "Galaxy S25"}), "Samsung Galaxy S25 Plus")["level"] == "pogresno"
+    # the article's headline says the products are cars
+    s = ps.ProductSearch({"brand": "Zeekr", "name": "X1"}, _v([], headline="5 porodičnih automobila za zimu"), set(), None)
+    assert s.ident.is_car and pm.judge(s.ident, "Zeekr X1 Ultra")["level"] == "delimicno"
+
+
+def test_round_three_runs_when_a_larger_version_is_the_only_work_left(web, monkeypatch):
+    """After round 1 the product has one relevant usable photo (1000 px) and nothing else to search (no pages, no
+    sitemap): its larger version, the only work left, is still checked in round 3 and fills the featured format."""
+    monkeypatch.setattr(ps, "brand_sites", lambda product, v: [])
+    u = web
+    _service_photo_site(u, "aa.test", 1000)
+    products = [{"brand": "AA", "name": "Serum", "url": u("aa.test", "/p/"), "link_ok": True}]
+    _, (s,) = _run(products, workers=1)
+    assert not s.has_work() and [r["round"] for r in s.rounds] == [1, 3]
+    (c,) = s.finish()[0]
+    assert (c["width"], c["height"]) == (1600, 1600) and c["formats"]["featured"]["ok"]
+    assert "aa.test/dw/image/v2/serum.jpg?sw=1600&sh=1600" in SEEN
+    assert s.report()["status_code"] == "zavrsena_relevantni"
+
+
+def test_round_three_enlarges_on_a_full_list(web, monkeypatch):
+    """The candidate list is already full (MAX_USABLE) after round 1 and the brand's sitemap is still unread: the
+    larger version waiting is still checked in round 3. A photo that already fills the featured format is never
+    downloaded again for a larger version."""
+    monkeypatch.setattr(ps, "MAX_USABLE", 1)
+    u = web
+    _service_photo_site(u, "aa.test", 1000)
+    SITES["aa.test"]["/robots.txt"] = (200, "text/plain", f"Sitemap: {u('aa.test', '/sm.xml')}\n".encode())
+    SITES["aa.test"]["/sm.xml"] = (200, "application/xml", b"<urlset></urlset>")
+    products = [{"brand": "AA", "name": "Serum", "url": u("aa.test", "/p/"), "link_ok": True}]
+    _, (s,) = _run(products, workers=1)
+    assert len(s.usable) == 1 and [r["round"] for r in s.rounds] == [1, 3]
+    (c,) = s.finish()[0]
+    assert (c["width"], c["height"]) == (1600, 1600) and "veća verzija iste fotografije" in c["larger_found"]
+    assert not ps.ProductSearch._wants_larger({"_alts": ["x"], "width": 2000, "height": 1200})
+    assert ps.ProductSearch._wants_larger({"_alts": ["x"], "width": 2400, "height": 800})     # can't fill 1600×900 yet

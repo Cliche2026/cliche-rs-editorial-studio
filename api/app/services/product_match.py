@@ -95,6 +95,18 @@ GENERIC = {"the", "and", "za", "i", "sa", "od", "de", "la", "le", "les", "du", "
            "di", "et", "und", "ml", "g", "oz", "spf", "pa"}
 # PR 34 review: words that make another version of a model (Galaxy S25 / S25+ / S25 Ultra, iPhone 17 Pro / Pro Max)
 TIERS = {"ultra", "plus", "pro", "max", "mini", "lite", "fe", "edge", "air"}
+# Owner 2026-12-18: equipment packages of a CAR model (Volvo EX30 Core / Plus / Ultra). Only for a product that is
+# reliably a car (a known car brand, or the product/article says it is a car) AND has a model code: then a package
+# written right after the model is noted as the package, not as another model. Other products keep TIERS (S25 Ultra,
+# iPhone Pro Max stay other products).
+CAR_TRIMS = {"core", "plus", "ultra", "ultimate", "momentum", "inscription", "rdesign", "sportline", "elegance",
+             "exclusive", "executive", "highline", "comfortline", "trendline", "titanium"}
+CAR_BRANDS = {"volvo", "audi", "bmw", "mercedes", "mercedes-benz", "lexus", "toyota", "volkswagen", "vw", "skoda", "seat",
+              "cupra", "porsche", "kia", "hyundai", "mazda", "nissan", "honda", "renault", "peugeot", "citroen", "opel",
+              "ford", "fiat", "alfa romeo", "jeep", "land rover", "range rover", "jaguar", "tesla", "polestar", "dacia",
+              "suzuki", "subaru", "mitsubishi", "byd", "mg", "genesis", "bentley", "ferrari", "lamborghini", "maserati"}
+CAR_WORDS = {"auto", "automobil", "automobila", "automobili", "kola", "car", "cars", "suv", "dzip", "limuzina", "karavan",
+             "hecbek", "hatchback", "sedan", "kupe", "coupe", "crossover", "kombi", "vozilo", "vozila"}
 TYPE_VOCAB: set[str] = set()   # filled below
 # PR 34: words that describe or advertise rather than name (several languages, folded). One of them alone is never
 # evidence of a product: "Complex" in Advanced Night Repair … Complex does not make a Double Wear photo a match.
@@ -184,7 +196,14 @@ class Identity:
         # version words of a model (Pro, Max, Ultra, Plus…): each is needed for a full match, and another one written
         # after the model is another version of it
         self.tiers = [w for w in ws if w in TIERS]
-        self.distinct = [w for w in ws if w not in GENERIC and w not in TIERS and w not in type_vocab and (w not in mod_vocab or w in line_words)
+        # Owner 2026-12-18: a car model's equipment package (only when the product is reliably a car with a model code)
+        hint = set(words(" ".join(str(product.get(k) or "") for k in ("category", "product_type", "context_type"))))
+        self.is_car = bool(self.codes or self.letter_codes_raw(name)) and (
+            fold(self.brand) in CAR_BRANDS or bool(self.brand_words & {"mercedes", "volvo", "bmw", "audi"}) or bool(hint & CAR_WORDS))
+        self.car_trims = [w for w in ws if w in CAR_TRIMS] if self.is_car else []
+        if self.car_trims:
+            self.tiers = [w for w in self.tiers if w not in self.car_trims]
+        self.distinct = [w for w in ws if w not in GENERIC and w not in TIERS and w not in self.car_trims and w not in type_vocab and (w not in mod_vocab or w in line_words)
                          and w not in conc_words and w not in self.codes and not NUMBER.match(w) and (len(w) >= 2) and not w.isdigit()]
         # PR 34: marketing and descriptive words (Advanced, Complex, Repair, Multi…) are weak: alone they never name a
         # product; the distinctive words of the name (Génifique, Synchronized, Nordic, Core…) are strong
@@ -199,6 +218,11 @@ class Identity:
         self.variant_words = [w for w in words(variant) if w not in GENERIC]
         self.variant_label = variant
         self.ids = {k: v for k in ID_KEYS if (v := norm_id(k, product.get(k)))}
+
+    @staticmethod
+    def letter_codes_raw(name: str) -> bool:
+        """a model name in capitals without a number (GLC, EQS)"""
+        return any(3 <= len(t) <= 4 and t.isupper() for t in re.findall(r"[A-Za-z]+", name or ""))
 
     @property
     def empty(self) -> bool:
@@ -323,7 +347,7 @@ def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
     text = f"{text} {' '.join(fws)}"
     toks = _split_codes(words(text))
     ws = set(toks)
-    out = {"level": "nepoznato", "hits": [], "wrong": [], "missing": [], "phrase": 0, "strength": 0}
+    out = {"level": "nepoznato", "hits": [], "wrong": [], "missing": [], "phrase": 0, "strength": 0, "trim": ""}
     if not ws:
         return out
     wrong: list[str] = []
@@ -346,14 +370,30 @@ def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
             wrong.append(f"drugi model ({', '.join(others[:3]).upper()} umesto {code.upper()})")
     # another version of the model written right after it: "s25 ultra" / "s25 plus" for the S25, "pro max" for the
     # Pro (PR 34 review). Only after a model code, a model number or a version word of the name.
+    trim = ""
+    if ident.is_car:
+        # Owner 2026-12-18: a car's equipment package right after the model (EX30 Ultra). The article names the model
+        # only: the package is noted and the match stays partial, for a visual check. The article names a package
+        # (EX30 Core): another package is not a replacement.
+        models = set(ident.codes) | set(ident.letter_codes) | {n for _, n in ident.numbers}
+        for i in range(len(toks) - 1):
+            if toks[i] in models and toks[i + 1] in CAR_TRIMS and toks[i + 1] not in ident.car_trims:
+                if ident.car_trims:
+                    wrong.append(f"drugi paket opreme ({toks[i].upper()} {toks[i + 1].upper()} umesto "
+                                 f"{toks[i].upper()} {' '.join(t.upper() for t in ident.car_trims)})")
+                else:
+                    trim = toks[i + 1]
+                break
     anchors = set(ident.codes) | {n for _, n in ident.numbers} | set(ident.tiers)
     if anchors:
         for i in range(len(toks) - 1):
+            if ident.is_car and toks[i + 1] in CAR_TRIMS:
+                continue   # a car's equipment package: handled above
             if toks[i] in anchors and toks[i + 1] in TIERS and toks[i + 1] not in ident.tiers:
                 wrong.append(f"druga verzija modela ({toks[i].upper()} {toks[i + 1].upper()} umesto "
                              f"{' '.join(w.upper() for w in [toks[i]] + [t for t in ident.tiers if t != toks[i]])})")
                 break
-    tier_hits = [t for t in ident.tiers if t in ws]
+    tier_hits = [t for t in ident.tiers + ident.car_trims if t in ws]
     hits += tier_hits
     # model names in capitals without a number (GLC): GLE, GLA… are other models of the family (PR 34)
     for lc in ident.letter_codes:
@@ -404,9 +444,11 @@ def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
     phrase = _phrase(ident, toks)
     code_hits = [c for c in ident.codes if c in hits]
     num_hits = [n for _, n in ident.numbers if n in hits]
-    out.update(hits=hits, phrase=phrase, missing=[w for w in ident.distinct + ident.tiers if w not in dist_hits and w not in tier_hits],
+    out["trim"] = trim
+    out.update(hits=hits, phrase=phrase, missing=[w for w in ident.distinct + ident.tiers + ident.car_trims
+                                                  if w not in dist_hits and w not in tier_hits],
                strength=12 * len(code_hits) + 8 * len(strong_hits) + 6 * len(num_hits) + 3 * (len(dist_hits) - len(strong_hits))
-               + (6 if ident.types & their_types else 0) + (4 * phrase if phrase >= 2 else 0))
+               + (6 if ident.types & their_types else 0) + (4 * phrase if phrase >= 2 else 0) - (5 if trim else 0))
     if wrong:
         out.update(level="pogresno", wrong=wrong)
         return out
@@ -419,11 +461,11 @@ def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
     if ident.distinct and not ident.strong:
         # a name made only of marketing words (Advanced Night Repair, Double Wear) names the product only WHOLE
         enough_words = len(dist_hits) == len(ident.distinct)
-    enough_words = enough_words and len(tier_hits) == len(ident.tiers)
+    enough_words = enough_words and len(tier_hits) == len(ident.tiers) + len(ident.car_trims)
     # one generic word is never an anchor: a code, a number, a distinctive word or two words of the name in order
     anchored = bool(code_hits) or bool(strong_hits) or bool(num_hits) or phrase >= 2
     if ident.codes or ident.distinct or ident.numbers:
-        if need_codes and need_type and enough_words and anchored and len(num_hits) == len(ident.numbers):
+        if need_codes and need_type and enough_words and anchored and len(num_hits) == len(ident.numbers) and not trim:
             out["level"] = "tacno"
             return out
     elif ident.types and need_type:   # a product known only by its type ("krema"): the type alone is weak
@@ -505,11 +547,12 @@ def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_
     def res(level, scope, d, reason, var=None, wrong=None):
         return {"level": level, "scope": scope, "hits": sorted(set(d["hits"])) if d else [], "wrong": wrong or [],
                 "reason": reason, "variant": var or {"status": "", "note": ""}, "strength": d["strength"] if d else 0,
-                "missing": d["missing"] if d else [], "phrase": d["phrase"] if d else 0}
+                "missing": d["missing"] if d else [], "phrase": d["phrase"] if d else 0, "trim": (d or {}).get("trim", "")}
     if ident.empty:
         return res("nepoznato", "", None, "proizvod nema naziv po kom se prepoznaje")
     d_own = detail(ident, own, file_text)
-    d_card = detail(ident, card) if card else {"level": "nepoznato", "hits": [], "wrong": [], "missing": [], "phrase": 0, "strength": 0}
+    d_card = detail(ident, card) if card else {"level": "nepoznato", "hits": [], "wrong": [], "missing": [], "phrase": 0, "strength": 0,
+                                               "trim": ""}
     if d_own["wrong"] or d_card["wrong"]:
         d = d_own if d_own["wrong"] else d_card
         d = {**d, "hits": d_own["hits"] + d_card["hits"]}
@@ -534,6 +577,8 @@ def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_
             reason += f"; {var['note']}"
         if level == "delimicno" and d["missing"]:
             reason += f"; nije potvrđeno: {', '.join(d['missing'][:5])}"
+        if d.get("trim"):
+            reason += f"; {trim_note(ident, d['trim'])}"
         return res(level, scope, d, reason, var)
     if product_page and page:
         d_p = detail(ident, page)
@@ -546,7 +591,18 @@ def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_
                 return res("pogresno", "stranica", d_p, f"stranica je o drugoj varijanti: {var['note']}", var, wrong=[var["note"]])
             return res("delimicno", "stranica", {**d_p, "strength": 0}, "na stranici ovog proizvoda; sama fotografija ga ne imenuje"
                        + (f"; {var['note']}" if var["note"] else ""), var)
+        if d_p["level"] == "delimicno" and d_p.get("trim"):
+            # the product's page is about one equipment package of the model the article names in general (EX30 Ultra)
+            return res("delimicno", "stranica", {**d_p, "strength": 0}, "na stranici ovog modela; sama fotografija ga ne imenuje; "
+                       + trim_note(ident, d_p["trim"]))
     return res("nepoznato", "", None, LEVEL_LABEL["nepoznato"])
+
+
+def trim_note(ident: "Identity", trim: str) -> str:
+    model = " ".join(w.upper() for w in ident.codes or ident.letter_codes) or "model"
+    return f"paket opreme {trim.upper()} (tekst govori o modelu {model} uopšte; potrebna vizuelna provera)"
+
+
 
 
 def variant_key(text: str) -> str:

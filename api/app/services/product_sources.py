@@ -824,6 +824,9 @@ class ProductSearch:
         product, old_note = with_old_link(product, v)
         if not product.get("context_type") and (ht := headline_types(v)):
             product = {**product, "context_type": ht}
+        elif not product.get("context_type") and set(pm.words(v.get("headline") or "")) & pm.CAR_WORDS:
+            # owner 2026-12-18: "5 porodičnih automobila": the products are cars (only for their equipment packages)
+            product = {**product, "context_type": "automobil"}
         self.product, self.v, self.media, self.prepare = product, v, media, prepare
         self.enough, self.on_page, self.keep_limited_preview = enough, on_page, keep_limited_preview
         self.brand = product.get("brand") or ""
@@ -895,7 +898,22 @@ class ProductSearch:
         return self.tried
 
     def has_work(self) -> bool:
+        """Search work left: photos waiting, pages to open or the brand's sitemap not yet read."""
         return bool(self.pending or self.queue or (not self.sitemaps_read and not self.ident.empty and brand_sites(self.product, self.v)))
+
+    def can_enlarge(self) -> bool:
+        """A larger version of a kept photo is still waiting to be checked (round 3; owner 2026-12-18: this alone is
+        enough for round 3, also when nothing else is left to search or the list is already full)."""
+        return any(self._wants_larger(c) for c in self.usable + self.limited)
+
+    @staticmethod
+    def _wants_larger(c: dict) -> bool:
+        """A larger version is waiting AND would help: the photo is under the standard or can't fill the featured
+        format (1600×900) yet. A photo that already fills it is not downloaded again."""
+        if not c.get("_alts"):
+            return False
+        w, h = c.get("width") or 0, c.get("height") or 0
+        return w < images.MIN_WIDTH or not photo_checks.suitability(w, h).get("featured", {}).get("ok", False)
 
     # ------------------------------------------------------------ one round
     def run_round(self, n: int, net: BudgetView) -> None:
@@ -903,7 +921,8 @@ class ProductSearch:
         before = dict(self.stats)
         start_usable = len(self.usable)
         # round 3: more photos of the pages already opened up to MAX_USABLE; new pages only while not done()
-        goal = {1: self.good, 2: self.good, 3: lambda: len(self.usable) >= MAX_USABLE and self.good()}[n]
+        # (owner 2026-12-18: a full list still checks the larger versions waiting for round 3)
+        goal = {1: self.good, 2: self.good, 3: lambda: len(self.usable) >= MAX_USABLE and self.good() and not self.can_enlarge()}[n]
         stop = ""
         self._paused = ""
         self.round = n
@@ -1154,7 +1173,7 @@ class ProductSearch:
     def _enlarge_next(self) -> bool:
         """Round 3: the optional larger version of one usable photo, relevant ones first and those that do not yet fill
         the featured format (1600×900) before the others. The photo is checked again as in production."""
-        waiting = [c for c in self.usable + self.limited if c.get("_alts")]
+        waiting = [c for c in self.usable + self.limited if self._wants_larger(c)]
         if not waiting:
             return False
         c = max(waiting, key=lambda x: (self.relevant(x), not (x.get("formats") or {}).get("featured", {}).get("ok", True), x["score"]))
@@ -1374,7 +1393,9 @@ def search_many(products: list[dict], v: dict, media: set[str], budget: Budget, 
        searched (at most ROUND1_MAX requests), so the last product is never left without one;
     2. products still without a good candidate share what is left equally (the other pages, category links, sitemap);
     3. every product with fewer than MAX_USABLE photos shares the rest for more photos (new pages only while it has
-       fewer than ENOUGH); a share a product does not use returns to the pool.
+       fewer than ENOUGH), and every product with a larger version of a kept photo waiting (also with a full list or
+       nothing else to search) checks it, relevant photos and those that can't fill the featured format first; a
+       share a product does not use returns to the pool.
 
     Products are searched in parallel (workers); pages, robots.txt, sitemaps and photos they share are read once
     (Budget cache). The run's total limits are not changed. on_page_for(i) gives product i's on_page callback."""
@@ -1419,7 +1440,8 @@ def search_many(products: list[dict], v: dict, media: set[str], budget: Budget, 
     run(1, searches, ROUND1_MAX)
     run(2, [s for s in searches if not s.good() and s.has_work()])
     for _ in range(2):   # round 3, then once more with whatever the others left unused
-        group = [s for s in searches if len(s.usable) < MAX_USABLE and s.has_work()]
+        # owner 2026-12-18: also a product whose only work left is a larger version of a kept photo (a full list too)
+        group = [s for s in searches if (len(s.usable) < MAX_USABLE and s.has_work()) or s.can_enlarge()]
         if not group or budget.left():
             break
         run(3, group)

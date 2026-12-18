@@ -88,6 +88,7 @@ function Product({ p }: { p: any }) {
             <div><b>{c.width} × {c.height} px</b>{c.position ? <span className="text-[var(--color-muted)]"> · {c.position}. na stranici · ocena {c.score}</span> : null}</div>
             {c.match_reason && <div>Zašto izabrana: {c.match_reason}</div>}
             {c.variant_note && <div className="text-[var(--color-warn)]">Varijanta: {c.variant_note}</div>}
+            {c.trim && <div className="text-[var(--color-warn)]">Paket opreme: {c.trim} (tekst govori o modelu uopšte; proveri vizuelno)</div>}
             {c.larger_found && <div className="text-[var(--color-ok)]">{c.larger_found}</div>}
             {c.listed_fallback && <div className="text-[var(--color-muted)]">{c.listed_fallback}</div>}
             {c.requested_url && <div className="text-[var(--color-muted)] break-all">Preusmereno sa: {host(c.requested_url)}</div>}

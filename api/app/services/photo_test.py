@@ -197,6 +197,7 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                 "larger_found": c.get("larger_found", ""), "larger_note": c.get("larger_note", ""), "smaller_url": c.get("smaller_url", ""),
                 "requested_url": c.get("requested_url", ""), "listed_fallback": c.get("listed_fallback", ""),
                 "variant": (m.get("variant") or {}).get("status", ""), "variant_note": (m.get("variant") or {}).get("note", ""),
+                "trim": (m.get("trim") or "").upper(),
                 "formats": c.get("formats") or {}, "match_note": product_sources.MATCH_NOTE,
                 "rights": rights.get(c["page_url"]) or _rights("", c["page_url"], c.get("source_kind") or "")}
         # PR 34: a file that passes the technical checks is not, by that, a photo of this product

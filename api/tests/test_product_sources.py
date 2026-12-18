@@ -333,6 +333,30 @@ def test_photo_addresses_that_fail_do_not_stop_the_search(web, monkeypatch):
     assert p["pages"][0]["ok"] is True and "nema upotrebljive fotografije" in p["pages"][0]["result"]
 
 
+def test_photo_addresses_that_fail_do_not_stop_the_search_ex30_ultra(web, monkeypatch):
+    """The original case of this test (owner 2026-12-18: kept, not lost): the sitemap leads to the page of the EX30
+    ULTRA while the text names the EX30 in general. Ultra is the car's equipment package, not another model: the
+    photo stays a partial match for the visual check, with the package written down."""
+    u = web
+    small = _jpeg(500, 300)
+    SITES["volvocars.test"].update({
+        "/rs/ex30": html_(_page("Volvo EX30", "/m/ex30-broken.jpg", "<img src='/m/ex30-small.jpg' width='1600'>")),
+        "/m/ex30-broken.jpg": (404, "text/html", b""),
+        "/m/ex30-small.jpg": (200, "image/jpeg", small),
+        "/sitemap.xml": (200, "application/xml", f"<urlset><url><loc>{u('volvocars.test', '/rs/modeli/ex30/')}</loc></url></urlset>".encode()),
+        "/rs/modeli/ex30/": html_(_page("Volvo EX30 Ultra", "/m/ex30-ultra.jpg")),
+    })
+    aid, v = _article(u, [{"brand": "Volvo", "name": "EX30", "url": u("volvocars.test", "/rs/ex30"), "link_ok": True}],
+                      body="Volvo EX30 je mali električni SUV.")
+    rep = photo_test.run(aid)
+    p = rep["products"][0]
+    assert [c["page_url"].endswith("/rs/modeli/ex30/") for c in p["candidates"]] == [True]
+    c = p["candidates"][0]
+    assert c["match"] == "delimicno" and c["trim"] == "ULTRA" and "paket opreme ULTRA" in c["match_reason"]
+    assert "404" in " | ".join(r["reason"] for r in p["rejected"])
+    assert [(x["width"], x["height"]) for x in p["limited"]] == [(500, 300)]
+
+
 def test_more_official_pages_when_photos_do_not_name_the_product(web):
     """Usable photos without any sign of the model: the fallbacks are read too; each candidate keeps its own page,
     kind and rights."""
