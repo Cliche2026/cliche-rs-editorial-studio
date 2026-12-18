@@ -5,9 +5,25 @@ import { ErrorBox, Modal, dt, useAsync } from "./ui";
 
 // Owner 2026-12-17: Nina's photo search tested on one existing article. Changes nothing, no AI call, no publishing.
 
-const MATCH: Record<string, [string, string]> = {
-  da: ["badge-ok", "naziv se poklapa"], "delimično": ["badge-gold", "naziv se delimično poklapa"], ne: ["", "naziv se ne vidi u opisu"],
+// PR 33: what the text around a photo says about the product (a text check only, never a visual confirmation)
+const LEVEL: Record<string, [string, string]> = {
+  tacno: ["badge-ok", "tekst: potpuno podudaranje"], delimicno: ["badge-gold", "tekst: delimično podudaranje"],
+  nepoznato: ["", "tekst: nepoznato"], pogresno: ["badge-err", "tekst: pogrešan proizvod"],
 };
+
+function Formats({ f }: { f: any }) {
+  const items = Object.values(f || {}) as any[];
+  if (!items.length) return null;
+  return <div className="flex flex-wrap gap-1">{items.map((x: any) => <span key={x.label} title={`potrebno ${x.need}, bez uvećavanja`}
+    className={`badge ${x.ok ? "badge-ok" : ""}`}>{x.ok ? "✓" : "✗"} {x.label}</span>)}</div>;
+}
+
+function Where({ c }: { c: any }) {
+  return <div className="text-[var(--color-muted)]">
+    {c.page_kind && <>{c.page_kind} · </>}stranica: {c.source_host || host(c.page_url)}
+    {c.image_host && c.image_host !== c.source_host && <> · fajl na serveru {c.image_host}</>}
+    {c.found_via && <> · nađeno kao: {c.found_via}</>}</div>;
+}
 
 function Stat({ n, label, tone = "" }: { n: number | string; label: string; tone?: string }) {
   return <div className="rounded-xl border border-[var(--color-line)] bg-white p-3">
@@ -16,8 +32,16 @@ function Stat({ n, label, tone = "" }: { n: number | string; label: string; tone
 
 const host = (u?: string) => { try { return new URL(u || "").hostname.replace(/^www\./, ""); } catch { return u || ""; } };
 
+// PR 33 review: the whole photo, never cropped, and a larger look on click (the test's own preview, nothing loaded)
+function Thumb({ src, alt, onOpen }: { src?: string; alt: string; onOpen: (x: { src: string; alt: string }) => void }) {
+  if (!src) return null;
+  return <button type="button" className="block w-full bg-[var(--color-ivory-2)] cursor-zoom-in" title="Uvećaj" onClick={() => onOpen({ src, alt })}>
+    <img src={src} alt={alt} className="w-full aspect-[4/3] object-contain" /></button>;
+}
+
 function Product({ p }: { p: any }) {
   const ok = p.candidates?.length > 0;
+  const [big, setBig] = useState<{ src: string; alt: string } | null>(null);
   return (
     <div className="rounded-xl border border-[var(--color-line)] bg-white p-4">
       <div className="flex flex-wrap items-center gap-2 mb-2">
@@ -37,19 +61,26 @@ function Product({ p }: { p: any }) {
             {g.ok === true ? "✓" : g.ok === false ? "✗" : "–"}</span>
           <span className="min-w-0">
             <span className="text-xs text-[var(--color-muted)]">{g.role === "Miličin link za proizvod" ? "Glavni izvor: " + g.role : g.role === "stari članak" ? "Napomena (stari članak)" : "Rezervni izvor: " + g.role}</span>
-            {g.kind && <span className="badge ml-1">{g.kind}</span>}<br />
+            {g.kind && <span className="badge ml-1">{g.kind}</span>}{g.page_kind && <span className="badge ml-1">{g.page_kind}</span>}<br />
             {g.url && <a href={g.url} target="_blank" rel="noreferrer noopener" className="underline break-all">{host(g.url)}</a>}
             <span className="text-[var(--color-muted)]">{g.url ? " — " : ""}{g.result}</span></span></li>)}</ol></div>}
 
       {ok && <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-3 mt-3">{p.candidates.map((c: any, i: number) => (
         <div key={i} className="rounded-lg border border-[var(--color-line)] overflow-hidden">
-          <img src={c.preview} alt={c.alt || p.product} className="w-full aspect-[4/3] object-cover bg-[var(--color-ivory-2)]" />
+          <Thumb src={c.preview} alt={c.alt || p.product} onOpen={setBig} />
           <div className="p-2 text-xs space-y-1">
             <div className="flex flex-wrap gap-1"><span className="badge badge-gold">{c.label}</span>
-              <span className={`badge ${MATCH[c.name_match]?.[0] || ""}`}>{MATCH[c.name_match]?.[1]}</span></div>
-            <div><b>{c.width} × {c.height} px</b></div>
+              <span className={`badge ${LEVEL[c.match]?.[0] || ""}`}>{LEVEL[c.match]?.[1] || c.match}</span></div>
+            <div><b>{c.width} × {c.height} px</b>{c.position ? <span className="text-[var(--color-muted)]"> · {c.position}. na stranici · ocena {c.score}</span> : null}</div>
+            {c.match_reason && <div>Zašto izabrana: {c.match_reason}</div>}
+            {c.variant_note && <div className="text-[var(--color-warn)]">Varijanta: {c.variant_note}</div>}
+            {c.larger_found && <div className="text-[var(--color-ok)]">{c.larger_found}</div>}
+            {c.listed_fallback && <div className="text-[var(--color-muted)]">{c.listed_fallback}</div>}
+            {c.requested_url && <div className="text-[var(--color-muted)] break-all">Preusmereno sa: {host(c.requested_url)}</div>}
+            {c.larger_note && <div className="text-[var(--color-muted)]">Veća verzija: {c.larger_note}</div>}
             {(c.source_kind || c.source_role) && <div className="text-[var(--color-muted)]">{[c.source_kind, c.source_role].filter(Boolean).join(" · ")}</div>}
-            {c.evidence && <div className="text-[var(--color-muted)]">Dokaz u tekstu: {c.evidence}</div>}
+            <Where c={c} />
+            <Formats f={c.formats} />
             <div><a href={c.page_url} target="_blank" rel="noreferrer noopener" className="underline">izvorna stranica</a> · <a href={c.image_url} target="_blank" rel="noreferrer noopener" className="underline">fotografija</a></div>
           </div></div>))}</div>}
 
@@ -60,9 +91,26 @@ function Product({ p }: { p: any }) {
             <span className="text-[var(--color-muted)]">{host(r.page_url)} ({r.kind}):</span>{" "}
             {r.page_says?.length > 0 ? <>stranica navodi {r.page_says.join(" · ")}</> : <>stranica ne navodi licencu</>}</div>)}</div>}
 
-      {p.rejected?.length > 0 && <details className="mt-3 text-xs"><summary className="cursor-pointer text-[var(--color-muted)]">Odbačene fotografije ({p.rejected.length})</summary>
+      {p.counts && <div className="mt-2 text-xs text-[var(--color-muted)]">Adresa fotografija pronađeno: <b>{p.counts.addresses}</b> ·
+        preuzeto: <b>{p.counts.downloaded}</b> · upotrebljivo: <b>{p.counts.usable}</b>{p.counts.limited ? <> · ograničene rezolucije: <b>{p.counts.limited}</b></> : null}</div>}
+
+      {p.limited?.length > 0 && <div className="mt-3"><div className="label">Ograničena rezolucija (ispod {800} px, ne koriste se automatski)</div>
+        <div className="grid sm:grid-cols-3 md:grid-cols-4 gap-2">{p.limited.map((c: any, i: number) => (
+          <div key={i} className="rounded-lg border border-[var(--color-line)] overflow-hidden text-xs">
+            <Thumb src={c.preview} alt={c.image_url} onOpen={setBig} />
+            <div className="p-2 space-y-1"><span className={`badge ${LEVEL[c.match]?.[0] || ""}`}>{LEVEL[c.match]?.[1] || c.match}</span>
+              <div><b>{c.width} × {c.height} px</b></div><div className="text-[var(--color-muted)]">{c.reason}</div><Where c={c} />
+              <a href={c.image_url} target="_blank" rel="noreferrer noopener" className="underline">fotografija</a></div></div>))}</div></div>}
+
+      {p.rejected?.length > 0 && <details className="mt-3 text-xs"><summary className="cursor-pointer text-[var(--color-muted)]">Odbačene i nepreuzete fotografije ({p.rejected.length}{p.rejected_more ? ` + još ${p.rejected_more}` : ""})</summary>
         <ul className="mt-1 space-y-1">{p.rejected.map((r: any, i: number) => <li key={i}>
-          <a href={r.image_url} target="_blank" rel="noreferrer noopener" className="underline break-all">{r.image_url.split("/").pop()?.slice(0, 60) || r.image_url}</a> — {r.reason}</li>)}</ul></details>}
+          {r.stage && <span className="badge mr-1">{r.stage}</span>}
+          {r.image_url ? <a href={r.image_url} target="_blank" rel="noreferrer noopener" className="underline break-all">{r.image_url.split("/").pop()?.slice(0, 60) || r.image_url}</a> : null}
+          {r.image_url ? " — " : ""}{r.reason}{r.image_host && r.source_host && r.image_host !== r.source_host ? <span className="text-[var(--color-muted)]"> (fajl na {r.image_host})</span> : null}</li>)}</ul></details>}
+
+      {big && <div role="dialog" aria-label="Uvećana fotografija" className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 cursor-zoom-out"
+        onClick={() => setBig(null)}>
+        <img src={big.src} alt={big.alt} className="max-w-full max-h-full object-contain bg-white" /></div>}
     </div>);
 }
 
@@ -92,7 +140,9 @@ export function PhotoTestReport({ r }: { r: any }) {
       </div>
       <div className="text-xs rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2">
         Svi pronađeni kandidati su <b>nepotvrđeni</b>: test ne plaća AI pregled slika, pa ne može da potvrdi da je na slici baš taj model ili varijanta.
-        Oznaka „naziv se poklapa“ znači samo da se naziv proizvoda vidi u opisu, nazivu fajla ili naslovu stranice.
+        Oznake „tekst: potpuno / delimično / nepoznato“ su programska provera teksta oko slike (opis, naziv fajla, kartica proizvoda, strukturisani podaci):
+        to nije vizuelna potvrda proizvoda ni potvrda prava korišćenja. „Nepoznato“ ne znači pogrešno, ali se nikad ne prikazuje kao potvrđeno.
+        Pogodnost za formate računa se samo isecanjem, bez uvećavanja fotografije.
         Vrsta sajta pokazuje gde je fotografija nađena, a ne ko je njen vlasnik. U produkciji Nina uzima samo fotografiju za koju je sigurna da je baš taj model,
         a za tekstove o proizvodima nikad ne stavlja AI ni Pixabay zamenu.</div>
       <div className="space-y-3">{r.products.map((p: any, i: number) => <Product key={i} p={p} />)}</div>

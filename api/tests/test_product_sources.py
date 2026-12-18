@@ -23,6 +23,26 @@ def _jpeg(w=1600, h=900, color=(90, 100, 110)) -> bytes:
 
 
 JPG = _jpeg()
+_PHOTOS: dict[str, bytes] = {}
+
+
+def _photo(path: str, w: int = 1600, h: int = 900) -> bytes:
+    """A different picture for every address (a pattern of blocks), so two addresses are never duplicates by accident."""
+    if path not in _PHOTOS:
+        import hashlib
+        seed = hashlib.sha256(path.encode()).digest()
+        img = Image.new("RGB", (w, h), (seed[0], seed[1], seed[2]))
+        px = img.load()
+        for by in range(4):
+            for bx in range(8):
+                v = seed[(by * 8 + bx) % 32]
+                for y in range(by * h // 4, (by + 1) * h // 4, 4):
+                    for x in range(bx * w // 8, (bx + 1) * w // 8, 4):
+                        px[x, y] = (v, 255 - v, (v * 7) % 256)
+        b = io.BytesIO()
+        img.save(b, "JPEG")
+        _PHOTOS[path] = b.getvalue()
+    return _PHOTOS[path]
 
 
 def _page(title: str, img: str, extra: str = "") -> bytes:
@@ -41,7 +61,7 @@ class _H(http.server.BaseHTTPRequestHandler):
         SEEN.append(host + self.path)
         site = SITES.get(host, {})
         status, ctype, body = site.get(self.path) or (
-            (200, "image/jpeg", JPG) if self.path.endswith(".jpg") and host in SITES else (404, "text/html", b""))
+            (200, "image/jpeg", _photo(self.path)) if self.path.endswith(".jpg") and host in SITES else (404, "text/html", b""))
         self.send_response(status)
         if status in (301, 302):
             self.send_header("Location", body.decode())
@@ -307,7 +327,9 @@ def test_photo_addresses_that_fail_do_not_stop_the_search(web, monkeypatch):
     p = rep["products"][0]
     assert [c["page_url"].endswith("/rs/modeli/ex30/") for c in p["candidates"]] == [True]
     reasons = " | ".join(r["reason"] for r in p["rejected"])
-    assert "404" in reasons and "premala (500x300)" in reasons
+    assert "404" in reasons
+    # PR 33: a relevant photo under 800 px is kept as a lead with limited resolution, never used
+    assert [(x["width"], x["height"]) for x in p["limited"]] == [(500, 300)] and "ograničena rezolucija" in p["limited"][0]["reason"]
     assert p["pages"][0]["ok"] is True and "nema upotrebljive fotografije" in p["pages"][0]["result"]
 
 
@@ -484,7 +506,10 @@ def test_page_title_alone_does_not_end_the_search(web):
     assert len(p["candidates"]) == 5 and len(gal) == 3   # 2 from the first page, then up to the limit of 5
     assert {c["image_url"].rsplit("/", 1)[1] for c in gal[:2]} == {"p-01.jpg", "x7-front.jpg"}   # named photos first
     assert all(c["evidence"].startswith("naziv u opisu") for c in gal[:2])
-    assert p["candidates"][0]["evidence"] == "naziv samo u naslovu ili adresi stranice"
+    # PR 33: candidates are ordered best first; the first page's photos (named only by its title) come after
+    first = [c for c in p["candidates"] if c["page_url"].endswith("/rs/x7/")]
+    assert len(first) == 2 and all(c["evidence"] == "naziv samo u naslovu ili adresi stranice" for c in first)
+    assert p["candidates"].index(first[0]) >= 2
 
 
 def test_robots_rules_for_photos_sitemaps_and_redirects(web):

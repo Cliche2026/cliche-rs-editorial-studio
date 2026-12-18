@@ -23,17 +23,17 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlsplit
 
 from PIL import Image
 
 from .. import db
-from . import images, product_sources, storage
+from . import images, page_images, photo_checks, product_match, product_sources, storage
 
 MAX_PRODUCTS = 8
 PER_PRODUCT = 5          # photos taken from one product page, as in production (product_candidates limit)
-MAX_REJECTED = 12        # rejected photos listed per product
-PREVIEW_PX = 320
+MAX_REJECTED = 16        # rejected photos listed per product
+MAX_LIMITED = 4          # relevant photos under the size standard listed per product (leads, never used)
+PREVIEW_PX = 480        # whole photo in the test report (shown uncropped, larger on click)
 LABEL = "Nepotvrđen kandidat"   # no visual check in the test: never shown as a confirmed original
 # limits that keep the test light on the 4 GB server (owner's check 2026-12-17)
 WORKERS = 2              # products read at the same time
@@ -75,25 +75,6 @@ def last(article_id: str) -> dict | None:
     return json.loads(p.read_text()) if p else None
 
 
-# ------------------------------------------------------------------ small helpers
-def _words(s: str) -> list[str]:
-    """Words of a product name worth looking for: model numbers and words of 2+ letters (not the brand's filler)."""
-    return [w for w in images._norm(s).split() if len(w) >= 2 or w.isdigit()]
-
-
-def _name_match(product: dict, cand: dict) -> tuple[str, list[str]]:
-    """'da' when every word of the product name is in the photo's own description (alt) or file name, 'delimično'
-    when some are, 'ne' when none. The page title is left out: every photo of the page shares it. Text only: it does
-    not prove what the photo shows."""
-    words = _words(product.get("name") or "")
-    if not words:
-        return "ne", []
-    path = urlsplit(cand.get("image_url") or "").path
-    hay = " " + images._norm(" ".join([cand.get("alt") or "", re.sub(r"[-_/.]", " ", path)])) + " "
-    hits = [w for w in words if f" {w} " in hay]
-    return ("da" if len(hits) == len(words) else "delimično" if hits else "ne"), hits
-
-
 LICENSE_KEYS = re.compile(r'"(license|copyrightNotice|copyrightHolder|creditText|acquireLicensePage)"\s*:\s*"([^"]{2,200})"')
 META_COPYRIGHT = re.compile(r'<meta[^>]+name=["\'](?:copyright|dcterms\.rights|rights)["\'][^>]*content=["\']([^"\']{2,200})', re.I)
 
@@ -108,16 +89,6 @@ def _rights(text: str, page_url: str, kind: str = "") -> dict:
     found = [f"{k}: {v}" for k, v in LICENSE_KEYS.findall(text)][:3] + [f"copyright: {m}" for m in META_COPYRIGHT.findall(text)][:2]
     return {"kind": product_sources.KIND_LABEL.get(kind, kind or "izvor"), "page_url": page_url, "note": RIGHTS_NOTE,
             "page_says": found}
-
-
-def _skip_reason(src: str, width: int) -> str | None:
-    if src.startswith("data:"):
-        return None   # an inline placeholder, not a photo
-    if images.SKIP_IMG.search(src):
-        return "logo, ikonica ili animacija (preskače se)"
-    if width and width < images.MIN_WIDTH:
-        return f"premala na stranici ({width} px, najmanje {images.MIN_WIDTH} px)"
-    return None
 
 
 def _measure_and_preview(data: bytes) -> tuple[int, int, str]:
@@ -143,8 +114,23 @@ def _measure_and_preview(data: bytes) -> tuple[int, int, str]:
     return w, h, "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
 
 
-def _web(u: str) -> bool:
-    return isinstance(u, str) and u.startswith(("https://", "http://"))
+def _scrub(x):
+    """Every address in the report with its secret query parameters masked (photo_checks.safe_url)."""
+    if isinstance(x, dict):
+        return {k: _scrub(v) for k, v in x.items() if k != "preview"} | ({"preview": x["preview"]} if "preview" in x else {})
+    if isinstance(x, list):
+        return [_scrub(v) for v in x]
+    if isinstance(x, str) and "://" in x and not x.startswith("data:"):
+        return photo_checks.scrub_text(x)
+    return x
+
+
+def _limited(r: dict) -> dict:
+    return {"image_url": r["image_url"], "page_url": r["page_url"], "reason": r["reason"], "width": r.get("width"),
+            "height": r.get("height"), "match": r.get("match", ""), "match_label": product_match.LEVEL_LABEL.get(r.get("match", ""), ""),
+            "match_reason": r.get("match_reason", ""), "found_via": r.get("found_via", ""), "image_host": r.get("image_host", ""),
+            "source_host": r.get("source_host", ""), "formats": r.get("formats") or {}, "preview": r.get("preview"),
+            "label": "Ograničena rezolucija"}
 
 
 # ------------------------------------------------------------------ one product
@@ -163,36 +149,42 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                                  "ravnomerno kroz tekst.")
     rights: dict[str, dict] = {}
 
-    def on_page(url: str, final: str, html: str, kind: str, found: list[dict]) -> None:
+    def on_page(url: str, final: str, html: str, kind: str, ranked: list[dict]) -> None:
         rights[final] = _rights(html, final, kind)
-        pp = images._PageParser()
-        pp.feed(html)
-        cands = images.candidates_from_html(html.encode(), final, brand=True)
-        cand_urls = {c["image_url"] for c in cands}
-        for c in cands:
-            if c["kind"] == "image" and images.is_media(c["image_url"], media):
-                out["rejected"].append({"image_url": c["image_url"], "reason": "slika je na medijskom sajtu"})
-        for im in pp.imgs:   # what the page held that never became a candidate, and why
-            u = urljoin(final, im["src"].strip())
-            why = _skip_reason(im["src"], im["width"])
-            if why and _web(u) and u not in cand_urls and len(out["rejected"]) < MAX_REJECTED * 2:
-                out["rejected"].append({"image_url": u, "reason": why})
 
     def prepare(c: dict, data: bytes) -> None:
         c["width"], c["height"], c["preview"] = _measure_and_preview(data)
 
-    found, attempts, bad = product_sources.search(prod, v, media, budget, prepare, on_page=on_page)
-    out["rejected"] = (bad + out["rejected"])[:MAX_REJECTED]
+    # the same product fields production passes (handlers._product_slots): one identification logic for both
+    found, attempts, bad = product_sources.search(product_match.product_fields(prod), v, media, budget, prepare, on_page=on_page,
+                                                  keep_limited_preview=True)
+    out["limited"] = [_limited(r) for r in bad if r.get("limited")][:MAX_LIMITED]
+    plain = [r for r in bad if not r.get("limited")]
+    out["rejected"] = [{k: r.get(k) for k in ("image_url", "page_url", "reason", "stage", "match", "found_via", "image_host",
+                                                 "source_host", "duplicate_of") if r.get(k)} for r in plain[:MAX_REJECTED]]
+    out["rejected_more"] = max(0, len(plain) - MAX_REJECTED)
     out["pages"] = [{"url": x.get("final_url") or x["url"], "role": x["role"], "kind": x.get("kind_label") or "",
-                     "ok": x.get("ok"), "result": x.get("result", "")} for x in attempts]
+                     "page_kind": x.get("page_kind_label") or "", "ok": x.get("ok"), "result": x.get("result", "")} for x in attempts]
+    out["counts"] = {"addresses": sum(x.get("addresses", 0) for x in attempts), "downloaded": sum(x.get("downloaded", 0) for x in attempts),
+                     "usable": len(found), "limited": len(out["limited"])}
     for c in found[:PER_PRODUCT]:
+        m = c.get("match") or {}
         item = {"label": LABEL, "image_url": c["image_url"], "page_url": c["page_url"], "publisher": c.get("publisher"),
                 "page_title": c.get("page_title"), "alt": c.get("alt") or "", "source_role": c.get("source_role"),
                 "source_kind": product_sources.KIND_LABEL.get(c.get("source_kind") or "", ""),
                 "width": c["width"], "height": c["height"], "preview": c["preview"],
                 "evidence": product_sources.EVIDENCE_LABEL.get(c.get("evidence") or "", ""),
+                "match": m.get("level", ""), "match_label": product_match.LEVEL_LABEL.get(m.get("level", ""), ""),
+                "match_reason": m.get("reason", ""), "score": round(c.get("score", 0)), "position": c.get("position"),
+                "found_via": c.get("found_via", ""), "image_host": c.get("image_host", ""), "source_host": c.get("source_host", ""),
+                "page_kind": page_images.PAGE_KIND_LABEL.get(c.get("page_kind") or "", ""),
+                "larger_found": c.get("larger_found", ""), "larger_note": c.get("larger_note", ""), "smaller_url": c.get("smaller_url", ""),
+                "requested_url": c.get("requested_url", ""), "listed_fallback": c.get("listed_fallback", ""),
+                "variant": (m.get("variant") or {}).get("status", ""), "variant_note": (m.get("variant") or {}).get("note", ""),
+                "formats": c.get("formats") or {}, "match_note": product_sources.MATCH_NOTE,
                 "rights": rights.get(c["page_url"]) or _rights("", c["page_url"], c.get("source_kind") or "")}
-        item["name_match"], item["name_hits"] = _name_match(prod, c)
+        item["name_match"], item["name_hits"] = {"tacno": ("da", m.get("hits", [])), "delimicno": ("delimično", m.get("hits", []))}.get(
+            m.get("level", ""), ("ne", []))
         out["candidates"].append(item)
     if not out["candidates"]:
         failed = [f"{p['role']}: {p['result']}" for p in out["pages"] if p.get("ok") is False]
@@ -280,6 +272,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
                             "Kandidati nisu vizuelno provereni: to radi samo Nina u produkciji (plaćen pregled).",
                             f"Ograničenja testa: najviše {MAX_REQUESTS} zahteva, {MAX_TEST_BYTES // 1_000_000} MB i {DEADLINE} s; "
                             "poštuje se robots.txt sajtova."]}
+        report = _scrub(report)   # no signature, token or key from any address goes into the file or the screen
         storage.save(_path(str(article_id)), json.dumps(report, ensure_ascii=False).encode())
         db.audit("user" if user else "system", str(user["id"]) if user and user.get("id") else None, "photo_test.run", "article", article_id,
                  {k: summary[k] for k in ("products", "with_candidates", "candidates")})

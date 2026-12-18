@@ -9,7 +9,7 @@ from .. import db
 from ..adapters import canva as canva_ad
 from ..adapters import notify
 from ..adapters.base import is_live
-from ..services import budget, checks, dedupe, ephemeris, images, product_sources, products, renderer, rss, storage
+from ..services import budget, checks, dedupe, ephemeris, images, photo_checks, product_match, product_sources, products, renderer, rss, storage
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
@@ -666,7 +666,7 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
                      values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                   [article_id, social_post_id, tpl["id"], "web_featured" if template_key == "web_featured" else tpl["format"],
                    tpl["width"], tpl["height"], path, origin, lic, credit, alt, h, primary, run_id,
-                   ps.get("image_url"), ps.get("page_url"), bool(ps)])
+                   photo_checks.safe_url(ps.get("image_url")) or None, photo_checks.safe_url(ps.get("page_url")) or None, bool(ps)])
 
 
 def _research_enabled() -> bool:
@@ -736,7 +736,7 @@ def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin
                      alt_text, content_hash, run_id, placement, sort, source_url, source_page_url, third_party)
                      values (%s,'web_inline',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                   [article_id, w, h, path, origin, lic, credit, caption, alt, hsh, run_id, placement, n,
-                   src.get("image_url"), src.get("page_url"), bool(src)])
+                   photo_checks.safe_url(src.get("image_url")) or None, photo_checks.safe_url(src.get("page_url")) or None, bool(src)])
 
 
 def _save_embed(article_id: str, n: int, c: dict, *, alt: str, caption: str, placement: str, run_id: str) -> dict:
@@ -793,7 +793,8 @@ def _product_slots(v: dict, headings: list[str], limit: int = MAX_PRODUCT_IMAGES
             free.remove(hd)
         label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
         out.append({"after_heading": place, "source": "product", "page": p.get("url"), "alt_text": label, "caption": label,
-                    "product": {k: p.get(k) for k in ("brand", "name", "url", "url_removed", "link_ok")}})
+                    # PR 33: the same product fields as the photo test (variant, volume, identifiers... when Milica gave them)
+                    "product": product_match.product_fields(p)})
     return out
 
 
@@ -829,6 +830,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             ids = [c["id"] for c in brand if c["kind"] == "image"]
         if s["source"] == "product":   # that product's own pages: Milica's link, then official fallbacks (owner 17.12.)
             found, attempts, bad = product_sources.search(s.get("product") or {}, v, media, net, product_sources.production_prepare)
+            found = [c for c in found if not product_sources.proven_other(c)]   # never offered (already left out by the search)
             s["attempts"] = attempts
             failed = [f"{a['role']}: {a.get('result', '')}" for a in attempts if a.get("ok") is False]
             problems += [f"{s.get('want', '')} — {x}"[:200] for x in failed[:3]]
@@ -866,7 +868,10 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             c["unusable"] = str(e)[:100]
     for s in slots:   # a product text: its featured photo may only be a photo of its products or of the brand
         if s.get("product_text") and s["slot"] == "featured":
-            per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + [i for i in by_id if i.startswith("p")]))
+            # PR 33: only photos that fill the featured size (seed web_featured) by cropping, never enlarged
+            fits = [i for i in by_id if i.startswith("p") and (by_id[i].get("formats") or {}).get("featured", {}).get("ok", True)
+                    and not product_sources.proven_other(by_id[i])]
+            per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + fits))
     for s in slots:
         if s["source"] == "product" and per_slot[s["slot"]] and not any(by_id[i].get("preview") for i in per_slot[s["slot"]]):
             bad = next((by_id[i]["unusable"] for i in per_slot[s["slot"]] if by_id[i].get("unusable")), "")
@@ -891,7 +896,9 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
         return {}
     product_text = any(s["source"] == "product" or s.get("product_text") for s in slots)
     cand_info = [{"id": i, "za_mesta": [s for s, ids in per_slot.items() if i in ids], "izvor": by_id[i].get("publisher"),
-                  "opis": by_id[i].get("alt", ""), "stranica": by_id[i].get("page_title", "")} for i in offered]
+                  "opis": by_id[i].get("alt", ""), "stranica": by_id[i].get("page_title", ""),
+                  # PR 33: what the text around the photo says (a hint only: the look at the photo decides)
+                  **({"provera_teksta": by_id[i]["match"]["reason"]} if by_id[i].get("match") else {})} for i in offered]
     task = {"korak": "izbor_fotografija",
             "uputstvo": ("Pogledaj priložene slike. Za svako mesto izaberi candidate_id fotografije koja zaista prikazuje ono o "
                          "čemu je to mesto (naslov sekcije, opis), u Cliché stilu. Ako nijedna ne odgovara, vrati 'none'. "
@@ -926,6 +933,11 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
         ids, p = per_slot[s["slot"]], picks.get(s["slot"]) or {}
         choice = p.get("candidate_id") or "none"   # a slot the Designer did not answer stays empty
         strict = s["source"] == "product" or s.get("product_text")
+        if strict and choice in ids and product_sources.proven_other(by_id[choice]):
+            # PR 33 review: proof in the page's text (another variant or product) outranks the look at the preview
+            s["why"] = "tekst stranice dokazuje drugu varijantu ili drugi proizvod: " + \
+                       ((by_id[choice].get("match") or {}).get("reason") or "")[:120]
+            continue
         if strict and choice in ids and p.get("identity") != "tacan":
             s["why"] = "dizajnerka nije sigurna da je na fotografiji baš taj proizvod" + \
                        (" (drugi model ili varijanta)" if p.get("identity") == "slican" else "")
@@ -1095,7 +1107,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                      "dodaj fotografiju pre odobravanja.")
     spec = {**o, "photo_asset": None, "has_photo": photo is not None, "made_for_headline": v["headline"],
             "body_images_made": len(inline), "third_party_images": sum(1 for x in inline if x["third_party"]) + (1 if photo_source else 0),
-            "picks": picks, "image_research_problems": problems[:8]}
+            "picks": picks, "image_research_problems": [photo_checks.scrub_text(x) for x in problems[:8]]}
     note = " ".join(notes)
     with db.tx() as c:
         if move_state:
