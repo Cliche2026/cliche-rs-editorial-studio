@@ -829,12 +829,14 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
     prod_slots = [s for s in slots if s["source"] == "product"]
     # PR 35: the brand library (pages that worked, Milica's already-paid search results, pauses, confirmed sites); it
     # never stops the search: without it Nina searches exactly as before
+    # Review 18.12., point 7: if the library can't be read in full, only the owner's rejections and pauses are used (and
+    # that is reported); if even those can't be read, this step fails and is retried later — never a search that could
+    # open a source the owner rejected.
     memory = None
     if prod_slots:
-        try:
-            memory = brand_store.load(v, "produkcija")
-        except Exception as e:  # noqa: BLE001
-            problems.append(f"biblioteka brendova nije učitana: {str(e)[:100]}")
+        memory = brand_store.load(v, "produkcija")
+        if memory.degraded:
+            problems.append(memory.degraded)
     found_all = product_sources.search_many(
         [s.get("product") or {} for s in prod_slots], v, media, net, product_sources.production_prepare, workers=PRODUCT_WORKERS,
         memory=memory)

@@ -100,9 +100,11 @@ def upsert_source(brand_id, host: str, prefix: str, *, kind: str, trust: str, co
                               when excluded.trust_status = 'verovatan' then 'verovatan'
                               else brand_sources.trust_status end,
           trust_method = case when not brand_sources.owner_edited and brand_sources.trust_status not in ('potvrdjen', 'odbijen')
-                                   and excluded.trust_status = 'potvrdjen' then excluded.trust_method else brand_sources.trust_method end,
+                                   and excluded.trust_method <> '' then excluded.trust_method else brand_sources.trust_method end,
+          -- evidence is kept for a later check (hreflang of a confirmed site): added, never replacing earlier evidence
           trust_evidence = case when not brand_sources.owner_edited and brand_sources.trust_status not in ('potvrdjen', 'odbijen')
-                                     and excluded.trust_status = 'potvrdjen' then excluded.trust_evidence else brand_sources.trust_evidence end,
+                                     and excluded.trust_evidence <> '{}'::jsonb
+                                then brand_sources.trust_evidence || excluded.trust_evidence else brand_sources.trust_evidence end,
           trust_at = case when not brand_sources.owner_edited and brand_sources.trust_status not in ('potvrdjen', 'odbijen')
                                and excluded.trust_status = 'potvrdjen' then now() else brand_sources.trust_at end,
           kind = case when brand_sources.owner_edited or brand_sources.kind <> 'nepoznat' then brand_sources.kind else excluded.kind end,
@@ -119,19 +121,19 @@ def upsert_page(brand_id, source_id, g: dict, *, article_id: str | None, success
     """A product page: created as a candidate, marked successful when it gave a relevant usable photo. count=False
     (the first fill) never adds to the counters twice when it runs again."""
     return db.one("""
-        insert into brand_product_pages(brand_id, brand_source_id, url, host, product_name, product_norm, variant, identifiers,
-                                        found_via, status, success_count, fail_count, relevant_last, max_width, max_height,
-                                        first_article_id, last_checked_at, last_success_at)
-        values (%(b)s, %(s)s, %(u)s, %(h)s, %(n)s, %(pn)s, %(v)s, %(ids)s, %(fv)s,
+        insert into brand_product_pages(brand_id, brand_source_id, url, host, product_name, product_norm, variant, variant_key,
+                                        volume, identifiers, found_via, status, success_count, fail_count, relevant_last,
+                                        max_width, max_height, first_article_id, last_checked_at, last_success_at)
+        values (%(b)s, %(s)s, %(u)s, %(h)s, %(n)s, %(pn)s, %(v)s, %(vk)s, %(vol)s, %(ids)s, %(fv)s,
                 case when %(ok)s then 'uspesna' when %(bad)s then 'bez_rezultata' else 'kandidat' end,
                 case when %(ok)s then 1 else 0 end, case when %(bad)s then 1 else 0 end, %(rel)s, %(w)s, %(hh)s, %(a)s,
                 case when %(ok)s or %(bad)s then coalesce(%(when)s, now()) end, case when %(ok)s then coalesce(%(when)s, now()) end)
-        on conflict (brand_id, url) do update set
+        on conflict (brand_id, url, product_norm, variant_key) do update set
           brand_source_id = coalesce(brand_product_pages.brand_source_id, excluded.brand_source_id),
           product_name = case when brand_product_pages.product_name = '' then excluded.product_name else brand_product_pages.product_name end,
-          product_norm = case when brand_product_pages.product_norm = '' then excluded.product_norm else brand_product_pages.product_norm end,
           variant = case when brand_product_pages.variant = '' then excluded.variant else brand_product_pages.variant end,
-          identifiers = brand_product_pages.identifiers || excluded.identifiers,
+          -- an identifier already known is never replaced by another one (another value = another product row)
+          identifiers = excluded.identifiers || brand_product_pages.identifiers,
           status = case when %(ok)s then 'uspesna' when %(bad)s and brand_product_pages.status <> 'uspesna' then 'bez_rezultata'
                         else brand_product_pages.status end,
           success_count = brand_product_pages.success_count + case when %(ok)s and %(cnt)s then 1
@@ -145,14 +147,48 @@ def upsert_page(brand_id, source_id, g: dict, *, article_id: str | None, success
           last_success_at = greatest(brand_product_pages.last_success_at, excluded.last_success_at),
           updated_at = now()
         returning *""", {"b": brand_id, "s": source_id, "u": g["url"], "h": g["host"], "n": g.get("product_name") or "",
-                         "pn": g.get("product_norm") or "", "v": g.get("variant") or "", "ids": Jsonb(g.get("identifiers") or {}),
+                         "pn": g.get("product_norm") or "", "v": g.get("variant") or "", "vk": g.get("variant_key") or "",
+                         "vol": g.get("volume") or "", "ids": Jsonb(g.get("identifiers") or {}),
                          "fv": g.get("found_via") or "", "ok": success, "bad": failed and not success, "rel": relevant,
                          "w": w, "hh": h, "a": article_id, "when": when, "cnt": count}, conn)
 
 
 # ------------------------------------------------------------------ one search
 def load(v: dict, mode: str = "produkcija") -> bl.SearchMemory:
-    """What the library knows about the brands of this text, read once before the search (no network)."""
+    """What the library knows about the brands of this text, read once before the search (no network).
+    Review 18.12., point 7: when the full read fails, the owner's rejections and the active pauses are read again on
+    their own and the search runs with only those (marked "degraded", reported); if even that fails, the error goes up
+    and the search does not run without them — a source the owner rejected is never used because the library was down."""
+    try:
+        return _load(v, mode)
+    except Exception as e:  # noqa: BLE001
+        why = f"biblioteka brendova nije učitana ({type(e).__name__}): korišćena su samo odbijanja vlasnice i pauze"
+        return _load_minimal(v, mode, why)
+
+
+def _active_pauses() -> dict:
+    out = {}
+    for r in db.all("""select distinct on (pause_key) pause_key, pause_level, pause_until, outcome, note
+                         from source_checks
+                        where mode = 'produkcija' and pause_key is not null and created_at > now() - interval '400 days'
+                        order by pause_key, created_at desc"""):
+        if r["pause_until"] and r["pause_until"] > datetime.now(timezone.utc):
+            out[r["pause_key"]] = {"until": r["pause_until"], "level": r["pause_level"], "outcome": r["outcome"], "note": r["note"]}
+    return out
+
+
+def _load_minimal(v: dict, mode: str, why: str) -> bl.SearchMemory:
+    rows = db.all("""select s.*, b.norm_name brand_norm from brand_sources s join brands b on b.id = s.brand_id
+                      where s.trust_status = 'odbijen'""")
+    brands = {r["brand_norm"]: {"norm_name": r["brand_norm"], "alias_norms": []} for r in rows}
+    for r in db.all("select norm_name, alias_norms from brands where status = 'aktivan'"):
+        if r["norm_name"] in brands:
+            brands[r["norm_name"]]["alias_norms"] = r["alias_norms"]
+    return bl.SearchMemory(mode, brands=brands, sources=rows, pages=[], pauses=_active_pauses(), web_sources=[],
+                           article_id=str(v.get("article_id")) if v.get("article_id") else None, degraded=why)
+
+
+def _load(v: dict, mode: str) -> bl.SearchMemory:
     names = [b for b in ps.text_brands(v) if b]
     rows = {}
     for n in names:
@@ -164,13 +200,11 @@ def load(v: dict, mode: str = "produkcija") -> bl.SearchMemory:
     norm_of = {r["id"]: r["norm_name"] for r in rows.values()}
     sources = [{**s, "brand_norm": norm_of[s["brand_id"]]} for s in db.all("select * from brand_sources where brand_id = any(%s)", [ids])] if ids else []
     pages = [{**g, "brand_norm": norm_of[g["brand_id"]]} for g in db.all("select * from brand_product_pages where brand_id = any(%s)", [ids])] if ids else []
-    pauses = {}
-    for r in db.all("""select distinct on (pause_key) pause_key, pause_level, pause_until, outcome, note
-                         from source_checks
-                        where mode = 'produkcija' and pause_key is not null and created_at > now() - interval '100 days'
-                        order by pause_key, created_at desc"""):
-        if r["pause_until"] and r["pause_until"] > datetime.now(timezone.utc):
-            pauses[r["pause_key"]] = {"until": r["pause_until"], "level": r["pause_level"], "outcome": r["outcome"], "note": r["note"]}
+    # every rejected source of every brand: a text may link a rejected shop of a brand the library resolves differently
+    sources += [{**s, "brand_norm": s.pop("bn")} for s in db.all(
+        """select s.*, b.norm_name bn from brand_sources s join brands b on b.id = s.brand_id
+            where s.trust_status = 'odbijen' and not (s.brand_id = any(%s))""", [ids or []])]
+    pauses = _active_pauses()
     web: list[str] = []
     if v.get("article_id"):
         for r in db.all("""select r.output->'_web'->'sources' s from article_versions av join agent_runs r on r.id = av.run_id
@@ -204,7 +238,7 @@ def _check_row(conn, memory: bl.SearchMemory, brand_id, source_id, page_id, url:
                                          pause_key, pause_until)
                values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             [memory.mode, brand_id, source_id, page_id, memory.article_id, bl.clean_url(url) or "", bl.host_of(url), level, outcome,
-             code, retry, relevant, usable, w, h, note[:300], pause_level if until or outcome in ("uspeh", "rucno") else None,
+             code, retry, relevant, usable, w, h, bl.scrub(note)[:300], pause_level if until or outcome in ("uspeh", "rucno") else None,
              pause_key if until or outcome in ("uspeh", "rucno") else None, until], conn)
 
 
@@ -272,10 +306,10 @@ def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> 
             w = max((x.get("width") or 0 for x in rel), default=None) or None
             h = next((x.get("height") for x in rel if x.get("width") == w), None) if w else None
             if prod and bid and level == "stranica" and (rel or ps._names(url, s.ident) == 2 or att.get("page_kind") == "product"):
-                p = {"brand": brand, "name": s.product.get("name") or ""}
-                g = {"url": bl.clean_url(url), "host": host, "product_name": p["name"],
-                     "product_norm": bl.product_norm(b["name"], p["name"]),
-                     "variant": " ".join(str(s.product.get(k)) for k in ps.pm.VARIANT_KEYS if s.product.get(k)),
+                label, vkey, vol = bl.variant_of(s.product)
+                g = {"url": bl.clean_url(url), "host": host, "product_name": s.product.get("name") or "",
+                     "product_norm": bl.product_norm(brand, s.product.get("name") or ""),
+                     "variant": label, "variant_key": vkey, "volume": vol,
                      "identifiers": {k: s.product[k] for k in ps.pm.ID_KEYS if s.product.get(k)}, "found_via": role[:120]}
                 if g["url"] and (rel or outcome in ("bez_rezultata", "nije_pronadjeno", "odbijeno", "zastita")):
                     row = upsert_page(bid, src["id"] if src else None, g, article_id=article, success=bool(rel),
@@ -287,8 +321,8 @@ def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> 
                 if outcome in ("odbijeno", "zastita") and level == "stranica":
                     refused: dict[str, set[str]] = {}
                     for r in _recent_refusals(host, c) + [{"url": url}]:
-                        refused.setdefault(bl.section_of(r["url"]), set()).add(bl.clean_url(r["url"]) or r["url"])
-                    pause_level = bl.escalate(refused, {})
+                        refused.setdefault(bl.section_of(r["url"]), set()).add(bl.safe_key(r["url"]))
+                    pause_level = bl.escalate(refused, bl.section_of(url))
                 elif outcome == "previse_zahteva":
                     pause_level = "domen"
                 elif outcome in ("greska_servera", "mreza"):
@@ -332,17 +366,49 @@ def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> 
                 db.exec(f"""update brand_sources set last_checked_at = now(),
                               {'success_count = success_count + 1, last_success_at = now()' if res == 'uspeh' else 'fail_count = fail_count + 1'},
                               updated_at = now() where id = %s""", [sid], c)
-    if prod:   # country versions listed by an owner-confirmed site (hreflang): confirmed automatically, with evidence
+    if prod:
+        # country versions listed by an owner-confirmed site (hreflang): strong evidence, so "verovatan" with that
+        # evidence kept for the owner — never a final confirmation from one link (review 18.12., point 7)
         for o in memory.observed:
             b = resolve(o["brand"], c)
             if not b:
                 continue
             host = o["host"]
-            upsert_source(b["id"], host, "", kind="regionalni" if bl.country_of(host) else "zvanicni", trust="potvrdjen",
+            upsert_source(b["id"], host, "", kind="regionalni" if bl.country_of(host) else "zvanicni", trust="verovatan",
                           country=bl.country_of(host), origins=["izbor_zemalja"], article_id=article, trust_method="izbor_zemalja",
                           like=o["href"],
-                          evidence={"pravilo": "potvrđeni sajt brenda ga navodi kao svoju verziju za drugu zemlju (hreflang)",
-                                    "stranica": o["from_url"], "hreflang": o["hreflang"], "adresa": o["href"]}, conn=c)
+                          evidence={"hreflang": {"pravilo": "sajt koji je potvrdila vlasnica ga navodi kao svoju verziju za drugu "
+                                                            "zemlju (hreflang); jak dokaz, ali ne konačna potvrda",
+                                                 "stranica": o["from_url"], "hreflang": o["hreflang"], "adresa": o["href"]}}, conn=c)
+        done["sources"] += _remember_research(c, memory, v)
+
+
+def _remember_research(c, memory: bl.SearchMemory, v: dict) -> int:
+    """Review 18.12., point 5: every production search also keeps the useful addresses of Milica's ALREADY PAID research
+    for this text (agent_runs.output._web.sources), classified locally, even those Nina did not need to open: as
+    otkriven or verovatan sources and candidate product pages. Nothing is opened, nothing is confirmed, a rejected
+    source stays rejected, media and unrelated addresses are dropped. Milica's work is only read."""
+    if memory.degraded or not memory.web_sources:
+        return 0
+    h = bl.harvest(v, [{"_web": {"sources": memory.web_sources}}], media=ps.media_hosts_for(v), category_id=v.get("category_id"))
+    n = 0
+    ids: dict[str, str] = {}
+    for s in h["sources"]:
+        if "milicina_pretraga" not in s["from"]:
+            continue
+        name = h["brands"].get(s["brand"], {}).get("name") or s["brand"]
+        if s["brand"] not in ids:
+            ids[s["brand"]] = ensure_brand(name, category_ids=[str(v["category_id"])] if v.get("category_id") else [], conn=c)["id"]
+        upsert_source(ids[s["brand"]], s["host"], s["prefix"], kind=s["kind"], trust=s["trust"], country=s["country"],
+                      origins=["milicina_pretraga"], article_id=memory.article_id, like=s["url"], conn=c)
+        n += 1
+    for g in h["pages"]:
+        if g["found_via"] != "Miličino istraživanje" or g["brand"] not in ids:
+            continue
+        src = db.one("select id from brand_sources where brand_id = %s and host = %s order by length(path_prefix) desc limit 1",
+                     [ids[g["brand"]], g["host"]], c)
+        upsert_page(ids[g["brand"]], src["id"] if src else None, g, article_id=memory.article_id, count=False, conn=c)
+    return n
 
 
 # ------------------------------------------------------------------ first fill (owner, point 11)
@@ -378,8 +444,15 @@ def gather(pilot_only: bool = True) -> dict:
     for a in _articles(pilot_only):
         h = bl.harvest(a, _writer_outputs(a["article_id"]), _assets(a["article_id"]), category_id=a.get("category_id"))
         merged["stats"]["articles"] += 1
-        for k in ("milica_urls", "milica_unique", "milica_media", "milica_kept", "milica_product_pages"):
-            merged["stats"][k] += h["stats"][k]
+        included = {n for n in h["brands"] if not pilot_only or canon(n) in pilot}
+        if included:
+            # review 18.12., point 8: Milica's addresses count only for texts about the brands being filled, and only the
+            # ones kept for those brands (a pilot preview never adds up addresses of unrelated texts)
+            for k in ("milica_urls", "milica_unique", "milica_media"):
+                merged["stats"][k] += h["stats"][k]
+            merged["stats"]["milica_kept"] += len(set().union(*[h["stats"]["kept_by_brand"].get(n, set()) for n in included]))
+            merged["stats"]["milica_product_pages"] += len(set().union(*[h["stats"]["pages_by_brand"].get(n, set()) for n in included]))
+            merged["stats"]["articles_with_brands"] = merged["stats"].get("articles_with_brands", 0) + 1
         for n, b in h["brands"].items():
             cn = canon(n)
             if pilot_only and cn not in pilot:
@@ -403,7 +476,7 @@ def gather(pilot_only: bool = True) -> dict:
             cn = canon(g["brand"])
             if cn not in merged["brands"]:
                 continue
-            key = (cn, g["url"])
+            key = (cn, g["url"], g["product_norm"], g["variant_key"])
             m = merged["pages"].setdefault(key, {**g, "brand": cn, "article": str(a["article_id"])})
             for k in ("success", "chosen", "approved"):
                 m[k] = m[k] or g[k]
@@ -433,7 +506,8 @@ def preview(pilot_only: bool = True) -> dict:
                                        "country": s["country"], "from": [bl.FROM_LABEL.get(f, f) for f in sorted(s["from"])]}
                                       for s in sorted(mine, key=lambda s: (-bl.TRUST_ORDER[s["trust"]], s["host"]))]})
     st = m["stats"]
-    return {"pilot_only": pilot_only, "pilot": bl.PILOT, "articles": st["articles"], "brands": len(m["brands"]),
+    return {"pilot_only": pilot_only, "pilot": bl.PILOT, "articles": st["articles"],
+            "articles_with_brands": st.get("articles_with_brands", 0), "brands": len(m["brands"]),
             "domains": len({s["host"] for s in srcs}), "sources": len(srcs),
             "milica_urls": st["milica_urls"], "milica_unique": st["milica_unique"], "milica_media": st["milica_media"],
             "milica_kept": st["milica_kept"], "milica_product_pages": st["milica_product_pages"],
@@ -462,7 +536,7 @@ def apply(pilot_only: bool = True, user: dict | None = None) -> dict:
                                     origins=sorted(s["from"]), article_id=art, like=s["url"], conn=c)
             src_ids[(n, host)] = src_ids.get((n, host)) or row["id"]
             out["sources"] += 1
-        for (n, url), g in m["pages"].items():
+        for (n, _url, _pn, _vk), g in m["pages"].items():
             upsert_page(ids[n], src_ids.get((n, g["host"])), g, article_id=g.get("article"), success=g["success"],
                         when=g.get("when"), w=g.get("w"), h=g.get("h"), count=False, conn=c)
             out["pages"] += 1

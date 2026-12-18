@@ -849,6 +849,7 @@ class ProductSearch:
         self.deferred: list[str] = []
         self.host_opened: dict[str, int] = {}
         self.alternates: list[str] = []
+        self.alt_early = False                  # a confirmed other domain was already tried before the limit (review 18.12.)
         if memory is not None:
             from . import brand_library
             self.queue, self.order_log = brand_library.rank_queue(memory, product, v, candidate_pages(product, v))
@@ -982,9 +983,48 @@ class ProductSearch:
             return True
         return False
 
+    def _read_sitemap(self, base: str, alt_why: str) -> None:
+        """The pages of one brand site's sitemap that name this product, queued (alt_why: a confirmed other domain)."""
+        self.tried = True
+        if alt_why and base not in self.alternates:
+            self.alternates.append(base)
+            self.attempts.append({"url": base, "role": "zamenski domen brenda (biblioteka)", "ok": None, "kind": "",
+                                  "kind_label": "", "library_skip": True,
+                                  "result": f"isti proizvod se traži u mapi sajta drugog domena brenda: {alt_why}"})
+        try:
+            pages = _sitemap_pages(base, self.ident, self.attempts, self.net)
+        except UnsafeUrl as e:
+            self.attempts.append({"url": base, "role": "mapa sajta brenda", "ok": False, "result": str(e)[:120]})
+            return
+        role = (f"stranica modela sa zamenskog domena {_host(base)} ({alt_why})" if alt_why
+                else "stranica modela iz mape sajta brenda")
+        self.queue += [(u, role, True) for u in pages if u not in self.seen_pages]
+
+    def _alternate_before_limit(self) -> None:
+        """Review 18.12., point 6: when the next page is on a host that already failed twice (or refused access) and the
+        library knows another CONFIRMED domain of this brand, that domain's sitemap is read now, while pages of the four
+        are still left — not only after the failing host used them all. Once per product, within the same budget."""
+        if self.memory is None or self.alt_early or not self.queue or self.opened >= MAX_PAGES or self.ident.empty:
+            return
+        nxt = self.queue[self._pick()][0]
+        h = _host(nxt)
+        good = any(self.relevant(c) and _host(c["page_url"]) == h for c in self.usable)
+        if good or not (self.host_opened.get(h, 0) >= 2 or self._refused_here(nxt)):
+            return
+        have = [u for u, _r, _f in self.queue] + [a.get("final_url") or a.get("url") or "" for a in self.attempts]
+        alts = self.memory.alternate_sites(self.product, [x for x in have if x])
+        if not alts or self.net.left():
+            return
+        self.alt_early = True
+        before = len(self.queue)
+        self._read_sitemap(*alts[0])
+        if len(self.queue) > before:   # the other domain's pages come first, the failing host's pages wait
+            self.queue = self.queue[before:] + self.queue[:before]
+
     def _open_next(self, n: int) -> bool:
         """Open the next page: the product's own pages first, then (from round 2, or in round 1 when nothing else is
         left) the brand's sitemap."""
+        self._alternate_before_limit()
         while self.queue:
             url, role, may_follow = self.queue.pop(self._pick())
             if url in self.seen_pages:
@@ -1002,20 +1042,9 @@ class ProductSearch:
                 if self.net.left():
                     self.sitemaps_read = False   # not read: a later round may still read it
                     break
-                self.tried = True
-                if alt_why and base not in self.alternates:
-                    self.alternates.append(base)
-                    self.attempts.append({"url": base, "role": "zamenski domen brenda (biblioteka)", "ok": None, "kind": "",
-                                          "kind_label": "", "library_skip": True,
-                                          "result": f"isti proizvod se traži u mapi sajta drugog domena brenda: {alt_why}"})
-                try:
-                    pages = _sitemap_pages(base, self.ident, self.attempts, self.net)
-                except UnsafeUrl as e:
-                    self.attempts.append({"url": base, "role": "mapa sajta brenda", "ok": False, "result": str(e)[:120]})
-                    continue
-                role = (f"stranica modela sa zamenskog domena {_host(base)} ({alt_why})" if alt_why
-                        else "stranica modela iz mape sajta brenda")
-                self.queue += [(u, role, True) for u in pages if u not in self.seen_pages]
+                if alt_why and base in self.alternates:
+                    continue   # already read before the limit
+                self._read_sitemap(base, alt_why)
             paused = [a for a in self.attempts if a.get("role") == "mapa sajta brenda" and str(a.get("result", "")).startswith(LEASE_STOP)]
             if paused:   # this product's share ran out while reading the map: it is read again in a later round
                 for a in paused:
@@ -1325,7 +1354,14 @@ class ProductSearch:
         fkind = classify(final, brand, media, other_brands=self.others, page=html)
         if self.memory is not None and fkind not in ("medij", "drugi_brend"):
             fo = self.memory.kind_override(final, brand)
-            fkind = "nepoznat" if fo == "odbijen" else (fo or fkind)
+            if fo == "odbijen":   # a redirect never brings back a source the owner rejected (review 18.12., point 7)
+                att.update(ok=False, result=f"preusmereno na {_host(final)}: vlasnica je odbila ovaj izvor, stranica se ne obrađuje")
+                return
+            if final != url and (p := self.memory.paused(final)):
+                att.update(ok=False, result=f"preusmereno na {_host(final)}: izvor je privremeno nedostupan do "
+                                            f"{p['until']:%d.%m.%Y.} (pauza nivoa: {p.get('level')})")
+                return
+            fkind = fo or fkind
             self.memory.observe_page(final, html, brand)
         moved = images._site(_host(final)) != images._site(_host(url))
         if moved or fkind != kind:

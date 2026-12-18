@@ -5,8 +5,9 @@
 -- Studio data is a separate step the owner starts herself (Vizuali → Brendovi → Početno punjenje, or
 -- `python -m app.brand_backfill`), first as a preview.
 --
--- Rollback: db/rollback/026_brand_library_down.sql (drops only these four tables and their functions); the code of the
--- previous release (v2026.12.18-2) never reads them, so it runs with or without them.
+-- Rollback of the application: install the previous release (v2026.12.18-2). Its code never reads these tables, so it
+-- runs with them in place and the library's data is KEPT. db/rollback/026_brand_library_down.sql deletes the library;
+-- it refuses to run without an explicit confirmation and is only for after the owner's separate OK and a verified backup.
 --
 -- Separate dimensions of a source (owner, point 4 and 8), never derived from one another:
 --   trust_status   — is it really the brand's own source?  otkriven / verovatan / potvrdjen / odbijen
@@ -27,7 +28,9 @@ create table if not exists brands (
   status text not null default 'aktivan' check (status in ('aktivan', 'spojen')),
   merged_into uuid references brands(id),           -- a wrongly duplicated profile merged by the owner (kept, not deleted)
   created_from text not null default 'nina',        -- nina, pocetno_punjenje, vlasnica
-  owner_edited boolean not null default false,      -- the owner changed name/aliases/company: a re-fill never overwrites
+  owner_edited boolean not null default false,      -- edited by a person (owner or staff): a re-fill never overwrites
+  edited_by uuid references app_users(id),          -- who edited it last, and in which role (owner / admin / editor):
+  edited_role text not null default '',             -- a staff edit is never shown as the owner's
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   check ((status = 'spojen') = (merged_into is not null))
@@ -85,7 +88,9 @@ create table if not exists brand_sources (
   rights_by uuid references app_users(id),
   rights_at timestamptz,
   owner_notes text not null default '',
-  owner_edited boolean not null default false,
+  owner_edited boolean not null default false,      -- edited by a person: Nina and a re-fill never change trust or kind
+  edited_by uuid references app_users(id),
+  edited_role text not null default '',             -- owner / admin / editor: who really made the last manual change
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (brand_id, host, path_prefix)
@@ -105,8 +110,10 @@ create table if not exists brand_product_pages (
   host text not null,
   product_name text not null default '',
   product_norm text not null default '',            -- compact key of brand + name, for finding it again
-  variant text not null default '',
-  identifiers jsonb not null default '{}'::jsonb,   -- what Milica gave (sku, ean, shade, volume...)
+  variant text not null default '',                 -- as written: shade, colour, size, volume
+  variant_key text not null default '',             -- compact key of the variant ("02nude|30ml"): S25 is not S25+, 30 ml is not 50 ml
+  volume text not null default '',                  -- the volume(s) in one comparable form ("30ml")
+  identifiers jsonb not null default '{}'::jsonb,   -- what Milica gave (sku, ean, gtin, mpn)
   found_via text not null default '',               -- Miličin link, Miličino istraživanje, mapa sajta, link sa stranice...
   status text not null default 'kandidat' check (status in ('kandidat', 'uspesna', 'bez_rezultata')),
   success_count int not null default 0,
@@ -118,7 +125,8 @@ create table if not exists brand_product_pages (
   last_success_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique (brand_id, url)
+  -- one category or model page may hold several products and variants: one row for each, never mixed (review 18.12.)
+  unique (brand_id, url, product_norm, variant_key)
 );
 create index if not exists brand_product_pages_norm on brand_product_pages(product_norm);
 

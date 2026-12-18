@@ -290,10 +290,8 @@ def run(article_id: str, user: dict | None = None) -> dict:
         fields = [product_match.product_fields(p) for p in products]
         # PR 35: the test reads the brand library like production, but writes only its own rows (mode "test"): it never
         # pauses a source, never changes a counter and never changes what production decides
-        try:
-            memory = brand_store.load(v, "test")
-        except Exception:  # noqa: BLE001 - without the library the test runs as before
-            memory = None
+        # review 18.12., point 7: never without the owner's rejections (load() falls back to them, else the test stops)
+        memory = brand_store.load(v, "test")
         searches = product_sources.search_many(fields, v, media, budget, _prepare, workers=WORKERS,
                                                on_page_for=lambda i: _rights_hook(rights[i]), keep_limited_preview=True,
                                                memory=memory)
@@ -321,6 +319,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
                    "package_originals": package["originals"], "package_ai": package["ai"],
                    "package_empty": package["empty_product_slots"]}
         report = {"article_id": str(article_id), "library": {"used": memory is not None, "test_rows": library_written.get("checks", 0),
+                                                             "degraded": memory.degraded if memory is not None else "",
                                                              "note": "Probni test čita biblioteku brendova, a upisuje samo "
                                                                      "probne zapise: ne pauzira izvore i ne menja produkciju."}, "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests,
                   "cache_hits": budget.cache_hits, "cache_mb_saved": round(budget.cache_bytes_saved / 1_000_000, 1),

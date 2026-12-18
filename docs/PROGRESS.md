@@ -272,5 +272,25 @@ Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additi
    or on the server `docker compose ... exec -T api python -m app.brand_backfill`.
 3. Only with the owner's separate OK: "Upiši u biblioteku" (owner account) or `python -m app.brand_backfill --apply`.
 ### Rollback
-- Publish/install the previous release v2026.12.18-2. The four new tables stay but nothing reads them (harmless).
-- Optional full removal: `db/rollback/026_brand_library_down.sql` (drops only the four new tables and the 026 row).
+- Normal rollback: install the previous release v2026.12.18-2. The four new tables and the library's data STAY (nothing
+  reads them); no data is deleted.
+- `db/rollback/026_brand_library_down.sql` is destructive and refuses to run without
+  `PGOPTIONS='-c cliche.potvrda_brisanja=BRISEM_BIBLIOTEKU'`: only after the owner's separate OK and a verified backup.
+
+### Review fixes (owner's independent review, 2026-12-18)
+- Product pages: one row per page + product + variant (`variant_key`, `volume`); S25+ ≠ S25 (norm reads "+" as "plus");
+  a remembered page is reused only when name, identifiers, volume and variant fit, and only as a place to look.
+- Merge: preview + confirmation; any conflict (confirmed vs rejected, different rights, different hand-set kinds) stops
+  the whole merge; shared sources and pages keep every decision, note and counter; joined rows are kept in the audit log.
+- Pauses: "" section only for the real home page (root pages are "/"); a section pause only from two pages of THAT
+  section; domain only for the home page or refusals in three sections; Retry-After read as seconds or HTTP date and
+  honoured in full; "Probaj ponovo" clears only the chosen source's own pauses, never robots or Retry-After.
+- Rights: `valid_until` validated; derived state nepoznato / u proveri / potvrđeno / uskoro ističe (30 days) / isteklo /
+  odbijeno; expired rights are red and earn no ranking points; confirmed rights need evidence, licence type, scope,
+  platform and use.
+- Every production search keeps useful addresses of Milica's already-paid research (local classification, nothing opened).
+- A confirmed other domain of the brand is read before a failing host spends the four pages (limits unchanged).
+- hreflang = "verovatan" with evidence; a rejected source stays closed on redirects; if the library can't be read only the
+  owner's rejections and pauses are used (reported), and with no database the step fails instead of searching blind.
+- No token/signature in pause keys, notes, evidence or audit; staff edits are recorded with their role.
+- Tests stop before any TRUNCATE unless the database is the isolated `studio_test` (local socket + marker table).

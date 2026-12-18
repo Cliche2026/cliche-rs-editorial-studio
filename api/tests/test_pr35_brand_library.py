@@ -146,7 +146,8 @@ def test_confirmed_source_is_not_confirmed_rights(no_network):
                                                                 "evidence_url": "https://press.clarins.com/terms"}, headers=adm).status_code == 403
     r = c.patch(f"/api/brand-sources/{s['id']}/rights", json={
         "rights_status": "potvrdjeno", "license_type": "press uslovi", "evidence_url": "https://press.clarins.com/terms",
-        "credit_required": "Foto: Clarins", "platforms": ["portal", "instagram"], "uses": ["urednicka"]}, headers=own)
+        "scope": "press fotografije proizvoda", "credit_required": "Foto: Clarins", "platforms": ["portal", "instagram"],
+        "uses": ["urednicka"]}, headers=own)
     assert r.status_code == 200 and r.json()["rights"]["platforms"] == ["portal", "instagram"]
     # another source of the same brand keeps unknown rights
     s2 = brand_store.upsert_source(b["id"], "clarins.fr", "", kind="regionalni", trust="verovatan", country="fr", origins=["nina"], article_id=None)
@@ -184,10 +185,12 @@ def test_hreflang_confirms_only_from_an_owner_confirmed_site():
 # ------------------------------------------------------------------ pauses
 def test_one_403_page_pauses_that_page_not_the_domain():
     one = {"/rs/proizvodi": {"https://x.rs/rs/proizvodi/a"}}
-    assert bl.escalate(one, {}) == "stranica"
-    assert bl.escalate({"/rs/proizvodi": {"https://x.rs/rs/proizvodi/a", "https://x.rs/rs/proizvodi/b"}}, {}) == "sekcija"
-    three = {"/rs/proizvodi": {"https://x.rs/rs/proizvodi/a", "https://x.rs/rs/proizvodi/b"}, "/rs/press": {"https://x.rs/rs/press/c"}}
-    assert bl.escalate(three, {}) == "domen"
+    assert bl.escalate(one, "/rs/proizvodi") == "stranica"
+    assert bl.escalate({"/rs/proizvodi": {"https://x.rs/rs/proizvodi/a", "https://x.rs/rs/proizvodi/b"}}, "/rs/proizvodi") == "sekcija"
+    two = {"/rs/proizvodi": {"https://x.rs/rs/proizvodi/a", "https://x.rs/rs/proizvodi/b"}, "/rs/press": {"https://x.rs/rs/press/c"}}
+    assert bl.escalate(two, "/rs/press") == "stranica"     # two pages of another section never reach this one
+    three = {**two, "/rs/karijera": {"https://x.rs/rs/karijera/d"}}
+    assert bl.escalate(three, "/rs/karijera") == "domen"
     assert bl.pause_for("stranica", "nije_pronadjeno") == 30 * bl.DAY
     assert bl.pause_for("domen", "nije_pronadjeno") is None            # a 404 concerns the address only
     assert bl.pause_for("domen", "previse_zahteva", retry_after=120) == 120   # Retry-After honoured
@@ -248,8 +251,9 @@ def test_a_product_page_that_worked_is_tried_first_next_time(web):
 
 
 def test_another_variant_never_takes_the_page_of_this_variant():
+    label, key, vol = bl.variant_of({"shade": "1W1 Bone"})
     page = {"brand_norm": "esteelauder", "url": "https://x.example/dw-01", "product_norm": bl.product_norm("Estée Lauder", "Double Wear"),
-            "variant": "1W1 Bone", "status": "uspesna"}
+            "variant": label, "variant_key": key, "volume": vol, "status": "uspesna"}
     mem = bl.SearchMemory(pages=[page])
     same = mem.extra_pages({"brand": "Estée Lauder", "name": "Double Wear", "shade": "1W1 Bone"}, {"extra": {}})
     other = mem.extra_pages({"brand": "Estée Lauder", "name": "Double Wear", "shade": "2C0 Cool Vanilla"}, {"extra": {}})
@@ -435,7 +439,12 @@ def test_migration_026_is_additive_rerunnable_and_rolls_back():
     # rollback removes only what 026 added, and the migration applies again
     down = (MIG_DIR.parent / "rollback" / "026_brand_library_down.sql").read_text()
     before = db.val("select count(*) from information_schema.tables where table_schema = 'public'")
+    with db.tx() as cn:   # without the explicit confirmation the destructive script refuses and deletes nothing
+        with pytest.raises(psycopg.Error):
+            cn.execute(down.replace("begin;", "").replace("commit;", ""))
+    assert db.val("select count(*) from information_schema.tables where table_schema = 'public'") == before
     with db.tx() as cn:
+        cn.execute("set local cliche.potvrda_brisanja = 'BRISEM_BIBLIOTEKU'")
         cn.execute(down.replace("begin;", "").replace("commit;", ""))
     assert db.val("select count(*) from information_schema.tables where table_schema = 'public'") == before - 4
     assert db.val("select count(*) from visual_assets") >= 1

@@ -45,21 +45,69 @@ KIND_LABEL = {"zvanicni": "zvanični sajt", "regionalni": "regionalni sajt", "me
 FROM_LABEL = {"milicina_pretraga": "Miličino istraživanje (već plaćeno)", "link_proizvoda": "Miličin link proizvoda",
               "uklonjen_link": "Miličin uklonjeni link", "izvor_teksta": "izvor teksta", "link_teksta": "link u tekstu",
               "vizual": "ranije upotrebljena fotografija", "nina": "Nina tokom pretrage", "vlasnica": "dodala vlasnica",
-              "izbor_zemalja": "izbor zemalja potvrđenog sajta", "biblioteka_uspesna": "biblioteka: ranije uspešna stranica",
+              "izbor_zemalja": "hreflang potvrđenog sajta (jak dokaz)", "urednistvo": "dodalo uredništvo (ne vlasnica)", "biblioteka_uspesna": "biblioteka: ranije uspešna stranica",
               "tekst": "tekst članka"}
 NOT_COUNTRY = {"eu", "io", "co", "ai", "tv", "me", "fm", "ly", "to", "cc", "ws", "gg", "sh", "is", "it"}  # "it" handled below
 COUNTRY_WORDS = {"usa": "us", "us": "us", "uk": "gb", "gb": "gb", "srbija": "rs", "serbia": "rs", "rs": "rs"}
 
 
 # ------------------------------------------------------------------ names
+PLUS = re.compile(r"(?<=[A-Za-z0-9])\+")
+
+
 def norm(name: str) -> str:
     """One brand, whatever the spelling: lowercase ASCII without spaces, apostrophes or signs.
-    "Lancôme" = "LANCOME" = "lancome"; "L’Oréal" = "L'Oreal" = "loreal"; "Mercedes-Benz" = "Mercedes Benz"."""
-    return ps.fold(name).replace(" ", "")
+    "Lancôme" = "LANCOME" = "lancome"; "L’Oréal" = "L'Oreal" = "loreal"; "Mercedes-Benz" = "Mercedes Benz".
+    A "+" after a letter or digit is a word ("S25+" = "S25 Plus", never "S25"), as product_match reads it."""
+    return ps.fold(PLUS.sub(" plus ", name or "")).replace(" ", "")
 
 
 def product_norm(brand: str, name: str) -> str:
     return norm(f"{brand} {name}")
+
+
+# ------------------------------------------------------------------ one product's variant (review 18.12., point 1)
+def volume_of(product: dict) -> str:
+    """The product's volume(s) in one comparable form ("30ml", "50ml,100ml"), from its name and its volume field."""
+    return ",".join(sorted(pm.volumes_in(f"{product.get('name') or ''} {product.get('volume') or ''}")))
+
+
+def variant_of(product: dict) -> tuple[str, str, str]:
+    """(label shown, key, volume) of a product's variant: shade, colour, size and the volume, kept apart so that two
+    variants of one product on one page never share a library row."""
+    parts = [str(product.get(k)) for k in pm.VARIANT_KEYS if product.get(k)]
+    vol = volume_of(product)
+    label = " ".join(parts + ([str(product.get("volume"))] if product.get("volume") and str(product.get("volume")) not in parts else []))
+    key = norm(" ".join(parts)) + ("|" + vol if vol else "")
+    return label.strip(), key, vol
+
+
+def ids_of(product: dict) -> dict:
+    return {k: v for k in pm.ID_KEYS if (v := pm.norm_id(k, product.get(k)))}
+
+
+def page_fits(page: dict, product: dict, brand_name: str = "") -> tuple[bool, str]:
+    """Whether a remembered product page may be tried again for THIS product: the same product name (S25 is not
+    S25+), no known identifier, volume or variant that contradicts it. A fit page is only a place to look: the photo
+    on it is checked again like any other (never a confirmation)."""
+    names = {product_norm(brand_name or product.get("brand") or "", product.get("name") or ""),
+             product_norm(product.get("brand") or "", product.get("name") or "")}
+    if page.get("product_norm") not in names:
+        return False, "drugi proizvod"
+    mine = ids_of(product)
+    theirs = {k: pm.norm_id(k, v) for k, v in (page.get("identifiers") or {}).items() if k in pm.ID_KEYS}
+    for k, v in mine.items():
+        if theirs.get(k) and theirs[k] != v:
+            return False, f"drugi identifikator ({k})"
+    _label, key, vol = variant_of(product)
+    pkey = page.get("variant_key") or ""
+    pvol = page.get("volume") or ""
+    if vol and pvol and not (set(vol.split(",")) & set(pvol.split(","))):
+        return False, f"druga zapremina ({pvol})"
+    mine_v, theirs_v = key.split("|")[0], pkey.split("|")[0]
+    if mine_v and theirs_v and mine_v != theirs_v:
+        return False, "druga varijanta"
+    return True, ""
 
 
 def better_name(a: str, b: str) -> str:
@@ -108,13 +156,42 @@ def country_of(host: str) -> str:
 LOCALE = re.compile(r"^[a-z]{2}(?:[-_][a-z]{2})?$", re.I)
 
 
+def is_home(url: str) -> bool:
+    """The site's (or a country version's) home page: no path, or only a locale ("/", "/fr-fr/")."""
+    return all(LOCALE.match(s) for s in (urlsplit(url).path or "").split("/") if s)
+
+
 def section_of(url: str) -> str:
-    """The section of a site an address belongs to ("/fr-fr/press", "/products"); "" for the home page."""
+    """The section of a site an address belongs to ("/fr-fr/press", "/products"). "" ONLY for the home page; a page
+    right under the root ("/advanced-night-repair") is in the root section "/" (or "/fr-fr" under a locale), which is
+    never mistaken for the home page."""
     segs = [s for s in (urlsplit(url).path or "").split("/") if s]
     for i, s in enumerate(segs):
         if not LOCALE.match(s):
-            return "/" + "/".join(segs[:i + 1]) if i + 1 < len(segs) else ("/" + "/".join(segs[:i]) if i else "")
+            if i + 1 < len(segs):
+                return "/" + "/".join(segs[:i + 1])
+            return "/" + "/".join(segs[:i]) if i else "/"
     return ""
+
+
+def safe_key(url: str) -> str:
+    """An address that may be stored as a key or shown: clean_url(); for a signed address (never kept) only its
+    scheme, host and path — no query, no user name, no token."""
+    c = clean_url(url)
+    if c:
+        return c
+    u = urlsplit((url or "").strip())
+    if not u.hostname:
+        return ""
+    return urlunsplit((u.scheme or "https", (u.hostname or "").lower() + (f":{u.port}" if u.port else ""), u.path or "/", "", ""))
+
+
+URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>)]+")
+
+
+def scrub(text: str) -> str:
+    """A note that may be stored: every address in it made safe (no token, signature or password)."""
+    return URL_IN_TEXT.sub(lambda m: safe_key(m.group(0)) or "[adresa]", text or "")
 
 
 def press_prefix(url: str) -> str:
@@ -181,7 +258,8 @@ def harvest(v: dict, writer_outputs: list[dict] | None = None, assets: list[dict
     brands: dict[str, dict] = {}
     sources: dict[tuple, dict] = {}
     pages: dict[tuple, dict] = {}
-    stats = {"milica_urls": 0, "milica_unique": 0, "milica_media": 0, "milica_kept": 0, "milica_product_pages": 0}
+    stats = {"milica_urls": 0, "milica_unique": 0, "milica_media": 0, "milica_kept": 0, "milica_product_pages": 0,
+             "kept_by_brand": {}, "pages_by_brand": {}}
     art = str(v.get("article_id") or "") or None
 
     for p in prods:
@@ -208,10 +286,11 @@ def harvest(v: dict, writer_outputs: list[dict] | None = None, assets: list[dict
         u = clean_url(url)
         if not u:
             return
-        key = (bn, u)
+        label, vkey, vol = variant_of(p)
+        pn = product_norm(p.get("brand") or "", p.get("name") or "")
+        key = (bn, u, pn, vkey)   # one page may hold several products and variants: one row each (review 18.12.)
         g = pages.setdefault(key, {"brand": bn, "url": u, "host": host_of(u), "product_name": p.get("name") or "",
-                                   "product_norm": product_norm(p.get("brand") or "", p.get("name") or ""),
-                                   "variant": " ".join(str(p.get(k)) for k in pm.VARIANT_KEYS if p.get(k)),
+                                   "product_norm": pn, "variant": label, "variant_key": vkey, "volume": vol,
                                    "identifiers": {k: p[k] for k in pm.ID_KEYS if p.get(k)}, "found_via": origin,
                                    "success": False, "chosen": False, "approved": False, "when": None, "w": None, "h": None})
         if success:
@@ -273,10 +352,12 @@ def harvest(v: dict, writer_outputs: list[dict] | None = None, assets: list[dict
             add_source(norm(p["brand"]), url, d, origin)
             if origin == "milicina_pretraga":
                 kept_web.add(url)
+                stats["kept_by_brand"].setdefault(norm(p["brand"]), set()).add(url)
             if names == 2:
                 add_page(norm(p["brand"]), url, p, "Miličino istraživanje" if origin == "milicina_pretraga" else "link iz teksta")
                 if origin == "milicina_pretraga":
                     stats["milica_product_pages"] += 1
+                    stats["pages_by_brand"].setdefault(norm(p["brand"]), set()).add((url, product_norm(p["brand"], p.get("name") or "")))
     stats["milica_kept"] = len(kept_web)
 
     # 3. photos Nina already used from a product's page (the photo's label is "<brand> <name>", as Nina writes it)
@@ -333,18 +414,22 @@ def outcome_of(text: str) -> tuple[str, int | None, int | None]:
     return "bez_rezultata", code, retry
 
 
+RETRY_AFTER_MAX = 365 * DAY
+
+
 def pause_for(level: str, outcome: str, *, streak: int = 1, retry_after: int | None = None,
               robots_unreadable: bool = False) -> int | None:
-    """Seconds of pause one failed check earns at its level, or None. Never permanent: at most 90 days.
+    """Seconds of pause one failed check earns at its level, or None. Never permanent.
     404/410 concern the address only; a refusal pauses the page first, a section or the domain only on more evidence
-    (pauses()); 429 honours Retry-After; a robots.txt rule is checked live every time (no pause needed), an unreadable
-    robots.txt pauses the domain for a day."""
+    (escalate()); 429 honours the site's Retry-After in full, even past seven days (owner 18.12.: never try before the
+    time the server asked; a year at most, so it still ends); a robots.txt rule is checked live every time (no pause
+    needed), an unreadable robots.txt pauses the domain for a day."""
     if outcome == "nije_pronadjeno":
         return 30 * DAY if level in ("fotografija", "stranica") else None
     if outcome in ("odbijeno", "zastita"):
         return min(90, 7 * 2 ** (streak - 1)) * DAY
     if outcome == "previse_zahteva":
-        return max(60, min(retry_after or DAY, 7 * DAY))
+        return max(60, min(retry_after or DAY, RETRY_AFTER_MAX))
     if outcome in ("greska_servera", "mreza"):
         return min(7, (1, 3, 7)[min(streak, 3) - 1]) * DAY
     if outcome == "robots" and robots_unreadable:
@@ -352,16 +437,17 @@ def pause_for(level: str, outcome: str, *, streak: int = 1, retry_after: int | N
     return None
 
 
-def escalate(refused_pages: dict[str, set[str]], section_counts: dict[str, int]) -> str:
-    """How far a refusal reaches (owner: one refused page must not block the whole domain). refused_pages =
-    section -> refused page addresses on one host in the last 7 days (this run included). Two different pages of one
-    section -> that section; three pages in at least two sections, or the home page itself -> the domain."""
-    pages = set().union(*refused_pages.values()) if refused_pages else set()
-    if "" in refused_pages:   # the home page refused
+def escalate(refused_pages: dict[str, set[str]], section: str) -> str:
+    """How far THIS refusal reaches (owner: one refused page must not block the whole domain). refused_pages =
+    section -> refused page addresses on one host in the last 7 days (this one included); section = the section of the
+    page refused now. The home page itself refused, or refused pages in three different sections -> the domain; two
+    different pages of THIS section -> this section (never another one, and two pages of one section never pause
+    another section or the domain); else only the page."""
+    if section == "" or "" in refused_pages:   # the real home page refused
         return "domen"
-    if len(pages) >= 3 and len([s for s, p in refused_pages.items() if p]) >= 2:
+    if len([s for s, p in refused_pages.items() if p]) >= 3:   # refusals in three different sections: the whole site
         return "domen"
-    if any(len(p) >= 2 for p in refused_pages.values()):
+    if len(refused_pages.get(section) or ()) >= 2:
         return "sekcija"
     return "stranica"
 
@@ -372,7 +458,76 @@ def pause_key(level: str, url: str) -> str:
         return host
     if level == "sekcija":
         return host + section_of(url)
-    return clean_url(url) or url
+    return safe_key(url)   # never the raw address: a signed one would keep its token
+
+
+# ------------------------------------------------------------------ rights (review 18.12., point 4)
+RIGHTS_STATE_LABEL = {"nepoznato": "nepoznato", "u_proveri": "u proveri", "potvrdjeno": "potvrđeno",
+                      "uskoro_istice": "uskoro ističe", "isteklo": "isteklo", "odbijeno": "odbijeno"}
+RIGHTS_PLATFORMS = ("portal", "instagram", "facebook", "tiktok", "video")
+RIGHTS_USES = ("urednicka", "organska", "placena")
+SOON = timedelta(days=30)
+
+
+def parse_day(value) -> "datetime.date | None":
+    """A date the owner wrote (YYYY-MM-DD, or DD.MM.YYYY.); None when empty. Raises ValueError for anything else."""
+    from datetime import date
+    v = str(value or "").strip().rstrip(".")
+    if not v:
+        return None
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(v, fmt).date()
+        except ValueError:
+            continue
+    if isinstance(value, date):
+        return value
+    raise ValueError("datum")
+
+
+def rights_state(status: str, rights: dict | None, today=None) -> str:
+    """The rights as the owner sees them now: nepoznato, u_proveri, potvrdjeno, uskoro_istice (within 30 days),
+    isteklo or odbijeno. A confirmed permission past its date is "isteklo": never green, never a ranking bonus."""
+    if status != "potvrdjeno":
+        return status if status in RIGHTS_STATE_LABEL else "nepoznato"
+    today = today or datetime.now(timezone.utc).date()
+    try:
+        until = parse_day((rights or {}).get("valid_until"))
+    except ValueError:
+        return "u_proveri"   # an unreadable date is never a valid permission
+    if until is None:
+        return "potvrdjeno"
+    if until < today:
+        return "isteklo"
+    if until - today <= SOON:
+        return "uskoro_istice"
+    return "potvrdjeno"
+
+
+def rights_problems(status: str, r: dict) -> list[str]:
+    """What is missing for a rights record to be saved (owner: confirmed rights need evidence, licence type, scope,
+    platform and use; a date must be a real date)."""
+    out = []
+    try:
+        parse_day(r.get("valid_until"))
+    except ValueError:
+        out.append("datum važenja nije ispravan (YYYY-MM-DD)")
+    if r.get("evidence_url") and not clean_url(r["evidence_url"]):
+        out.append("adresa dokaza nije prihvaćena (potpisane ili privremene adrese se ne čuvaju)")
+    bad = [x for x in r.get("platforms") or [] if x not in RIGHTS_PLATFORMS] + [x for x in r.get("uses") or [] if x not in RIGHTS_USES]
+    if bad:
+        out.append("nepoznato: " + ", ".join(bad))
+    if status == "potvrdjeno":
+        for key, label in (("license_type", "vrsta dozvole"), ("scope", "obim (za koje materijale)")):
+            if not str(r.get(key) or "").strip():
+                out.append(f"nedostaje {label}")
+        if not (str(r.get("evidence_url") or "").strip() or str(r.get("evidence_note") or "").strip()):
+            out.append("nedostaje dokaz (adresa ili napomena)")
+        if not r.get("platforms"):
+            out.append("nedostaje dozvoljena platforma")
+        if not r.get("uses"):
+            out.append("nedostaje vrsta upotrebe")
+    return out
 
 
 # ------------------------------------------------------------------ what one search knows (loaded once per run)
@@ -382,8 +537,11 @@ class SearchMemory:
 
     def __init__(self, mode: str = "produkcija", *, brands: dict | None = None, sources: list[dict] | None = None,
                  pages: list[dict] | None = None, pauses: dict | None = None, web_sources: list[str] | None = None,
-                 article_id: str | None = None) -> None:
+                 article_id: str | None = None, degraded: str = "") -> None:
         self.mode = mode
+        # review 18.12., point 7: the library could not be read in full; only the owner's rejections (and pauses) were
+        # read again, and a source whose status is unknown is not used for automatic choices
+        self.degraded = degraded
         self.brands = brands or {}                      # norm -> brand row (aliases resolved)
         self.alias = {}                                 # any alias norm -> brand norm
         for n, b in self.brands.items():
@@ -418,7 +576,7 @@ class SearchMemory:
     def paused(self, url: str, *, photo: bool = False) -> dict | None:
         """The pause that keeps this address closed now (photo, page, section or domain), or None."""
         now = datetime.now(timezone.utc)
-        keys = [("fotografija" if photo else "stranica", clean_url(url) or url), ("sekcija", pause_key("sekcija", url)),
+        keys = [("fotografija" if photo else "stranica", safe_key(url)), ("sekcija", pause_key("sekcija", url)),
                 ("domen", pause_key("domen", url))]
         for _level, key in keys:
             p = self.pauses.get(key)
@@ -492,9 +650,9 @@ class SearchMemory:
             last = s.get("last_success_at")
             if last and last > datetime.now(timezone.utc) - timedelta(days=30):
                 sc += 3
-            if s.get("rights_status") == "potvrdjeno":
-                sc += 5
-                why.append("prava zabeležila vlasnica")
+            if rights_state(s.get("rights_status") or "", s.get("rights") or {}) in ("potvrdjeno", "uskoro_istice"):
+                sc += 5   # an expired permission earns nothing (review 18.12., point 4)
+                why.append("prava zabeležila vlasnica (važeća)")
         return sc, why
 
     def extra_pages(self, product: dict, v: dict) -> list[tuple[str, str, str]]:
@@ -502,20 +660,23 @@ class SearchMemory:
         product, compatible variant) and addresses from Milica's search that name this product on an allowed site."""
         brand = product.get("brand") or ""
         bn = self.brand_norm(brand)
-        pn = product_norm(self.brands.get(bn, {}).get("name") or brand, product.get("name") or "")
-        pn2 = product_norm(brand, product.get("name") or "")
-        variant = " ".join(str(product.get(k)) for k in pm.VARIANT_KEYS if product.get(k)).strip().lower()
         out = []
+        seen: set[str] = set()
         for g in self.pages:
-            if g.get("brand_norm") != bn or g.get("product_norm") not in (pn, pn2) or g.get("status") != "uspesna":
+            if g.get("brand_norm") != bn or g.get("status") != "uspesna" or g["url"] in seen:
                 continue
-            if variant and g.get("variant") and g["variant"].strip().lower() != variant:
-                continue   # another variant of the same product: never its photos (PR 33)
-            out.append((g["url"], "prethodno uspešna stranica ovog proizvoda (biblioteka)", "biblioteka_uspesna"))
+            fits, _why = page_fits(g, product, self.brands.get(bn, {}).get("name") or brand)
+            if not fits:
+                continue   # another product, variant, volume or identifier on the same page: never its row (PR 33)
+            seen.add(g["url"])
+            out.append((g["url"], "zapamćena stranica ovog proizvoda (biblioteka: mesto za proveru, nije potvrda fotografije)",
+                        "biblioteka_uspesna"))
         ident = pm.Identity(product)
         others = ps.text_brands(v)
         media = ps.media_hosts_for(v)
         for u in self.web_sources:
+            if self.degraded:
+                break   # without the full library a new address can't be checked against the owner's decisions
             c = clean_url(u)
             if not c or images.is_media(c, media) or ps._names(c, ident) < 2:
                 continue
@@ -557,7 +718,7 @@ class SearchMemory:
             if not lang or not href or not href.group(1).startswith("https://"):
                 continue
             h = host_of(href.group(1))
-            if h and h != s["host"] and ps.is_brand_host(h, brand):
+            if h and h != s["host"] and clean_url(href.group(1)) and ps.is_brand_host(h, brand):
                 self.observed.append({"brand": brand, "host": h, "hreflang": lang.group(1)[:12],
                                       "from_url": clean_url(final), "href": clean_url(href.group(1))})
 
