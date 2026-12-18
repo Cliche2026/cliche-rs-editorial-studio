@@ -525,6 +525,24 @@ def test_identifiers_only_declared_and_of_the_same_kind():
     # an MPN is never compared with a SKU or an EAN; an invalid EAN is ignored
     j = pm.judge(ident, "Clarins Double Serum", ids={"mpn": "80018814", "gtin": "12345"})
     assert j["level"] == "tacno" and "isti identifikator" not in j["reason"]
+
+
+def test_contradicting_identifiers_never_confirm():
+    """PR 33 final review: the same SKU but another declared GTIN proves another variant; a seller's SKU is never
+    compared automatically; contradicting MPN/GTIN go to manual check."""
+    ident = pm.Identity({"brand": "Clarins", "name": "Double Serum", "ean": "3666057000001", "sku": "80018814", "mpn": "C123"})
+    j = pm.judge(ident, "Clarins Double Serum", ids={"sku": "80018814", "gtin13": "3666057999999"})
+    assert j["level"] == "pogresno" and "drugi GTIN" in j["reason"]
+    # only the SKU is the same: not a confirmation (another shop's numbering), and a different SKU is no proof either
+    j = pm.judge(ident, "Clarins Double Serum", ids={"sku": "80018814"})
+    assert j["variant"]["status"] != "potvrđena" and "isti identifikator" not in j["reason"] and "SKU se ne poredi" in j["reason"]
+    assert pm.judge(ident, "Clarins Double Serum", ids={"sku": "99999999"})["level"] == "tacno"
+    # same GTIN but another MPN: contradiction -> never an automatic confirmation, kept for manual check
+    j = pm.judge(ident, "Clarins Double Serum", ids={"gtin13": "3666057000001", "mpn": "C999"})
+    assert j["level"] == "delimicno" and j["variant"]["status"] == "nije potvrđena" and "ručna provera" in j["reason"]
+    # GTIN and MPN agree: confirmed
+    j = pm.judge(ident, "Clarins Double Serum", ids={"gtin13": "3666057000001", "mpn": "c123"})
+    assert j["level"] == "tacno" and j["variant"]["status"] == "potvrđena"
     # identifiers are read from the page's structured data and the element's data-* attributes, by kind
     page = page_images.read("""<html><head><script type="application/ld+json">{"@type":"Product","name":"Double Serum",
         "gtin13":"3666057000001","sku":"80018814","image":"/m/a.jpg"}</script></head>

@@ -186,6 +186,36 @@ def id_kind(kind: str) -> str:
     return "gtin" if kind in ("ean", "gtin", "gtin8", "gtin12", "gtin13", "gtin14") else kind
 
 
+def identifier_check(mine: dict, declared: dict) -> tuple[str, str]:
+    """(status, note) from DECLARED identifiers only (structured data, data-sku/ean/gtin/mpn), each compared with the
+    same kind. PR 33 final review:
+    * GTIN/EAN is universal: equal confirms, different PROVES another variant, and nothing else can outweigh that;
+    * MPN (the maker's part number) is compared within the same kind: equal supports, different is a contradiction
+      that goes to manual check (never an automatic confirmation);
+    * a SKU is the seller's own code: different shops number differently, so it is never compared automatically
+      (neither a confirmation nor a contradiction);
+    * contradicting reliable identifiers never confirm: the candidate stays for the visual/manual check, or is
+      rejected when the GTIN proves another variant; a missing identifier is never a confirmation."""
+    if not mine:
+        return "", ""
+    theirs = {k: n for k, v in declared.items() if (n := norm_id(k, v))}
+    def pick(kind: str, src: dict) -> str:
+        return next((v for k, v in src.items() if id_kind(k) == kind), "")
+    my_gtin, their_gtin = pick("gtin", mine), pick("gtin", theirs)
+    my_mpn, their_mpn = pick("mpn", mine), pick("mpn", theirs)
+    if my_gtin and their_gtin and my_gtin != their_gtin:
+        return "druga", "drugi GTIN/EAN (dokazano druga varijanta ili pakovanje; poklapanje SKU ili MPN to ne menja)"
+    agree = [k for k, a, b in (("GTIN/EAN", my_gtin, their_gtin), ("MPN", my_mpn, their_mpn)) if a and b and a == b]
+    clash = [k for k, a, b in (("MPN", my_mpn, their_mpn),) if a and b and a != b]
+    sku_note = " SKU se ne poredi automatski (oznaka prodavca)." if pick("sku", mine) and pick("sku", theirs) else ""
+    if clash:
+        return "nije potvrđena", f"kontradiktorni identifikatori ({', '.join(agree) or 'nijedan isti'} isti, {', '.join(clash)} drugačiji): " \
+                                 f"potrebna ručna provera.{sku_note}"
+    if agree:
+        return "potvrđena", f"isti identifikator proizvoda ({', '.join(agree)}).{sku_note}"
+    return "", f"identifikator proizvoda nije potvrđen.{sku_note}"
+
+
 def volumes_in(text: str) -> set[str]:
     return {f"{m.group(1).replace(',', '.')}{m.group(2)}" for m in VOLUME.finditer(fold(text))}
 
@@ -286,21 +316,11 @@ def variant_check(ident: Identity, text: str, file_text: str = "", ids: dict | N
     hay = f"{text} {file_text}"
     ws = set(_split_codes(words(hay)))
     checks, notes = [], []
-    mine = theirs = set()
-    if ident.ids and ids:
-        # only DECLARED identifiers (structured data, data-sku/ean/gtin/mpn) and only of the same kind: a number in a
-        # description, a SEO id or a file name is never read as an EAN
-        mine = {(id_kind(k), v) for k, v in ident.ids.items()}
-        theirs = {(id_kind(k), n) for k, v in ids.items() if (n := norm_id(k, v))}
-        same_kind = {k for k, _ in mine} & {k for k, _ in theirs}
-        if mine & theirs:
-            checks.append("potvrđena")
-            notes.append("isti identifikator proizvoda (" + ", ".join(sorted({k.upper() for k, _ in mine & theirs})) + ")")
-        elif same_kind:
-            checks.append("druga")
-            notes.append("drugi " + "/".join(sorted(k.upper() for k in same_kind)) + " (druga varijanta ili pakovanje)")
-    if ident.ids and not (ids and mine & theirs):
-        notes.append("identifikator proizvoda nije potvrđen")
+    id_status, id_note = identifier_check(ident.ids, ids or {})
+    if id_status:
+        checks.append(id_status)
+    if id_note:
+        notes.append(id_note)
     if ident.volume:
         theirs = volumes_in(hay)
         if ident.volume & theirs:
