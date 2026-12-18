@@ -51,3 +51,12 @@ def no_network_feeds(monkeypatch):
     def offline(url, max_redirects=5):
         raise rss.UnsafeUrl("testovi ne preuzimaju prave izvore")
     monkeypatch.setattr(rss, "_http_get", offline)
+
+
+@pytest.fixture(autouse=True)
+def empty_brand_library():
+    """PR 35: production searches write to the brand library (pauses, pages that worked); every test starts without
+    what another test's simulated sites taught it."""
+    from app import db
+    db.exec("truncate source_checks, brand_product_pages, brand_sources, brands")
+    yield

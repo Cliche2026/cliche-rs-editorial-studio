@@ -250,3 +250,27 @@ Owner: "ugasni dnevni. Napravi sada jedan šaljivi horoskop".
   cancels pending daily tasks and queues one humorous weekly horoscope (for the coming Monday) that the next tick makes.
 - "Pokreni agenta" for Zora and her Redakcija action now make the weekly horoscope ("Napiši šaljivi nedeljni horoskop").
 - Tests: `test_daily_horoscope_off.py`; the two tests that exercise daily code switch it on for their run.
+
+## Brand & media library (PR 35, 2026-12-18, migration 026) — NOT merged, NOT installed
+Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additive only: new tables `brands`, `brand_sources`,
+`brand_product_pages`, `source_checks`; no existing table or column changes; no photo files stored; network limits unchanged
+(production 60 req / 120 MB / 150 s, test 48 req / 120 s, MAX_PAGES 4, 3 rounds). Milica, n8n, Canva, social, publishing untouched.
+- Code: `services/brand_library.py` (pure logic: names, URL cleaning, source kinds, trust levels, pauses, ranking),
+  `services/brand_store.py` (DB: load, record, first fill), `routers/brands.py` (Vizuali → Brendovi API), `brand_backfill.py` (CLI),
+  hooks in `product_sources.py` (memory=None keeps old behaviour), `handlers._collect`, `photo_test.py`, `reset_content.py`.
+- Trust (otkriven / verovatan / potvrđen / odbijen), availability (pauses), success counters and rights (default nepoznato,
+  owner only) are separate fields. Only the owner confirms/rejects sources, approves sellers, records rights, merges brands, writes the first fill.
+- Pauses: photo / page / section / domain; 404 → that page 30 days; 403/CAPTCHA → 7·2^(n−1) days (max 90), domain only after
+  3 pages in 2+ sections or the home page; 429 → Retry-After (max 7 days); robots.txt is checked live and can't be cleared by hand.
+- Photo test reads the library and writes only `mode='test'` rows (never pauses, never counters). `reset-content` keeps the library
+  and deletes only test rows.
+- Tests: `api/tests/test_pr35_brand_library.py` (24); full suite 383 passed.
+
+### Install (only after the owner's OK)
+1. Merge PR 35, owner publishes a release (vYYYY.MM.DD-N); the VPS installs it and runs migration 026 automatically.
+2. Preview the first fill (writes nothing, opens no address): Vizuali → Brendovi → "Početno punjenje" (pilot 10 brands),
+   or on the server `docker compose ... exec -T api python -m app.brand_backfill`.
+3. Only with the owner's separate OK: "Upiši u biblioteku" (owner account) or `python -m app.brand_backfill --apply`.
+### Rollback
+- Publish/install the previous release v2026.12.18-2. The four new tables stay but nothing reads them (harmless).
+- Optional full removal: `db/rollback/026_brand_library_down.sql` (drops only the four new tables and the 026 row).

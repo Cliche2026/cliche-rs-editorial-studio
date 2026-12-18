@@ -4,6 +4,7 @@ Removes: newsroom meetings and owner requests, topics, scanned source items, pla
 approvals, publication jobs/records, agent runs and feedback, reports, notifications, workflow-execution logs,
 simulated analytics, test cost entries and budget reservations, and rendered files in storage.
 Keeps: users, settings, categories, agents and their instructions, knowledge base, sources, WordPress archive,
+the brand library (brands, their sources, product pages and production checks; only photo-test rows are removed),
 design templates, integrations and secrets, model prices, zodiac data, real analytics, real (non-test) costs,
 and the audit log (append-only; the reset itself is recorded there).
 
@@ -42,6 +43,9 @@ def reset() -> dict:
         c.execute("truncate " + ", ".join(CONTENT_TABLES))
         c.execute("insert into cost_events select * from keep_costs")
         c.execute("delete from analytics_metrics where is_simulated")
+        # PR 35: the brand library (brands, sources, product pages, production history, the owner's confirmations and
+        # rights records) is knowledge, not test content: it stays. Only the photo test's own rows go.
+        c.execute("delete from source_checks where mode = 'test'")
         db.audit("system", None, "content.reset", "studio", None, {"removed": before}, conn=c)
     storage = Path(get_settings().storage_dir)
     for sub in ("assets", "previews"):

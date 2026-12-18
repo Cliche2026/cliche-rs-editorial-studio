@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, patch, post } from "../api";
 import { useT } from "../i18n";
 import { can, useUser } from "../auth";
+import Brands from "../components/Brands";
 import { Card, Empty, ErrorBox, Loading, Page, Tabs, useAsync } from "../components/ui";
 
 const FORMAT: Record<string, string> = { web_featured: "Sajt", ig_post: "IG objava", ig_carousel: "IG karusel", ig_story: "IG Story", fb_post: "Facebook", horoscope_ig: "Horoskop", horoscope_meme: "Horoskop (šala)", sponsored_ig: "Sponzorisano", tiktok_photo: "TikTok" };
@@ -12,8 +13,8 @@ const ORIGIN: Record<string, string> = { template_render: "Cliché šablon", ai_
 export default function Visuals() {
   const t = useT(); const [tab, setTab] = useState("library");
   return <Page kicker="Agent 06 · Art direktor" title={t("visuals")}>
-    <Tabs active={tab} onChange={setTab} tabs={[["library", "Biblioteka"], ["templates", "Šabloni"], ["canva", "Canva"]]} />
-    {tab === "library" && <Library />}{tab === "templates" && <Templates />}{tab === "canva" && <CanvaInfo />}
+    <Tabs active={tab} onChange={setTab} tabs={[["library", "Biblioteka"], ["templates", "Šabloni"], ["brands", "Brendovi"], ["canva", "Canva"]]} />
+    {tab === "library" && <Library />}{tab === "templates" && <Templates />}{tab === "brands" && <Brands />}{tab === "canva" && <CanvaInfo />}
   </Page>;
 }
 

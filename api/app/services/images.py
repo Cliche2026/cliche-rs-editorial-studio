@@ -70,6 +70,9 @@ def _get(url: str, accept: str, limit: int, timeout: float | None = None, *, che
         raise ImageRejected(f"{urlsplit(url).hostname}: veza nije uspela ({type(e).__name__})") from e
     if page.status >= 400:
         why = " (sajt odbija automatsko preuzimanje)" if page.status in (401, 403, 429, 503) else ""
+        ra = str((stats or {}).get("retry_after") or "").strip()
+        if ra.isdigit():   # PR 35: the wait the site asked for (seconds), so the library pauses it exactly that long
+            why += f" Retry-After: {int(ra)} s"
         raise ImageRejected(f"{urlsplit(page.url).hostname} je vratio {page.status}{why}")
     return page.body, page.content_type, page.url
 

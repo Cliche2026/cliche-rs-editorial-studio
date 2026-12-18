@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from PIL import Image
 
 from .. import db
-from . import images, page_images, photo_checks, product_match, product_sources, storage
+from . import brand_library, brand_store, images, page_images, photo_checks, product_match, product_sources, storage
 
 MAX_PRODUCTS = 8
 PER_PRODUCT = 5          # photos taken from one product page, as in production (product_candidates limit)
@@ -173,6 +173,8 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                       "cache_hits": use["cache_hits"], "avoided": use["avoided"], "basic_search": use["basic_search"],
                       "status": use["status"], "status_code": use["status_code"], "rounds": [{k: r[k] for k in ("label", "requests", "cache_hits", "new_usable", "stop")}
                                                           for r in use["rounds"]]}
+    if use.get("library"):
+        out["library"] = _library_view(use["library"], attempts)
     out["limited"] = [_limited(r) for r in bad if r.get("limited")][:MAX_LIMITED]
     plain = [r for r in bad if not r.get("limited")]
     out["rejected"] = [{k: r.get(k) for k in ("image_url", "page_url", "reason", "stage", "match", "found_via", "image_host",
@@ -218,6 +220,19 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
         else:
             out["reason"] = f"na otvorenim stranicama nema fotografije od najmanje {images.MIN_WIDTH} px"
     return out
+
+
+def _library_view(lib: dict, attempts: list[dict]) -> dict:
+    """PR 35 (owner, point 10): where each tried page came from and why in this order."""
+    order = lib.get("order") or []
+    return {"order": order,
+            "from_library": sum(1 for o in order if o.get("library_source") or o.get("origin_key") == "biblioteka_uspesna"),
+            "from_milica": sum(1 for o in order if o.get("origin_key") == "milicina_pretraga"),
+            "previously_successful": sum(1 for o in order if o.get("origin_key") == "biblioteka_uspesna"),
+            "paused": [o for o in order if o.get("skipped")] + [
+                {"url": a.get("url"), "role": a.get("role"), "skipped": a.get("result")} for a in attempts
+                if a.get("library_skip") and str(a.get("result", "")).startswith("nije otvarano")],
+            "deferred": lib.get("deferred") or [], "alternates": lib.get("alternates") or []}
 
 
 # ------------------------------------------------------------------ the package as it is now
@@ -273,8 +288,16 @@ def run(article_id: str, user: dict | None = None) -> dict:
         # PR 34: every product gets its basic search first, then the ones without a good candidate, then more photos;
         # products in parallel (WORKERS), shared pages read once
         fields = [product_match.product_fields(p) for p in products]
+        # PR 35: the test reads the brand library like production, but writes only its own rows (mode "test"): it never
+        # pauses a source, never changes a counter and never changes what production decides
+        try:
+            memory = brand_store.load(v, "test")
+        except Exception:  # noqa: BLE001 - without the library the test runs as before
+            memory = None
         searches = product_sources.search_many(fields, v, media, budget, _prepare, workers=WORKERS,
-                                               on_page_for=lambda i: _rights_hook(rights[i]), keep_limited_preview=True)
+                                               on_page_for=lambda i: _rights_hook(rights[i]), keep_limited_preview=True,
+                                               memory=memory)
+        library_written = brand_store.record(memory, searches, v) if memory is not None else {}
         results = []
         for i, p in enumerate(products):
             label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
@@ -297,7 +320,9 @@ def run(article_id: str, user: dict | None = None) -> dict:
                    "without": sum(1 for r in results if not r["candidates"]), "confirmed_in_test": 0,
                    "package_originals": package["originals"], "package_ai": package["ai"],
                    "package_empty": package["empty_product_slots"]}
-        report = {"article_id": str(article_id), "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests,
+        report = {"article_id": str(article_id), "library": {"used": memory is not None, "test_rows": library_written.get("checks", 0),
+                                                             "note": "Probni test čita biblioteku brendova, a upisuje samo "
+                                                                     "probne zapise: ne pauzira izvore i ne menja produkciju."}, "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests,
                   "cache_hits": budget.cache_hits, "cache_mb_saved": round(budget.cache_bytes_saved / 1_000_000, 1),
                   "limits": {"requests": MAX_REQUESTS, "mb": MAX_TEST_BYTES // 1_000_000, "seconds": DEADLINE},
                   "stopped_by_limit": budget.left() or "", "headline": v["headline"], "version_no": v["version_no"],
