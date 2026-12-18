@@ -137,8 +137,10 @@ def test_photo_test_reports_and_changes_nothing(site, owner_headers):
     assert cand["match"] == "tacno" and cand["found_via"] == "og:image" and cand["image_host"] == "volvocars.test"
     assert volvo["counts"]["addresses"] == 4 and volvo["counts"]["downloaded"] == 3 and volvo["counts"]["usable"] == 1
     assert volvo["counts"]["avoided"] == 1 and volvo["counts"]["relevant"] == 1 and cand["relevant"] is True
-    assert volvo["network"]["basic_search"] is True and volvo["network"]["status"] == "završena"
+    assert volvo["network"]["basic_search"] is True and volvo["network"]["status_code"] == "zavrsena_relevantni"
     assert rep["summary"]["basic_search_all"] is True and rep["cache_hits"] >= 0
+    # Lexus has no link and no known brand site: "no known allowed source", not "not started" and not "finished"
+    assert lexus["network"]["status_code"] == "nema_izvora" and rep["summary"]["no_source"] == 1
     assert volvo["heading"] == "Volvo XC90 Nordic Core za porodicu"
     # rights belong to the candidate's own page, in neutral words: where it was found, not who owns it
     assert cand["rights"]["kind"] == "pretpostavljeni zvanični sajt brenda" and cand["rights"]["page_url"] == cand["page_url"]

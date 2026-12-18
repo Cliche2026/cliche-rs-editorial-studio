@@ -27,11 +27,11 @@ function Where({ c }: { c: any }) {
 
 // PR 34: what this product's search used of the test's network budget, and how it ended
 function Network({ n }: { n: any }) {
-  const done = n.status === "završena";
+  const done = String(n.status_code || "").startsWith("zavrsena");
   return <div className="mt-2 text-xs rounded-lg border border-[var(--color-line)] p-2 space-y-1">
     <div><b>Mreža:</b> {n.requests} zahteva · {n.downloaded_mb} MB · iz memorije testa (bez novog zahteva): {n.cache_hits}
       {" · "}osnovna pretraga: <b className={n.basic_search ? "text-[var(--color-ok)]" : "text-[var(--color-err)]"}>{n.basic_search ? "da" : "ne"}</b>
-      {" · "}<span className={done ? "text-[var(--color-ok)]" : "text-[var(--color-err)]"}>{done ? "pretraga završena" : n.status}</span></div>
+      {" · "}<span className={done ? "text-[var(--color-ok)]" : "text-[var(--color-err)]"}>{n.status}</span></div>
     {n.rounds?.length > 0 && <div className="text-[var(--color-muted)]">{n.rounds.map((r: any, i: number) => <span key={i}>{i ? " · " : ""}
       {r.label}: {r.requests} zahteva{r.cache_hits ? `, ${r.cache_hits} iz memorije` : ""}{r.new_usable ? `, +${r.new_usable} fotografija` : ""}
       {r.stop ? ` (${r.stop})` : ""}</span>)}</div>}
@@ -84,7 +84,7 @@ function Product({ p }: { p: any }) {
           <div className="p-2 text-xs space-y-1">
             <div className="flex flex-wrap gap-1"><span className="badge badge-gold">{c.label}</span>
               <span className={`badge ${LEVEL[c.match]?.[0] || ""}`}>{LEVEL[c.match]?.[1] || c.match}</span></div>
-            {c.relevance_label && <div className={c.relevant ? "text-[var(--color-ok)]" : "text-[var(--color-warn)]"}>{c.relevance_label}</div>}
+            {c.relevance_label && <div className={c.relevant ? "text-[var(--color-ok)]" : c.relevance === "pogresan" ? "text-[var(--color-err)]" : "text-[var(--color-warn)]"}>{c.relevance_label}</div>}
             <div><b>{c.width} × {c.height} px</b>{c.position ? <span className="text-[var(--color-muted)]"> · {c.position}. na stranici · ocena {c.score}</span> : null}</div>
             {c.match_reason && <div>Zašto izabrana: {c.match_reason}</div>}
             {c.variant_note && <div className="text-[var(--color-warn)]">Varijanta: {c.variant_note}</div>}
@@ -107,7 +107,7 @@ function Product({ p }: { p: any }) {
 
       {p.counts && <div className="mt-2 text-xs text-[var(--color-muted)]">Adresa fotografija pronađeno: <b>{p.counts.addresses}</b> ·
         preuzeto: <b>{p.counts.downloaded}</b> · tehnički upotrebljivo: <b>{p.counts.usable}</b>
-        {p.counts.relevant !== undefined && <> · od toga relevantno za ovaj proizvod: <b>{p.counts.relevant}</b></>}
+        {p.counts.relevant !== undefined && <> · od toga relevantno: <b>{p.counts.relevant}</b>, potencijalno (samo stranica): <b>{p.counts.potential ?? 0}</b>, bez potvrđene relevantnosti: <b>{p.counts.technical ?? 0}</b></>}
         {p.counts.limited ? <> · ograničene rezolucije: <b>{p.counts.limited}</b></> : null}
         {p.counts.avoided ? <> · izbegnuto bez preuzimanja (ikonice, navigacija, sličice): <b>{p.counts.avoided}</b></> : null}</div>}
       {p.network && <Network n={p.network} />}

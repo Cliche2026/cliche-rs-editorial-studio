@@ -91,7 +91,7 @@ def test_too_small_a_budget_is_said_not_hidden(web):
         if s not in reached:
             _, attempts, _ = s.finish()
             assert any("nije dovoljno za sve proizvode" in (a.get("result") or "") for a in attempts)
-            assert s.report()["status"].startswith("nije započeta")
+            assert s.report()["status_code"] == "nije_zapoceta"
 
 
 # ------------------------------------------------------------------ 3. parallel
@@ -293,3 +293,200 @@ def test_a_share_too_small_for_one_file_never_loops(web):
         _, attempts, _ = s.finish()
         assert s.report()["status"] != "završena" or not s.usable
         assert sum(1 for x in SEEN if x == f"{s.product['brand'].lower()}.test/p/") <= 2
+
+
+# ------------------------------------------------------------------ PR 34 review (owner 2026-12-18 12:04)
+def _jpg(w, h, seed=7) -> bytes:
+    import io
+    from PIL import Image
+    img = Image.new("RGB", (64, 36), (seed * 3 % 256, 90, 140))
+    px = img.load()
+    for x in range(64):
+        for y in range(36):
+            if (x // 8 + y // 6 + seed) % 3 == 0:
+                px[x, y] = (230, (x * 4 + seed) % 256, 40)
+    b = io.BytesIO()
+    img.resize((w, h)).save(b, "JPEG", quality=90)
+    return b.getvalue()
+
+
+def test_a_page_only_candidate_is_potential_and_does_not_end_the_search(web):
+    """A photo whose only tie to the product is the page's title is a POTENTIAL candidate: kept for the visual check,
+    not counted as relevant, and the search goes on to a photo that names the product itself."""
+    u = web
+    SITES["bmw.test"] = {
+        "/rs/x5/": html_(b"<html><head><title>BMW X5</title></head><body><img src='/m/hero.jpg' width='1600'></body></html>"),
+        "/robots.txt": (200, "text/plain", f"Sitemap: {u('bmw.test', '/sm.xml')}\n".encode()),
+        "/sm.xml": (200, "application/xml", f"<urlset><url><loc>{u('bmw.test', '/rs/x5-galerija/')}</loc></url></urlset>".encode()),
+        "/rs/x5-galerija/": html_(b"<html><head><title>Galerija</title></head><body><img src='/m/g.jpg' alt='BMW X5 spreda'></body></html>"),
+    }
+    products = [{"brand": "BMW", "name": "X5", "url": u("bmw.test", "/rs/x5/"), "link_ok": True}]
+    _, (s,) = _run(products, workers=1)
+    found = s.finish()[0]
+    kinds = {c["image_url"].rsplit("/", 1)[1]: s.relevance(c) for c in found}
+    assert kinds == {"hero.jpg": "potencijalni", "g.jpg": "relevantan"}
+    r = s.report()
+    assert (r["relevant"], r["potential"], r["technical"]) == (1, 1, 0)
+    assert s.rounds[0]["new_usable"] == 2    # round 1 did not stop at the page-only photo
+
+
+def test_five_weak_photos_never_end_the_search(web, monkeypatch):
+    """With the candidate list full of photos the text does not tie to the product, the search goes on; a relevant
+    photo then takes the place of the weakest one."""
+    monkeypatch.setattr(ps, "MAX_USABLE", 1)
+    u = web
+    SITES["omega.test"] = {
+        "/rs/ponuda/": html_(b"<html><head><title>Ponuda</title></head><body><img src='/m/a.jpg' width='1600'>"
+                             b"<img src='/m/b.jpg' width='1600'></body></html>"),
+        "/robots.txt": (200, "text/plain", f"Sitemap: {u('omega.test', '/sm.xml')}\n".encode()),
+        "/sm.xml": (200, "application/xml", f"<urlset><url><loc>{u('omega.test', '/rs/seamaster-300/')}</loc></url></urlset>".encode()),
+        "/rs/seamaster-300/": html_(b"<html><head><title>Seamaster 300</title></head><body>"
+                                    b"<img src='/m/sm.jpg' alt='Omega Seamaster 300 sat'></body></html>"),
+    }
+    products = [{"brand": "Omega", "name": "Seamaster 300", "url": u("omega.test", "/rs/ponuda/"), "link_ok": True}]
+    _, (s,) = _run(products, workers=1)
+    found, _, rejected = s.finish()
+    assert [c["image_url"].rsplit("/", 1)[1] for c in found] == ["sm.jpg"]
+    assert any("zamenjena fotografijom koja sama imenuje proizvod" in r["reason"] for r in rejected)
+    assert s.report()["status_code"] == "zavrsena_relevantni"
+
+
+def _service_photo_site(u, host: str, small: int) -> None:
+    """A brand page whose photo is served by an image service at `small` px, with a larger size on request."""
+    q_small, q_big = f"?sw={small}&sh={small}", "?sw=1600&sh=1600"
+    SITES[host] = {
+        "/p/": html_(f"<html><head><title>{host} Serum</title></head><body>"
+                     f"<img src='/dw/image/v2/serum.jpg{q_small}' alt='{host.split('.')[0].upper()} Serum'></body></html>".encode()),
+        "/dw/image/v2/serum.jpg" + q_small: (200, "image/jpeg", _jpg(small, small)),
+        "/dw/image/v2/serum.jpg" + q_big: (200, "image/jpeg", _jpg(1600, 1600)),
+    }
+
+
+def test_larger_versions_wait_for_round_three_unless_under_the_standard(web):
+    u = web
+    _service_photo_site(u, "aa.test", 1000)     # usable: its larger version waits for round 3
+    _service_photo_site(u, "bb.test", 600)      # under 800 px: the larger version is looked for at once
+    products = [{"brand": "AA", "name": "Serum", "url": u("aa.test", "/p/"), "link_ok": True},
+                {"brand": "BB", "name": "Serum", "url": u("bb.test", "/p/"), "link_ok": True}]
+    _, (a, b) = _run(products, workers=1)
+    big_a = SEEN.index("aa.test/dw/image/v2/serum.jpg?sw=1600&sh=1600")
+    small_b = SEEN.index("bb.test/dw/image/v2/serum.jpg?sw=600&sh=600")
+    big_b = SEEN.index("bb.test/dw/image/v2/serum.jpg?sw=1600&sh=1600")
+    assert small_b < big_b < big_a           # B's photo was enlarged in round 1; A's optional one only in round 3
+    (ca,), (cb,) = a.finish()[0], b.finish()[0]
+    assert (ca["width"], cb["width"]) == (1600, 1600) and "veća verzija iste fotografije" in ca["larger_found"]
+    assert a.rounds[0]["new_usable"] == 1 and any(r["round"] == 3 for r in a.rounds)
+
+
+def test_one_usable_photo_and_an_interrupted_search_is_reported_as_interrupted(web):
+    """One relevant photo, then the run's limit stops the search of the others: "prekinuta", read before finish()
+    clears the waiting pages, and the pages left are listed with the limit."""
+    u = web
+    SITES["dd.test"] = {
+        "/p/": html_(b"<html><head><title>DD Serum</title></head><body><img src='/m/dd.jpg' alt='DD Serum'></body></html>"),
+        "/robots.txt": (200, "text/plain", f"Sitemap: {u('dd.test', '/sm.xml')}\n".encode()),
+        "/sm.xml": (200, "application/xml", "".join(f"<url><loc>{u('dd.test', f'/serum-{i}/')}</loc></url>" for i in range(3)).join(
+            ["<urlset>", "</urlset>"]).encode()),
+    }
+    products = [{"brand": "DD", "name": "Serum", "url": u("dd.test", "/p/"), "link_ok": True}]
+    b, (s,) = _run(products, requests=4, workers=1)
+    before = s.report()["status_code"]
+    _, attempts, _ = s.finish()
+    after = s.report()
+    assert before == after["status_code"] == "prekinuta" and after["relevant"] == 1 and b.requests == 4
+    assert any("ograničenje od 4 zahteva" in (x.get("result") or "") for x in attempts if x.get("ok") is False)
+
+
+def test_fallback_pages_not_needed_are_not_reported_as_a_missing_budget(web):
+    u = web
+    SITES["ee.test"] = {
+        "/p/": html_(b"<html><head><title>EE Hydra Serum</title></head><body><img src='/m/ee-1.jpg' alt='EE Hydra Serum'>"
+                     b"<img src='/m/ee-2.jpg' alt='EE Hydra Serum bocica'></body></html>"),
+        "/hydra-serum-drugo/": html_(b"<html><head><title>EE Hydra Serum</title></head><body></body></html>"),
+    }
+    products = [{"brand": "EE", "name": "Hydra Serum", "url": u("ee.test", "/p/"), "link_ok": True}]
+    v = _v(products)
+    v["body_md"] = f"Tekst o [EE Hydra Serum]({u('ee.test', '/hydra-serum-drugo/')})."
+    _, (s,) = _run(products, v=v, workers=1)
+    _, attempts, _ = s.finish()
+    assert s.report()["status_code"] == "zavrsena_relevantni"
+    other = [x for x in attempts if x["url"].endswith("/hydra-serum-drugo/")]
+    assert other and other[0]["ok"] is None and "nije bilo potrebno" in other[0]["result"]
+    assert "ee.test/hydra-serum-drugo/" not in SEEN
+
+
+def test_waiting_for_another_products_request_respects_the_round_time(monkeypatch):
+    real = images._get
+
+    def slow(url, *a, **k):
+        if "spor" in url:
+            time.sleep(1.5)
+            return b"<html></html>", "text/html", url
+        return real(url, *a, **k)
+    monkeypatch.setattr(images, "_get", slow)
+    b = ps.Budget(requests=20, max_bytes=10_000_000, seconds=30, per_request=5)
+    b._robots["https://spor.test"] = (None, "", "")
+    first = threading.Thread(target=lambda: b.get("https://spor.test/a", "text/html", 1000))
+    first.start()
+    time.sleep(0.1)
+    lease = ps.Lease(requests=5, max_bytes=1_000_000, seconds=0.3, label="test")
+    t = time.monotonic()
+    try:
+        b.get("https://spor.test/a", "text/html", 1000, lease=lease)
+        waited_out = False
+    except images.ImageRejected as e:
+        waited_out = str(e).startswith(ps.LEASE_STOP) and "čekao isti zahtev" in str(e)
+    assert waited_out and time.monotonic() - t < 1.0
+    first.join()
+
+
+# ------------------------------------------------------------------ commercial names made of marketing words
+def _lv(brand, name, text, **k):
+    return pm.judge(pm.Identity({"brand": brand, "name": name, **k}), text)["level"]
+
+
+def test_commercial_names_of_marketing_words():
+    # Estée Lauder Double Wear: the whole name names it, one of its words does not
+    assert _lv("Estée Lauder", "Double Wear", "Estée Lauder Double Wear") == "tacno"
+    assert _lv("Estée Lauder", "Double Wear", "Double") == "nepoznato" and _lv("Estée Lauder", "Double Wear", "Long wear") == "nepoznato"
+    # Advanced Night Repair: whole = full; a part = the line, not the product
+    assert _lv("Estée Lauder", "Advanced Night Repair", "Advanced Night Repair") == "tacno"
+    assert _lv("Estée Lauder", "Advanced Night Repair", "Night Repair") == "delimicno"
+    assert _lv("Estée Lauder", "Advanced Night Repair", "Advanced") == "nepoznato"
+    assert _lv("Estée Lauder", "Advanced Night Repair", "Advanced Night Repair Eye") == "pogresno"
+    # Clarins Double Serum is not Double Wear
+    assert _lv("Clarins", "Double Serum", "Clarins Double Serum") == "tacno"
+    assert _lv("Clarins", "Double Serum", "Double Wear") == "nepoznato"
+    assert _lv("Clarins", "Double Serum", "Double Wear foundation") == "pogresno"
+    # L'Oréal Telescopic Lift
+    assert _lv("L'Oréal Paris", "Telescopic Lift", "Telescopic Lift mascara") == "tacno"
+    assert _lv("L'Oréal Paris", "Telescopic Lift", "Telescopic") == "delimicno"
+    assert _lv("L'Oréal Paris", "Telescopic Lift", "Lift") == "nepoznato"
+
+
+def test_model_versions_galaxy_and_iphone():
+    s = "Samsung"
+    assert _lv(s, "Galaxy S25", "Samsung Galaxy S25") == "tacno"
+    assert _lv(s, "Galaxy S25", "Galaxy S25 Ultra") == "pogresno" and _lv(s, "Galaxy S25", "Galaxy S25+") == "pogresno"
+    assert _lv(s, "Galaxy S25+", "Galaxy S25+") == "tacno" and _lv(s, "Galaxy S25+", "Galaxy S25 Plus") == "tacno"
+    assert _lv(s, "Galaxy S25+", "Galaxy S25") == "delimicno"
+    assert _lv(s, "Galaxy S25 Ultra", "Galaxy S25 Ultra Titanium Black") == "tacno"
+    assert _lv(s, "Galaxy S25 Ultra", "Galaxy S25") == "delimicno" and _lv(s, "Galaxy S25 Ultra", "Galaxy S24 Ultra") == "pogresno"
+    a = "Apple"
+    assert _lv(a, "iPhone 17 Pro", "iPhone 17 Pro") == "tacno" and _lv(a, "iPhone 17 Pro", "iPhone 17 Pro Max") == "pogresno"
+    assert _lv(a, "iPhone 17 Pro Max", "iPhone 17 Pro Max") == "tacno" and _lv(a, "iPhone 17 Pro Max", "iPhone 17 Pro") == "delimicno"
+    assert _lv(a, "iPhone Pro", "iPhone Pro") == "tacno" and _lv(a, "iPhone Pro Max", "iPhone Pro Max") == "tacno"
+    assert _lv(a, "iPhone Pro", "iPhone Pro Max") == "pogresno" and _lv(a, "iPhone 17 Pro", "iPhone 16 Pro") == "pogresno"
+    # a version word after another product's name is not a version of this model
+    assert _lv("Lancôme", "Teint Idole", "Teint Idole Ultra Wear") != "pogresno"
+
+
+def test_serbian_and_english_names():
+    assert _lv("L'Oréal Paris", "Telescopic maskara", "Telescopic Mascara") == "tacno"
+    assert _lv("Lancôme", "Hydra Zen noćna krema", "Hydra Zen Night Cream") == "tacno"
+    assert _lv("Lancôme", "Hydra Zen noćna krema", "Hydra Zen Day Cream") == "pogresno"
+    assert _lv("Lancôme", "Hydra Zen Night Cream", "Hydra Zen noćna krema") == "tacno"
+    assert _lv("Nivea", "Krema za ruke", "Nivea hand cream") in ("tacno", "delimicno")
+    assert _lv("Nivea", "Krema za ruke", "Nivea body lotion") == "pogresno"
+    assert _lv("La Roche-Posay", "Hyalu B5 serum", "Hyalu B5 сеrum".replace("с", "s").replace("е", "e")) == "tacno"
+    assert _lv("Vichy", "Minéral 89 serum", "Минерал 89 серум") == "tacno"   # Serbian Cyrillic

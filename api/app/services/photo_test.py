@@ -34,8 +34,11 @@ MAX_REJECTED = 16        # rejected photos listed per product
 MAX_LIMITED = 4          # relevant photos under the size standard listed per product (leads, never used)
 PREVIEW_PX = 480        # whole photo in the test report (shown uncropped, larger on click)
 LABEL = "Nepotvrđen kandidat"
-RELEVANT = "Relevantan kandidat: tekst oko fotografije imenuje proizvod (nije vizuelna potvrda)"
-TECH_ONLY = "Tehnički ispravna fotografija; tekst je ne vezuje za ovaj proizvod (relevantnost nije potvrđena)"   # no visual check in the test: never shown as a confirmed original
+RELEVANCE_LABEL = {   # PR 34 review: technical soundness is never shown as editorial relevance
+    "relevantan": "Relevantan kandidat: opis, ime fajla, kartica ili podaci proizvoda imenuju baš ovaj proizvod (nije vizuelna potvrda)",
+    "potencijalni": "Potencijalni kandidat: na stranici proizvoda, ali sama fotografija nema sopstvenu identifikaciju",
+    "tehnicki": "Tehnički ispravna fotografija; relevantnost za ovaj proizvod nije potvrđena",
+    "pogresan": "Dokazano drugi proizvod ili varijanta"}   # no visual check in the test: never shown as a confirmed original
 # limits that keep the test light on the 4 GB server (owner's check 2026-12-17)
 WORKERS = 2              # products read at the same time
 REQUEST_TIMEOUT = 15     # seconds per page or photo
@@ -168,7 +171,7 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
     use = search.report()
     out["network"] = {"requests": use["requests"], "downloaded_mb": round(use["bytes"] / 1_000_000, 2),
                       "cache_hits": use["cache_hits"], "avoided": use["avoided"], "basic_search": use["basic_search"],
-                      "status": use["status"], "rounds": [{k: r[k] for k in ("label", "requests", "cache_hits", "new_usable", "stop")}
+                      "status": use["status"], "status_code": use["status_code"], "rounds": [{k: r[k] for k in ("label", "requests", "cache_hits", "new_usable", "stop")}
                                                           for r in use["rounds"]]}
     out["limited"] = [_limited(r) for r in bad if r.get("limited")][:MAX_LIMITED]
     plain = [r for r in bad if not r.get("limited")]
@@ -178,7 +181,7 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
     out["pages"] = [{"url": x.get("final_url") or x["url"], "role": x["role"], "kind": x.get("kind_label") or "",
                      "page_kind": x.get("page_kind_label") or "", "ok": x.get("ok"), "result": x.get("result", "")} for x in attempts]
     out["counts"] = {"addresses": sum(x.get("addresses", 0) for x in attempts), "downloaded": sum(x.get("downloaded", 0) for x in attempts),
-                     "usable": len(found), "relevant": sum(1 for c in found if product_sources.ProductSearch.relevant(c)),
+                     "usable": len(found), "relevant": use["relevant"], "potential": use["potential"], "technical": use["technical"],
                      "limited": len(out["limited"]), "avoided": use["avoided"]}
     for c in found[:PER_PRODUCT]:
         m = c.get("match") or {}
@@ -197,8 +200,9 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                 "formats": c.get("formats") or {}, "match_note": product_sources.MATCH_NOTE,
                 "rights": rights.get(c["page_url"]) or _rights("", c["page_url"], c.get("source_kind") or "")}
         # PR 34: a file that passes the technical checks is not, by that, a photo of this product
-        item["relevant"] = product_sources.ProductSearch.relevant(c)
-        item["relevance_label"] = (RELEVANT if item["relevant"] else TECH_ONLY)
+        item["relevance"] = product_sources.ProductSearch.relevance(c)
+        item["relevant"] = item["relevance"] == "relevantan"
+        item["relevance_label"] = RELEVANCE_LABEL[item["relevance"]]
         item["name_match"], item["name_hits"] = {"tacno": ("da", m.get("hits", [])), "delimicno": ("delimično", m.get("hits", []))}.get(
             m.get("level", ""), ("ne", []))
         out["candidates"].append(item)
@@ -281,8 +285,12 @@ def run(article_id: str, user: dict | None = None) -> dict:
         package = _package(article_id, h._product_slots(v, headings))   # what production would place
         summary = {"products": len(products), "with_candidates": sum(1 for r in results if r["candidates"]),
                    "with_relevant": sum(1 for r in results if any(c.get("relevant") for c in r["candidates"])),
-                   "basic_search_all": all((r.get("network") or {}).get("basic_search") for r in results),
-                   "interrupted": sum(1 for r in results if str((r.get("network") or {}).get("status", "")).startswith("prekinuta")),
+                   # every product that has a known allowed source got its basic search
+                   "basic_search_all": all((r.get("network") or {}).get("basic_search")
+                                           or (r.get("network") or {}).get("status_code") == "nema_izvora" for r in results),
+                   "no_source": sum(1 for r in results if (r.get("network") or {}).get("status_code") == "nema_izvora"),
+                   "interrupted": sum(1 for r in results if (r.get("network") or {}).get("status_code") == "prekinuta"),
+                   "not_started": sum(1 for r in results if (r.get("network") or {}).get("status_code") == "nije_zapoceta"),
                    "candidates": sum(len(r["candidates"]) for r in results),
                    "name_match": sum(1 for r in results if any(c.get("name_match") == "da" for c in r["candidates"])),
                    "without": sum(1 for r in results if not r["candidates"]), "confirmed_in_test": 0,

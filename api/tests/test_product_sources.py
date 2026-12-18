@@ -319,7 +319,7 @@ def test_photo_addresses_that_fail_do_not_stop_the_search(web, monkeypatch):
         "/m/ex30-broken.jpg": (404, "text/html", b""),
         "/m/ex30-small.jpg": (200, "image/jpeg", small),
         "/sitemap.xml": (200, "application/xml", f"<urlset><url><loc>{u('volvocars.test', '/rs/modeli/ex30/')}</loc></url></urlset>".encode()),
-        "/rs/modeli/ex30/": html_(_page("Volvo EX30 Ultra", "/m/ex30-ultra.jpg")),
+        "/rs/modeli/ex30/": html_(_page("Volvo EX30", "/m/ex30-front.jpg")),
     })
     aid, v = _article(u, [{"brand": "Volvo", "name": "EX30", "url": u("volvocars.test", "/rs/ex30"), "link_ok": True}],
                       body="Volvo EX30 je mali električni SUV.")

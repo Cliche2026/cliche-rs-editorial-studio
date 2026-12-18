@@ -91,12 +91,14 @@ def _code(w: str):
     return m
 NUMBER = re.compile(r"^\d{2,4}$")
 GENERIC = {"the", "and", "za", "i", "sa", "od", "de", "la", "le", "les", "du", "des", "of", "for", "with", "new", "novi",
-           "nova", "novo", "edition", "izdanje", "set", "mini", "travel", "size", "original", "classic", "by", "a", "en",
-           "di", "et", "und", "ml", "g", "oz", "spf", "pa", "plus"}
+           "nova", "novo", "edition", "izdanje", "set", "travel", "size", "original", "classic", "by", "a", "en",
+           "di", "et", "und", "ml", "g", "oz", "spf", "pa"}
+# PR 34 review: words that make another version of a model (Galaxy S25 / S25+ / S25 Ultra, iPhone 17 Pro / Pro Max)
+TIERS = {"ultra", "plus", "pro", "max", "mini", "lite", "fe", "edge", "air"}
 TYPE_VOCAB: set[str] = set()   # filled below
 # PR 34: words that describe or advertise rather than name (several languages, folded). One of them alone is never
 # evidence of a product: "Complex" in Advanced Night Repair … Complex does not make a Double Wear photo a match.
-WEAK_WORDS = {"advanced", "ultimate", "intense", "intensive", "intensif", "perfect", "perfecting", "expert", "pro", "professional",
+WEAK_WORDS = {"advanced", "ultimate", "intense", "intensive", "intensif", "perfect", "perfecting", "expert", "professional",
               "care", "skin", "skincare", "daily", "essential", "essentials", "active", "activ", "boost", "booster", "glow",
               "complex", "complexe", "multi", "recovery", "repair", "repairing", "reparateur", "hydra", "hydrating", "hydration",
               "hydratant", "hydratante", "moisture", "moisturizing", "moisturising", "ultra", "super", "extra", "total", "age",
@@ -114,6 +116,7 @@ LEVEL_RANK = {"tacno": 3, "delimicno": 2, "nepoznato": 1, "pogresno": 0}
 def fold(s: str) -> str:
     """lowercase ASCII words; Serbian Cyrillic transliterated: "Крема за лице" -> "krema za lice"."""
     s = "".join(CYR.get(ch, ch) for ch in (s or "").lower())
+    s = re.sub(r"(?<=[a-z0-9])\+", " plus ", s)     # "S25+" names the S25 Plus, not the S25
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
     s = re.sub(r"['’`]", "", s)
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
@@ -178,7 +181,10 @@ class Identity:
                         and not (i + 1 < len(ws) and ws[i + 1] in ("ml", "g", "l", "oz"))]
         self.volume = volumes_in(f"{name} {product.get('volume') or ''}")
         conc_words = {"edp", "edt", "edc", "eau", "de", "parfum", "toilette", "cologne"} if self.concentration else set()
-        self.distinct = [w for w in ws if w not in GENERIC and w not in type_vocab and (w not in mod_vocab or w in line_words)
+        # version words of a model (Pro, Max, Ultra, Plus…): each is needed for a full match, and another one written
+        # after the model is another version of it
+        self.tiers = [w for w in ws if w in TIERS]
+        self.distinct = [w for w in ws if w not in GENERIC and w not in TIERS and w not in type_vocab and (w not in mod_vocab or w in line_words)
                          and w not in conc_words and w not in self.codes and not NUMBER.match(w) and (len(w) >= 2) and not w.isdigit()]
         # PR 34: marketing and descriptive words (Advanced, Complex, Repair, Multi…) are weak: alone they never name a
         # product; the distinctive words of the name (Génifique, Synchronized, Nordic, Core…) are strong
@@ -338,6 +344,17 @@ def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
                              and n.group(1) not in FILE_PREFIXES and w not in ident.codes and w not in ident.brand_words})
         if others:
             wrong.append(f"drugi model ({', '.join(others[:3]).upper()} umesto {code.upper()})")
+    # another version of the model written right after it: "s25 ultra" / "s25 plus" for the S25, "pro max" for the
+    # Pro (PR 34 review). Only after a model code, a model number or a version word of the name.
+    anchors = set(ident.codes) | {n for _, n in ident.numbers} | set(ident.tiers)
+    if anchors:
+        for i in range(len(toks) - 1):
+            if toks[i] in anchors and toks[i + 1] in TIERS and toks[i + 1] not in ident.tiers:
+                wrong.append(f"druga verzija modela ({toks[i].upper()} {toks[i + 1].upper()} umesto "
+                             f"{' '.join(w.upper() for w in [toks[i]] + [t for t in ident.tiers if t != toks[i]])})")
+                break
+    tier_hits = [t for t in ident.tiers if t in ws]
+    hits += tier_hits
     # model names in capitals without a number (GLC): GLE, GLA… are other models of the family (PR 34)
     for lc in ident.letter_codes:
         if lc in ws:
@@ -387,7 +404,7 @@ def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
     phrase = _phrase(ident, toks)
     code_hits = [c for c in ident.codes if c in hits]
     num_hits = [n for _, n in ident.numbers if n in hits]
-    out.update(hits=hits, phrase=phrase, missing=[w for w in ident.distinct if w not in dist_hits],
+    out.update(hits=hits, phrase=phrase, missing=[w for w in ident.distinct + ident.tiers if w not in dist_hits and w not in tier_hits],
                strength=12 * len(code_hits) + 8 * len(strong_hits) + 6 * len(num_hits) + 3 * (len(dist_hits) - len(strong_hits))
                + (6 if ident.types & their_types else 0) + (4 * phrase if phrase >= 2 else 0))
     if wrong:
@@ -399,6 +416,10 @@ def detail(ident: "Identity", text: str, file_text: str = "") -> dict:
     # PR 34: every distinctive word of the name is needed for a full match (Core of XC90 Nordic Core too); of the
     # descriptive words most are enough
     enough_words = len(strong_hits) == len(ident.strong) and share >= (1.0 if len(ident.distinct) <= 2 else 0.6)
+    if ident.distinct and not ident.strong:
+        # a name made only of marketing words (Advanced Night Repair, Double Wear) names the product only WHOLE
+        enough_words = len(dist_hits) == len(ident.distinct)
+    enough_words = enough_words and len(tier_hits) == len(ident.tiers)
     # one generic word is never an anchor: a code, a number, a distinctive word or two words of the name in order
     anchored = bool(code_hits) or bool(strong_hits) or bool(num_hits) or phrase >= 2
     if ident.codes or ident.distinct or ident.numbers:
