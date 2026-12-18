@@ -341,12 +341,12 @@ def test_formats_are_never_reached_by_enlarging():
 def test_volume_30_vs_50_ml_and_unknown_volume():
     serum30 = pm.Identity({"brand": "Clarins", "name": "Double Serum 30 ml"})
     j = pm.judge(serum30, "Clarins Double Serum 50 ml")
-    assert j["level"] == "delimicno" and j["variant"]["status"] == "druga" and "druga zapremina" in j["reason"]
+    assert j["level"] == "pogresno" and j["variant"]["status"] == "druga" and "druga zapremina" in j["reason"]
     assert pm.judge(serum30, "Clarins Double Serum 30ml")["level"] == "tacno"
     j = pm.judge(serum30, "Clarins Double Serum")           # the volume is not named: not confirmed, not wrong
     assert j["level"] == "delimicno" and j["variant"]["status"] == "nije potvrđena"
     # the volume in its own field counts the same way as in the name
-    assert pm.judge(pm.Identity({"brand": "Clarins", "name": "Double Serum", "volume": "30 ml"}), "Double Serum 50 ml")["level"] == "delimicno"
+    assert pm.judge(pm.Identity({"brand": "Clarins", "name": "Double Serum", "volume": "30 ml"}), "Double Serum 50 ml")["level"] == "pogresno"   # proven other variant
     # a product whose volume Studio doesn't know: any volume of it is fine, nothing is claimed
     j = pm.judge(pm.Identity({"brand": "Clarins", "name": "Double Serum"}), "Clarins Double Serum 50 ml")
     assert j["level"] == "tacno" and j["variant"]["status"] == ""
@@ -358,7 +358,7 @@ def test_shade_in_its_own_field_and_missing_details():
     rouge = pm.Identity({"brand": "Dior", "name": "Rouge Dior", "shade": "999"})
     assert pm.judge(rouge, "Rouge Dior 999 Velvet")["level"] == "tacno"
     j = pm.judge(rouge, "Rouge Dior 720 Icone")
-    assert j["level"] == "delimicno" and j["variant"]["status"] == "druga"
+    assert j["level"] == "pogresno" and j["variant"]["status"] == "druga"
     assert pm.judge(rouge, "Rouge Dior")["variant"]["status"] == "nije potvrđena"
     # numbers in the FILE name (sizes) never contradict the shade of the name
     assert pm.judge(pm.Identity({"brand": "Dior", "name": "Rouge Dior 999"}), "Rouge Dior 999", file_text="rouge dior 1080 jpg")["level"] == "tacno"
@@ -462,3 +462,90 @@ def test_icons_and_repeated_addresses_never_fill_the_80_places(web):
     p = run(u, {"brand": "Samsung", "name": "Galaxy S25 Ultra", "url": u("samsung.test", "/rs/s25/"), "link_ok": True})
     assert names(p["candidates"])[0] == "galaxy-s25-ultra-titan.jpg"
     assert not any("/icons/" in s or "pixel.gif" in s for s in SEEN)
+
+
+# ------------------------------------------------------------------ final corrections (owner 2026-12-18, second review)
+def test_proven_other_variant_is_never_offered(web):
+    u = web
+    SITES["clarins.test"] = {
+        "/double-serum/": html_(b"""<html><head><title>Double Serum</title></head><body><ul>
+          <li class="product-tile"><img src="/m/ds-a.jpg"><h3>Clarins Double Serum 50 ml</h3></li>
+          <li class="product-tile"><img src="/m/ds-b.jpg"><h3>Clarins Double Serum 30 ml</h3></li>
+          <li class="product-tile"><img src="/m/ds-c.jpg"><h3>Clarins Double Serum</h3></li></ul></body></html>"""),
+        "/m/ds-a.jpg": (200, "image/jpeg", jpg(81, 1600, 1600)),
+        "/m/ds-b.jpg": (200, "image/jpeg", jpg(82, 1600, 1600)),
+        "/m/ds-c.jpg": (200, "image/jpeg", jpg(83, 1600, 1600)),
+    }
+    p = run(u, {"brand": "Clarins", "name": "Double Serum 30 ml", "url": u("clarins.test", "/double-serum/"), "link_ok": True})
+    got = {c["image_url"].rsplit("/", 1)[1]: c for c in p["candidates"]}
+    assert "ds-a.jpg" not in got and not any(s.endswith("/m/ds-a.jpg") for s in SEEN)   # 50 ml: not even downloaded
+    assert any("dokazano druga varijanta" in r["reason"] and r["image_url"].endswith("ds-a.jpg") for r in p["rejected"])
+    assert got["ds-b.jpg"]["match"] == "tacno"
+    # volume not named: kept for the visual check, never shown as exact
+    assert got["ds-c.jpg"]["match"] == "delimicno" and got["ds-c.jpg"]["variant"] == "nije potvrđena"
+
+
+def test_ai_saying_tacan_never_overrides_a_proven_other_variant(monkeypatch):
+    """Even if the visual check wrongly answers identity=tacan, a candidate the text proves to be another variant is
+    not used, for the featured photo nor for a photo in the text."""
+    from types import SimpleNamespace
+    from app.agents import handlers as h
+    from app.services import product_sources as ps
+    wrong = {"level": "pogresno", "reason": "dokazano druga varijanta: druga zapremina (50ml umesto 30ml)",
+             "variant": {"status": "druga", "note": "druga zapremina"}}
+    other = {"level": "delimicno", "reason": "x", "variant": {"status": "druga", "note": "drugi GTIN"}}
+    good = {"level": "tacno", "reason": "ok", "variant": {"status": "potvrđena", "note": ""}}
+    by_id = {f"p{n}": {"id": f"p{n}", "kind": "image", "preview": b"x", "publisher": "Clarins", "alt": "", "page_title": "", "match": m}
+             for n, m in (("f1", wrong), ("11", other), ("12", good))}
+    assert ps.proven_other(by_id["pf1"]) and ps.proven_other(by_id["p11"]) and not ps.proven_other(by_id["p12"])
+    slots = [{"slot": "featured", "source": "product", "product_text": True, "where": "naslovna", "want": "Double Serum"},
+             {"slot": "1", "source": "product", "where": "u tekstu", "want": "Double Serum"},
+             {"slot": "2", "source": "product", "where": "u tekstu", "want": "Double Serum"}]
+    per_slot = {"featured": ["pf1"], "1": ["p11"], "2": ["p12"]}
+    picks = [{"slot": "featured", "candidate_id": "pf1", "identity": "tacan"},
+             {"slot": "1", "candidate_id": "p11", "identity": "tacan"},
+             {"slot": "2", "candidate_id": "p12", "identity": "tacan"}]
+    monkeypatch.setattr(h, "run_agent", lambda *a, **k: SimpleNamespace(output={"picks": picks}))
+    out = h._pick(slots, by_id, per_slot, {"headline": "H", "category": "Lepota"}, trigger="test", user_id=None,
+                  execution_id=None, problems=[])
+    assert out == {"2": "p12"}
+    assert "dokazuje drugu varijantu" in slots[0]["why"] and "dokazuje drugu varijantu" in slots[1]["why"]
+
+
+def test_identifiers_only_declared_and_of_the_same_kind():
+    ident = pm.Identity({"brand": "Clarins", "name": "Double Serum", "ean": "3666057000001", "sku": "80018814"})
+    assert ident.ids == {"ean": "03666057000001", "sku": "80018814"}
+    # a number in the description is not an EAN: nothing is confirmed or contradicted by it
+    j = pm.judge(ident, "Clarins Double Serum 3666057999999")
+    assert j["level"] == "tacno" and "isti identifikator" not in j["reason"] and "identifikator proizvoda nije potvrđen" in j["reason"]
+    # declared GTIN-13 equal to the EAN (same kind): confirmed
+    assert "isti identifikator" in pm.judge(ident, "Clarins Double Serum", ids={"gtin13": "3666057000001"})["reason"]
+    # declared GTIN of another value: proven other variant
+    assert pm.judge(ident, "Clarins Double Serum", ids={"gtin13": "3666057999999"})["level"] == "pogresno"
+    # an MPN is never compared with a SKU or an EAN; an invalid EAN is ignored
+    j = pm.judge(ident, "Clarins Double Serum", ids={"mpn": "80018814", "gtin": "12345"})
+    assert j["level"] == "tacno" and "isti identifikator" not in j["reason"]
+    # identifiers are read from the page's structured data and the element's data-* attributes, by kind
+    page = page_images.read("""<html><head><script type="application/ld+json">{"@type":"Product","name":"Double Serum",
+        "gtin13":"3666057000001","sku":"80018814","image":"/m/a.jpg"}</script></head>
+        <body><img src="/m/b.jpg" data-ean="3666057000002" data-seo-id="99887766"></body></html>""", "https://c.test/p")
+    by = {x["url"].rsplit("/", 1)[1]: x for x in page["images"]}
+    assert by["a.jpg"]["ld_product"]["ids"] == {"gtin13": "3666057000001", "sku": "80018814"}
+    assert by["b.jpg"]["ids"] == {"ean": "3666057000002"}
+
+
+@pytest.mark.parametrize("url", [
+    "https://c.test/dw/image/a.jpg?sw=400&Signature=abc",
+    "https://c.test/is/image/a?wid=400&X-Amz-Credential=x&X-Amz-Signature=y",
+    "https://res.test/demo/image/upload/s--AbCd1234--/w_400/a.jpg",
+    "https://akamai.test/is/image/hmac=0a1b2c/a?wid=400",
+    "https://akamai.test/is/image/a~hmac=0a1b2c?wid=400",
+    "https://brand.imgix.net/a.jpg?w=400&s=0a1b2c3d",
+    "https://blob.test/dw/image/a.jpg?sw=400&sv=2020&sig=xyz&se=2027",
+])
+def test_signed_addresses_are_never_rewritten_and_always_masked(url):
+    assert photo_checks.signed(url) and photo_checks.larger_variant(url) is None
+    masked = photo_checks.safe_url(url)
+    for secret in ("abc", "AbCd1234", "0a1b2c", "xyz", "=y"):
+        assert secret not in masked.replace("hmac=…", "")
+    assert photo_checks.scrub_text(f"vidi {url} ovde").startswith("vidi ") and "…" in photo_checks.scrub_text(url)

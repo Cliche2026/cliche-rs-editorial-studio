@@ -52,6 +52,7 @@ LARGE_ATTRS = ("data-zoom-image", "data-zoom", "data-zoom-src", "data-large", "d
 SRC_ATTRS = ("data-src", "data-lazy-src", "data-lazy", "data-image", "data-img", "data-img-src", "data-image-src",
              "data-url", "data-bg", "data-background", "data-background-image", "data-original-src", "data-mobile-src",
              "data-src-mobile", "data-poster", "src")
+ID_ATTRS = ("data-sku", "data-ean", "data-gtin", "data-gtin13", "data-mpn")   # declared identifiers on the element
 SRCSET_ATTRS = ("srcset", "data-srcset", "data-lazy-srcset", "data-src-set")
 CARD_TAGS = {"li", "article", "figure", "section"}
 CARD_CLASS = re.compile(r"card|product|tile|item|teaser|grid-cell|model|swatch|variant", re.I)
@@ -131,6 +132,7 @@ class _Reader(HTMLParser):
                "title": (a.get("title") or "")[:200], "width": width, "larger": [self._abs(x) for x in (larger or []) if x],
                "noscript": self._noscript > 0, "placeholder_of": placeholder_of, "card": "", "card_id": id(card) if card else 0,
                "attrs": " ".join(str(v) for k, v in a.items() if k.startswith("data-") and len(str(v)) < 60)[:200]}
+        rec["ids"] = {k.removeprefix("data-"): str(a[k]).strip()[:40] for k in ID_ATTRS if str(a.get(k, "")).strip()}
         small = 0 < width <= 128 or str(a.get("height", "")).isdigit() and 0 < int(a["height"]) <= 128
         rec["icon"] = bool(ICON.search(urlsplit(url).path)) and (small or not rec["alt"])
         if card is not None:
@@ -304,6 +306,9 @@ def _walk(n, out: dict, depth: int = 0) -> None:
         out["products"].append({
             "name": str(n.get("name") or "")[:200],
             "brand": str(brand.get("name") if isinstance(brand, dict) else brand or "")[:80],
+            # identifiers by their own kind (PR 33 review): only these are compared with the product's SKU/EAN/GTIN/MPN
+            "ids": {k: str(n.get(k)).strip()[:40] for k in ("sku", "gtin", "gtin8", "gtin12", "gtin13", "gtin14", "mpn")
+                    if isinstance(n.get(k), (str, int)) and str(n.get(k)).strip()},
             "codes": " ".join(str(n.get(k)) for k in ("sku", "gtin", "gtin8", "gtin12", "gtin13", "gtin14", "mpn", "productID", "model")
                               if isinstance(n.get(k), (str, int)))[:200],
             "variant": " ".join(str(n.get(k)) for k in ("color", "size", "pattern", "material", "vehicleConfiguration")
@@ -401,6 +406,7 @@ def read(html: str, final_url: str) -> dict:
         for k in ("alt", "title", "card", "attrs"):
             if rec.get(k) and not old.get(k):
                 old[k] = rec[k]
+        old["ids"] = {**(rec.get("ids") or {}), **(old.get("ids") or {})}
         old["width"] = max(old.get("width") or 0, rec.get("width") or 0)
         old["larger"] = list(dict.fromkeys((old.get("larger") or []) + [x for x in rec.get("larger") or [] if x != u]))
         if rec.get("ld_product"):

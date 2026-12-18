@@ -160,8 +160,7 @@ class Identity:
                          and w not in self.codes and not NUMBER.match(w) and (len(w) >= 2) and not w.isdigit()]
         self.variant_words = [w for w in words(variant) if w not in GENERIC]
         self.variant_label = variant
-        self.ids = {re.sub(r"\D", "", str(product.get(k))) if k != "sku" and k != "mpn" else fold(str(product.get(k))).replace(" ", "")
-                    for k in ID_KEYS if product.get(k)} - {""}
+        self.ids = {k: v for k in ID_KEYS if (v := norm_id(k, product.get(k)))}
 
     @property
     def empty(self) -> bool:
@@ -169,6 +168,22 @@ class Identity:
 
     def label(self) -> str:
         return f"{self.brand} {' '.join(self.all_words)}".strip()
+
+
+def norm_id(kind: str, value) -> str:
+    """An identifier in a comparable form: EAN and every GTIN as 14 digits (EAN-13 = GTIN-13), SKU and MPN as written
+    without spaces or case. "" when it isn't a valid value of that kind."""
+    if value is None or isinstance(value, bool):
+        return ""
+    v = str(value).strip()
+    if kind in ("ean", "gtin", "gtin8", "gtin12", "gtin13", "gtin14"):
+        d = re.sub(r"[\s-]", "", v)
+        return d.zfill(14) if d.isdigit() and len(d) in (8, 12, 13, 14) else ""
+    return re.sub(r"\s+", "", v).lower()[:40] if kind in ("sku", "mpn") else ""
+
+
+def id_kind(kind: str) -> str:
+    return "gtin" if kind in ("ean", "gtin", "gtin8", "gtin12", "gtin13", "gtin14") else kind
 
 
 def volumes_in(text: str) -> set[str]:
@@ -264,21 +279,28 @@ def compare(ident: Identity, text: str, file_text: str = "") -> tuple[str, list[
     return "nepoznato", hits, []
 
 
-def variant_check(ident: Identity, text: str, file_text: str = "") -> dict:
+def variant_check(ident: Identity, text: str, file_text: str = "", ids: dict | None = None) -> dict:
     """Is the exact variant the text asks for named? {"status": "", "potvrđena", "druga" or "nije potvrđena", "note"}.
     "" = the product names no variant. A missing detail is "nije potvrđena", never proof of a match and never
     "wrong"; a reliably named different volume, colour or identifier is "druga" (another variant of the product)."""
     hay = f"{text} {file_text}"
     ws = set(_split_codes(words(hay)))
-    their_ids = set(re.findall(r"(?<!\d)\d{8,14}(?!\d)", fold(text))) | {w for w in words(text) if len(w) >= 5 and any(c.isdigit() for c in w)}
     checks, notes = [], []
-    if ident.ids:
-        if ident.ids & their_ids:
+    mine = theirs = set()
+    if ident.ids and ids:
+        # only DECLARED identifiers (structured data, data-sku/ean/gtin/mpn) and only of the same kind: a number in a
+        # description, a SEO id or a file name is never read as an EAN
+        mine = {(id_kind(k), v) for k, v in ident.ids.items()}
+        theirs = {(id_kind(k), n) for k, v in ids.items() if (n := norm_id(k, v))}
+        same_kind = {k for k, _ in mine} & {k for k, _ in theirs}
+        if mine & theirs:
             checks.append("potvrđena")
-            notes.append("isti identifikator proizvoda (SKU/EAN/GTIN)")
-        elif {x for x in their_ids if x.isdigit() and 8 <= len(x) <= 14} and any(x.isdigit() and 8 <= len(x) <= 14 for x in ident.ids):
+            notes.append("isti identifikator proizvoda (" + ", ".join(sorted({k.upper() for k, _ in mine & theirs})) + ")")
+        elif same_kind:
             checks.append("druga")
-            notes.append("drugi EAN/GTIN (druga varijanta ili pakovanje)")
+            notes.append("drugi " + "/".join(sorted(k.upper() for k in same_kind)) + " (druga varijanta ili pakovanje)")
+    if ident.ids and not (ids and mine & theirs):
+        notes.append("identifikator proizvoda nije potvrđen")
     if ident.volume:
         theirs = volumes_in(hay)
         if ident.volume & theirs:
@@ -320,7 +342,8 @@ def variant_check(ident: Identity, text: str, file_text: str = "") -> dict:
     return {"status": status, "note": "; ".join(notes)}
 
 
-def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_page: bool = False, file_text: str = "") -> dict:
+def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_page: bool = False, file_text: str = "",
+          ids: dict | None = None) -> dict:
     """The level of one photo, looking at its own words first (alt, title; file_text = its file name), then its
     product card (or the structured data of the product it belongs to), then, on a product's own page only, the
     page's title and address. On a category, collection or campaign page the page's title says nothing about one
@@ -339,10 +362,14 @@ def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_
     if not w_both and LEVEL_RANK[lv_both] > LEVEL_RANK[best[0]]:
         best = (lv_both, "fotografija i kartica", h_both)
     if best[0] in ("tacno", "delimicno"):
-        var = variant_check(ident, own + " " + card, file_text)
+        var = variant_check(ident, own + " " + card, file_text, ids)
         level = best[0]
         reason = f"{LEVEL_LABEL[best[0]]} ({best[1]}: {', '.join(sorted(set(best[2])))[:80]})"
-        if level == "tacno" and var["status"] in ("druga", "nije potvrđena"):
+        if var["status"] == "druga":
+            # PROVEN another variant (volume, shade, colour, size, identifier): never offered for this product's photo
+            return {"level": "pogresno", "scope": best[1], "hits": sorted(set(best[2])), "wrong": [var["note"]], "variant": var,
+                    "reason": f"dokazano druga varijanta: {var['note']}"}
+        if level == "tacno" and var["status"] == "nije potvrđena":
             level = "delimicno"
             reason = f"{LEVEL_LABEL['delimicno']}: proizvod je imenovan, ali {var['note']} ({best[1]})"
         elif var["note"]:
@@ -354,7 +381,10 @@ def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_
             return {"level": "pogresno", "scope": "stranica", "hits": h_p, "wrong": w_p,
                     "reason": "stranica proizvoda je o drugom proizvodu: " + "; ".join(w_p), "variant": {"status": "", "note": ""}}
         if lv_p == "tacno":
-            var = variant_check(ident, page)
+            var = variant_check(ident, page, "", ids)
+            if var["status"] == "druga":
+                return {"level": "pogresno", "scope": "stranica", "hits": h_p, "wrong": [var["note"]], "variant": var,
+                        "reason": f"stranica je o drugoj varijanti: {var['note']}"}
             return {"level": "delimicno", "scope": "stranica", "hits": h_p, "wrong": [], "variant": var,
                     "reason": "na stranici ovog proizvoda; sama fotografija ga ne imenuje" + (f"; {var['note']}" if var["note"] else "")}
     return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": LEVEL_LABEL["nepoznato"], "variant": {"status": "", "note": ""}}

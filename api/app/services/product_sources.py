@@ -480,6 +480,19 @@ def _variant(c: dict) -> str:
     return pm.variant_key(" ".join([c.get("alt") or "", c.get("img_title") or "", card_text(c)]))
 
 
+def _declared_ids(im: dict) -> dict:
+    """Identifiers the page DECLARES for this photo: its element's data-sku/ean/gtin/mpn and the structured data of the
+    product it belongs to (never a number read from a description)."""
+    return {**(im.get("ids") or {}), **((im.get("ld_product") or {}).get("ids") or {})}
+
+
+def proven_other(c: dict) -> bool:
+    """The text around the photo proves it shows ANOTHER product or another variant of it (volume, shade, colour,
+    size, concentration, identifier). Such a photo is never offered for this product, whatever a later look says."""
+    m = c.get("match") or {}
+    return m.get("level") == "pogresno" or (m.get("variant") or {}).get("status") == "druga"
+
+
 HOW_BONUS = {"ld+json Product": 20, "og:image": 6, "data atribut (veća verzija)": 6, "srcset": 5, "data atribut": 5,
              "picture/source": 5, "noscript": 3, "ld+json": 3}
 
@@ -519,7 +532,7 @@ def rank_page(page: dict, final: str, ident: pm.Identity, media: set[str], tried
              "image_host": _host(u), "source_host": host, "page_kind": page.get("kind") or "", "position": i + 1}
         c["match"] = pm.judge(ident, " ".join([c["alt"], c["img_title"]]), card_text(c),
                               (page.get("title") or "") + " " + urlsplit(final).path, product_page=product_page,
-                              file_text=_file_words(u))
+                              file_text=_file_words(u), ids=_declared_ids(im))
         if im.get("ld_conflict"):
             # the page's structured data ties this photo to different products: never a sure match
             names = ", ".join(dict.fromkeys(im["ld_conflict"]))[:120]

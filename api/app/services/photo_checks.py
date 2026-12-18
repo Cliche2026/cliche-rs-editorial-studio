@@ -26,7 +26,13 @@ FORMATS = [
     ("video", "budući video (9:16)", 1080, 1920),
 ]
 TARGET_WIDTH = 1600          # what a larger version is asked for
-SIGNED = re.compile(r"^(?:sig|signature|token|expires|policy|hmac|key-pair-id|x-amz-.*|x-goog-.*|auth|hash|s|st|e|exp)$", re.I)
+# ONE rule for secret parts of an address (PR 33 review): an address that has any of them is never rewritten
+# (signed()), and they are masked before an address is shown or stored (safe_url()). Query keys (case ignored):
+SECRET_PARAM = re.compile(r"^(?:sig|signature|token|access_token|id_token|auth|authorization|key|apikey|api_key|policy|hmac|"
+                          r"hash|key-pair-id|expires|exp|st|e|s|x-amz-.*|x-goog-.*|x-ms-.*|se|sp|sv|sr|session|sid|jwt|"
+                          r"verify|validfrom|validto)$", re.I)
+# ...and signatures written in the PATH: Cloudinary "/s--AbCd1234--/", Akamai "/hmac=..." or "~hmac=...", token segments
+SECRET_PATH = re.compile(r"/s--[A-Za-z0-9_-]{6,}--(?=/)|[/~](?:hmac|token|sig|signature|exp|acl)=[^/~?#]+", re.I)
 LOGO_WORD = re.compile(r"(?:^|[^a-z])(?:logo|logotip|logotype|brandmark|wordmark|favicon|emblem)(?:[^a-z]|$)", re.I)
 
 
@@ -124,9 +130,9 @@ def suitability(w: int, h: int) -> dict[str, dict]:
 def signed(url: str) -> bool:
     """An address with a signature, a token or an expiry: never rewritten."""
     p = urlsplit(url)
-    if any(SIGNED.match(k) for k, _ in parse_qsl(p.query, keep_blank_values=True)):
+    if any(SECRET_PARAM.match(k) for k, _ in parse_qsl(p.query, keep_blank_values=True)):
         return True
-    return bool(re.search(r"/s--[A-Za-z0-9_-]{6,}--/", p.path))   # Cloudinary signed delivery
+    return bool(SECRET_PATH.search(p.path))
 
 
 def _scaled(v: str, factor: float) -> str:
@@ -197,32 +203,17 @@ def larger_variant(url: str, have_w: int = 0) -> str | None:
     return None
 
 
-SECRET_PARAM = re.compile(r"^(?:sig|signature|token|access_token|auth|key|apikey|api_key|policy|hmac|hash|key-pair-id|"
-                          r"expires|x-amz-.*|x-goog-.*|session|sid|jwt)$", re.I)
-
-
 def safe_url(url: str) -> str:
-    """An address fit for records, reports and logs: query parameters that carry signatures, tokens or keys are
-    replaced by "…" (the address keeps working only inside the run that read it)."""
+    """An address fit for records, reports and logs: the same secret parts signed() looks for (SECRET_PARAM query keys,
+    SECRET_PATH segments) are replaced by "…". The full address is used only inside the run that read it."""
     try:
         p = urlsplit(url or "")
-        if not p.query:
-            return url or ""
-        parts = [(part.split("=", 1)[0] + "=…") if SECRET_PARAM.match(part.split("=", 1)[0]) else part
-                 for part in p.query.split("&")]
-        return urlunsplit((p.scheme, p.netloc, p.path, "&".join(parts), ""))
     except ValueError:
         return ""
-
-
-def size_in_address(url: str) -> int:
-    """A width the address itself asks for (sw=400, wid=400, _400x, w_400), or 0."""
-    p = urlsplit(url)
-    for k, v in parse_qsl(p.query):
-        if k.lower() in ("sw", "wid", "width", "w", "imwidth") and v.isdigit():
-            return int(v)
-    m = re.search(r"_(\d{2,4})x(?:\d{2,4})?(?=(?:@2x)?\.(?:jpe?g|png|webp)$)", p.path, re.I) or re.search(r"/w_(\d{2,4})[,/]", p.path)
-    return int(m.group(1)) if m else 0
+    path = SECRET_PATH.sub(lambda m: m.group(0).split("=", 1)[0] + "=…" if "=" in m.group(0) else "/s--…--", p.path)
+    parts = [(part.split("=", 1)[0] + "=…") if SECRET_PARAM.match(part.split("=", 1)[0]) else part
+             for part in p.query.split("&")] if p.query else []
+    return urlunsplit((p.scheme, p.netloc, path, "&".join(parts), ""))
 
 
 URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>()]+")

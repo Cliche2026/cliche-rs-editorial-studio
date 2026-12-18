@@ -830,6 +830,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             ids = [c["id"] for c in brand if c["kind"] == "image"]
         if s["source"] == "product":   # that product's own pages: Milica's link, then official fallbacks (owner 17.12.)
             found, attempts, bad = product_sources.search(s.get("product") or {}, v, media, net, product_sources.production_prepare)
+            found = [c for c in found if not product_sources.proven_other(c)]   # never offered (already left out by the search)
             s["attempts"] = attempts
             failed = [f"{a['role']}: {a.get('result', '')}" for a in attempts if a.get("ok") is False]
             problems += [f"{s.get('want', '')} — {x}"[:200] for x in failed[:3]]
@@ -868,7 +869,8 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
     for s in slots:   # a product text: its featured photo may only be a photo of its products or of the brand
         if s.get("product_text") and s["slot"] == "featured":
             # PR 33: only photos that fill the featured size (seed web_featured) by cropping, never enlarged
-            fits = [i for i in by_id if i.startswith("p") and (by_id[i].get("formats") or {}).get("featured", {}).get("ok", True)]
+            fits = [i for i in by_id if i.startswith("p") and (by_id[i].get("formats") or {}).get("featured", {}).get("ok", True)
+                    and not product_sources.proven_other(by_id[i])]
             per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + fits))
     for s in slots:
         if s["source"] == "product" and per_slot[s["slot"]] and not any(by_id[i].get("preview") for i in per_slot[s["slot"]]):
@@ -931,6 +933,11 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
         ids, p = per_slot[s["slot"]], picks.get(s["slot"]) or {}
         choice = p.get("candidate_id") or "none"   # a slot the Designer did not answer stays empty
         strict = s["source"] == "product" or s.get("product_text")
+        if strict and choice in ids and product_sources.proven_other(by_id[choice]):
+            # PR 33 review: proof in the page's text (another variant or product) outranks the look at the preview
+            s["why"] = "tekst stranice dokazuje drugu varijantu ili drugi proizvod: " + \
+                       ((by_id[choice].get("match") or {}).get("reason") or "")[:120]
+            continue
         if strict and choice in ids and p.get("identity") != "tacan":
             s["why"] = "dizajnerka nije sigurna da je na fotografiji baš taj proizvod" + \
                        (" (drugi model ili varijanta)" if p.get("identity") == "slican" else "")
