@@ -486,10 +486,11 @@ def license_for(c: dict) -> str:
                 f"Potpis fotografa se objavljuje uz sliku.")
     from .product_sources import KIND_LABEL   # lazy: product_sources imports this module
     where = KIND_LABEL.get(c.get("source_kind") or "", "stranica brenda ili mesta")
+    from .photo_checks import safe_url   # lazy: photo_checks imports this module
     found = ""
     if c.get("image_host") and c.get("found_via"):   # PR 33: the page is the source; the photo server is only where the file is
         found = f" Fajl fotografije: {c['image_host']} (pronađen na stranici kao: {c['found_via']})."
-    return (f"Tuđa fotografija — izvor: {where}, {c.get('page_url')}.{found} Fotografija je pronađena na navedenom izvoru. Vlasnik autorskih prava "
+    return (f"Tuđa fotografija — izvor: {where}, {safe_url(c.get('page_url') or '')}.{found} Fotografija je pronađena na navedenom izvoru. Vlasnik autorskih prava "
             f"i dozvola za ponovno objavljivanje nisu automatski potvrđeni. Potrebno je proveriti uslove korišćenja. "
             f"Navođenje izvora nije zamena za dozvolu.")
 

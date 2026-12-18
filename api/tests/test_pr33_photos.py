@@ -112,7 +112,8 @@ def test_reader_finds_lazy_srcset_picture_noscript_css_and_script_photos():
     assert by["g.jpg"]["how"] == "CSS pozadina" or by["g.jpg"]["how"] == "data atribut"
     assert "h.jpg" in by and "hero-bg.jpg" in by and "i.jpg" in by
     assert by["serum-x.jpg"]["how"] == "ld+json Product" and by["serum-x.jpg"]["ld_product"]["codes"] == "80018814"
-    assert by["lazyload-product.png"]["how"] == "privremena slika"
+    # PR 33 review: a file NAMED lazyload is only a presumed placeholder (kept, judged, downloaded only with evidence)
+    assert by["lazyload-product.png"]["how"] == "pretpostavljena privremena slika"
     assert not page_images.parse_srcset("") and page_images.parse_srcset("/a.jpg 2x, /b.jpg")[0] == ("/a.jpg", 2000.0)
 
 
@@ -307,15 +308,26 @@ def test_a_refusing_beauty_site_is_reported_once(web):
 
 # ------------------------------------------------------------------ larger versions, never of a signed address
 def test_larger_variant_rules():
+    """Only recognised image services, only their own size parameters, never a signed or unknown address."""
     lv = photo_checks.larger_variant
-    assert lv("https://c.test/i/80018814.jpg?sw=400&sh=400") == "https://c.test/i/80018814.jpg?sw=1600&sh=1600"
+    assert lv("https://c.test/dw/image/v2/80018814.jpg?sw=400&sh=400") == "https://c.test/dw/image/v2/80018814.jpg?sw=1600&sh=1600"
     assert lv("https://s7.test/is/image/x?wid=500&hei=250") == "https://s7.test/is/image/x?wid=1600&hei=800"
-    assert lv("https://shop.test/files/kaput_400x.jpg") == "https://shop.test/files/kaput_1600x.jpg"
+    assert lv("https://shop.test/cdn/shop/files/kaput_400x.jpg") == "https://shop.test/cdn/shop/files/kaput_1600x.jpg"
     assert lv("https://res.test/demo/image/upload/w_400,h_300,c_fill/a.jpg") == "https://res.test/demo/image/upload/w_1600,h_1200,c_fill/a.jpg"
-    assert lv("https://c.test/i/a.jpg?sw=400&sig=abc123") is None                 # signed: never touched
-    assert lv("https://b.s3.test/a.jpg?w=400&X-Amz-Signature=ff&X-Amz-Expires=60") is None
+    assert lv("https://brand.imgix.net/a.jpg?w=400&h=200") == "https://brand.imgix.net/a.jpg?w=1600&h=800"
+    # an unknown host: its w/width/sw may mean anything, so it is never rewritten
+    assert lv("https://brand.test/img/a.jpg?w=400") is None and lv("https://brand.test/img/a.jpg?sw=400&sh=400") is None
+    assert lv("https://brand.test/img/a.jpg?width=400&height=300") is None
+    assert lv("https://c.test/dw/image/a.jpg?sw=400&sig=abc123") is None                 # signed: never touched
+    assert lv("https://b.s3.test/is/image/a?wid=400&X-Amz-Signature=ff&X-Amz-Expires=60") is None
     assert lv("https://res.test/demo/image/upload/s--AbCdEf12--/w_400/a.jpg") is None
-    assert lv("https://c.test/i/a.jpg?sw=2000") is None and lv("https://c.test/plain.jpg") is None
+    assert lv("https://c.test/dw/image/a.jpg?sw=2000") is None and lv("https://c.test/plain.jpg") is None
+
+
+def test_secret_parameters_never_reach_records():
+    su = photo_checks.safe_url
+    assert su("https://cdn.test/a.jpg?w=800&token=SECRET&X-Amz-Signature=abc") == "https://cdn.test/a.jpg?w=800&token=…&X-Amz-Signature=…"
+    assert su("https://cdn.test/a.jpg") == "https://cdn.test/a.jpg"
 
 
 def test_formats_are_never_reached_by_enlarging():
@@ -323,3 +335,130 @@ def test_formats_are_never_reached_by_enlarging():
     assert f["inline"]["ok"] and f["collage"]["ok"] and not f["featured"]["ok"] and not f["ig_carousel"]["ok"] and not f["story"]["ok"]
     f = photo_checks.suitability(2160, 3840)
     assert all(x["ok"] for x in f.values())
+
+
+# ------------------------------------------------------------------ review fixes (owner 2026-12-18)
+def test_volume_30_vs_50_ml_and_unknown_volume():
+    serum30 = pm.Identity({"brand": "Clarins", "name": "Double Serum 30 ml"})
+    j = pm.judge(serum30, "Clarins Double Serum 50 ml")
+    assert j["level"] == "delimicno" and j["variant"]["status"] == "druga" and "druga zapremina" in j["reason"]
+    assert pm.judge(serum30, "Clarins Double Serum 30ml")["level"] == "tacno"
+    j = pm.judge(serum30, "Clarins Double Serum")           # the volume is not named: not confirmed, not wrong
+    assert j["level"] == "delimicno" and j["variant"]["status"] == "nije potvrđena"
+    # the volume in its own field counts the same way as in the name
+    assert pm.judge(pm.Identity({"brand": "Clarins", "name": "Double Serum", "volume": "30 ml"}), "Double Serum 50 ml")["level"] == "delimicno"
+    # a product whose volume Studio doesn't know: any volume of it is fine, nothing is claimed
+    j = pm.judge(pm.Identity({"brand": "Clarins", "name": "Double Serum"}), "Clarins Double Serum 50 ml")
+    assert j["level"] == "tacno" and j["variant"]["status"] == ""
+    # sizes of the photo are never a volume or a code
+    assert pm.judge(serum30, "Double Serum 30 ml", file_text="double serum 1600x1600 800w jpg")["level"] == "tacno"
+
+
+def test_shade_in_its_own_field_and_missing_details():
+    rouge = pm.Identity({"brand": "Dior", "name": "Rouge Dior", "shade": "999"})
+    assert pm.judge(rouge, "Rouge Dior 999 Velvet")["level"] == "tacno"
+    j = pm.judge(rouge, "Rouge Dior 720 Icone")
+    assert j["level"] == "delimicno" and j["variant"]["status"] == "druga"
+    assert pm.judge(rouge, "Rouge Dior")["variant"]["status"] == "nije potvrđena"
+    # numbers in the FILE name (sizes) never contradict the shade of the name
+    assert pm.judge(pm.Identity({"brand": "Dior", "name": "Rouge Dior 999"}), "Rouge Dior 999", file_text="rouge dior 1080 jpg")["level"] == "tacno"
+    coat = pm.Identity({"brand": "Zara", "name": "vuneni kaput", "color": "kamel"})
+    assert pm.judge(coat, "Zara vuneni kaput crni")["variant"]["status"] == "druga"
+    night = pm.Identity({"brand": "Clarins", "name": "Multi-Active noćna krema"})
+    assert pm.judge(night, "Multi-Active krema")["level"] == "delimicno"          # night not confirmed
+    assert pm.judge(night, "Multi-Active Day Cream")["level"] == "pogresno"       # explicitly the day cream
+    edp = pm.Identity({"brand": "Dior", "name": "Sauvage Eau de Parfum"})
+    assert pm.judge(edp, "Dior Sauvage")["level"] != "tacno"                      # concentration not given
+
+
+def test_production_passes_the_same_product_fields_as_the_photo_test():
+    from app.agents import handlers as h
+    p = {"brand": "Clarins", "name": "Double Serum", "url": "https://clarins.test/p", "link_ok": True, "volume": "30 ml",
+         "shade": "", "ean": "3666057000000", "note_by_writer": "x"}
+    v = {"body_md": "Clarins Double Serum je …", "extra": {"products": [p]}}
+    slot = h._product_slots(v, [])[0]
+    assert slot["product"] == pm.product_fields(p) == {"brand": "Clarins", "name": "Double Serum", "url": "https://clarins.test/p",
+                                                       "link_ok": True, "volume": "30 ml", "ean": "3666057000000"}
+
+
+def test_real_packshot_named_transparent_is_kept(web):
+    u = web
+    SITES["lancome.test"] = {
+        "/idole/": html_(b"""<html><head><title>Idole</title></head><body>
+          <img src="/m/idole-parfum-transparent.png"><img src="/m/mascara-transparent.png" alt="Lash Idole mascara">
+          </body></html>"""),
+        "/m/idole-parfum-transparent.png": (200, "image/png", bottle((220, 170, 160))),
+        "/m/mascara-transparent.png": (200, "image/png", bottle((20, 20, 20))),
+    }
+    p = run(u, {"brand": "Lancôme", "name": "Idôle parfum", "url": u("lancome.test", "/idole/"), "link_ok": True})
+    assert names(p["candidates"])[0] == "idole-parfum-transparent.png"
+    assert not any("idole-parfum-transparent" in r.get("image_url", "") for r in p["rejected"])
+    p = run(u, {"brand": "Lancôme", "name": "Lash Idôle mascara", "url": u("lancome.test", "/idole/"), "link_ok": True})
+    assert "mascara-transparent.png" in names(p["candidates"])
+
+
+def test_same_photo_in_og_ld_and_img_is_one_record_with_all_metadata():
+    html = """<html><head><meta property="og:image" content="/m/serum.jpg">
+      <script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+        {"@type":"Product","name":"Double Serum","sku":"80018814","image":"/m/serum.jpg"},
+        {"@type":"WebPage","name":"Double Serum"}]}</script></head>
+      <body><img src="/m/serum.jpg#zoom" alt="Clarins Double Serum 30 ml"><img src="/m/serum.jpg"></body></html>"""
+    page = page_images.read(html, "https://clarins.test/p/double-serum")
+    assert len(page["products"]) == 1                       # @graph walked once
+    recs = [x for x in page["images"] if x["url"].endswith("/m/serum.jpg")]
+    assert len(recs) == 1
+    r = recs[0]
+    assert r["how"] == "og:image" and set(r["how_all"]) == {"og:image", "ld+json Product", "img"}
+    assert r["alt"] == "Clarins Double Serum 30 ml" and r["ld_product"]["codes"] == "80018814"
+    # one photo tied to two different products by the page: never a sure match
+    html2 = """<html><head><script type="application/ld+json">[{"@type":"Product","name":"Double Serum","image":"/m/x.jpg"},
+      {"@type":"Product","name":"Super Restorative Night Cream","image":"/m/x.jpg"}]</script></head></html>"""
+    assert page_images.read(html2, "https://clarins.test/c")["images"][0]["ld_conflict"]
+
+
+def test_missing_largest_version_falls_back_to_another_listed_one(web):
+    u = web
+    SITES["zara.test"].update({
+        "/rs/kaput-w": html_(b"""<html><head><title>Zara kaput W</title></head><body>
+          <img src="/m/kaput-w-1200.jpg" data-zoom-image="/m/kaput-w-zoom.jpg" alt="Zara kaput W"></body></html>"""),
+        "/m/kaput-w-zoom.jpg": (404, "text/html", b""),
+        "/m/kaput-w-1200.jpg": (200, "image/jpeg", jpg(61, 1200, 1600)),
+    })
+    p = run(u, {"brand": "Zara", "name": "kaput W", "url": u("zara.test", "/rs/kaput-w"), "link_ok": True})
+    c = p["candidates"][0]
+    assert c["image_url"].endswith("/m/kaput-w-1200.jpg") and "druga verzija" in c["listed_fallback"]
+    assert sum(1 for s in SEEN if s.endswith("/m/kaput-w-zoom.jpg")) == 1     # the missing one is not asked again
+
+
+def test_photo_redirected_to_another_domain(web):
+    u = web
+    SITES["cdnfoto.test"] = {"/x/glc.jpg": (200, "image/jpeg", jpg(71, 1920, 1080))}
+    SITES["vogue.com"] = {"/agency/glc.jpg": (200, "image/jpeg", jpg(72, 1920, 1080))}
+    SITES["mercedes-benz.test"].update({
+        "/rs/glc-r": html_(b"""<html><head><title>GLC 220 d 4MATIC</title></head><body>
+          <img src="/m/glc-220d-front.jpg?token=SECRET1" alt="GLC 220 d 4MATIC">
+          <img src="/m/glc-220d-agencija.jpg" alt="GLC 220 d 4MATIC agencija"></body></html>"""),
+        "/m/glc-220d-front.jpg?token=SECRET1": (302, "text/html", u("cdnfoto.test", "/x/glc.jpg").encode()),
+        "/m/glc-220d-agencija.jpg": (302, "text/html", u("vogue.com", "/agency/glc.jpg").encode()),
+    })
+    p = run(u, {"brand": "Mercedes-Benz", "name": "GLC 220 d 4MATIC", "url": u("mercedes-benz.test", "/rs/glc-r"), "link_ok": True})
+    c = p["candidates"][0]
+    assert c["image_url"] == u("cdnfoto.test", "/x/glc.jpg") and c["image_host"] == "cdnfoto.test"
+    assert c["requested_url"].endswith("token=…") and "SECRET1" not in str(p)    # recorded without the secret
+    assert len(p["candidates"]) == 1
+    assert any("medijski" in r["reason"] and "agencija" in r["image_url"] for r in p["rejected"])
+
+
+def test_icons_and_repeated_addresses_never_fill_the_80_places(web):
+    u = web
+    icons = "".join(f"<img src='/icons/icon-{i}.png' width='24'>" for i in range(120))
+    repeats = "<img src='/m/hero.jpg'>" * 60
+    pixels = "".join(f"<img src='/t/pixel.gif?i={i}'>" for i in range(40))
+    SITES["samsung.test"]["/rs/s25/"] = html_(
+        f"""<html><head><title>Galaxy</title></head><body>{icons}{repeats}{pixels}
+        <img src='/m/galaxy-s25-ultra-titan.jpg' alt='Galaxy S25 Ultra'></body></html>""".encode())
+    page = page_images.read(SITES["samsung.test"]["/rs/s25/"][2].decode(), u("samsung.test", "/rs/s25/"))
+    assert len(page["images"]) == 2 and page["set_aside"]["repeats"] == 59
+    p = run(u, {"brand": "Samsung", "name": "Galaxy S25 Ultra", "url": u("samsung.test", "/rs/s25/"), "link_ok": True})
+    assert names(p["candidates"])[0] == "galaxy-s25-ultra-titan.jpg"
+    assert not any("/icons/" in s or "pixel.gif" in s for s in SEEN)

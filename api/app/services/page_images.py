@@ -24,7 +24,10 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-MAX_IMAGES = 80
+MAX_IMAGES = 80          # photo addresses ranked per page (after placeholders, icons and repeats are set aside)
+MAX_RAW = 600            # elements read per page before that (bounded memory and time on huge pages)
+ICON = re.compile(r"(?:^|[/_.-])(?:icons?|sprite|favicon|flag|flags|badge|rating|stars?|arrow|chevron|social|payment|"
+                  r"pictogram|piktogram)(?:[/_.-]|$)", re.I)
 MAX_LINKS = 400
 MAX_SCRIPT_URLS = 40
 CARD_TEXT = 300           # characters of a card's words kept per photo
@@ -34,8 +37,13 @@ IMG_SERVICE = re.compile(r"/(?:image/upload|images?/|is/image/|dw/image/|media/c
 URLISH = re.compile(r"(?:https?:)?//[^\s\"'<>()]+|/[^\s\"'<>()]+")
 SCRIPT_IMG = re.compile(r"https?:(?://|\\/\\/)[^\s\"'<>()]{6,500}?\.(?:jpe?g|png|webp|avif)(?:\?[^\s\"'<>()\\]{0,300})?", re.I)
 CSS_BG = re.compile(r"background(?:-image)?\s*:[^;{}]*?url\(\s*['\"]?([^'\")]+)['\"]?\s*\)", re.I)
-PLACEHOLDER = re.compile(r"^data:|placeholder|lazy[-_]?load|lazy\.|blank\.|spacer|transparent\.|/grey_\d|/gray_\d|pixel\.|1x1\.|"
-                         r"loading\.|loader\.|\.gif(?:$|\?)|\.svg(?:$|\?)", re.I)
+# Sure placeholders: never a photo (inline data, tracking pixels, spacers, animated gifs, vector icons, Mercedes grey_N)
+SAFE_PLACEHOLDER = re.compile(r"^data:|\.gif(?:$|\?)|\.svg(?:$|\?)|spacer|/1x1[._]|[/_-]pixel\.|/blank\.(?:gif|png)|/grey_\d|/gray_\d|"
+                              r"tracking|beacon", re.I)
+# PRESUMED placeholders: the file name says so (lazyload, placeholder, loading). A product photo may carry such a name,
+# so these are not dropped blindly: without other evidence they are not downloaded, with it they are checked.
+# ("transparent" is NOT here: a packshot on a transparent background is a real product photo.)
+PRESUMED_PLACEHOLDER = re.compile(r"placeholder|lazy[-_]?load|lazy\.|loading\.|loader\.|no[-_]?image|default[-_]image", re.I)
 # attributes that name a bigger version of the same photo (best first)
 LARGE_ATTRS = ("data-zoom-image", "data-zoom", "data-zoom-src", "data-large", "data-large-src", "data-full", "data-full-src",
                "data-fullsize", "data-original", "data-hires", "data-hi-res", "data-highres", "data-big", "data-image-large",
@@ -57,8 +65,17 @@ def is_image_url(u: str) -> bool:
     return bool(IMG_EXT.search(p.path or "") or IMG_SERVICE.search(p.path or ""))
 
 
+def is_safe_placeholder(u: str) -> bool:
+    return bool(SAFE_PLACEHOLDER.search(u or ""))
+
+
+def is_presumed_placeholder(u: str) -> bool:
+    return not is_safe_placeholder(u) and bool(PRESUMED_PLACEHOLDER.search(u or ""))
+
+
 def is_placeholder(u: str) -> bool:
-    return bool(PLACEHOLDER.search(u or ""))
+    """Either kind: used to prefer an element's real address over a stand-in."""
+    return is_safe_placeholder(u) or is_presumed_placeholder(u)
 
 
 def parse_srcset(v: str) -> list[tuple[str, float]]:
@@ -107,13 +124,15 @@ class _Reader(HTMLParser):
     def _add(self, url: str, how: str, a: dict, *, width: int = 0, larger: list[str] | None = None,
              placeholder_of: str = "") -> None:
         url = self._abs(url)
-        if not url.startswith(("http://", "https://")) or len(self.imgs) >= MAX_IMAGES:
+        if not url.startswith(("http://", "https://")) or len(self.imgs) >= MAX_RAW:
             return
         card = next((e for e in reversed(self.stack) if e["card"]), None)
         rec = {"url": url, "how": how, "alt": (a.get("alt") or a.get("aria-label") or "")[:200],
                "title": (a.get("title") or "")[:200], "width": width, "larger": [self._abs(x) for x in (larger or []) if x],
                "noscript": self._noscript > 0, "placeholder_of": placeholder_of, "card": "", "card_id": id(card) if card else 0,
                "attrs": " ".join(str(v) for k, v in a.items() if k.startswith("data-") and len(str(v)) < 60)[:200]}
+        small = 0 < width <= 128 or str(a.get("height", "")).isdigit() and 0 < int(a["height"]) <= 128
+        rec["icon"] = bool(ICON.search(urlsplit(url).path)) and (small or not rec["alt"])
         if card is not None:
             card["imgs"].append(len(self.imgs))
         if self._link is not None:
@@ -151,10 +170,11 @@ class _Reader(HTMLParser):
             best, width = u, int(size) if size >= 50 else width
         elif real:
             best = real[0]
-        placeholder = next((u for u in own if is_placeholder(u)), "")
+        placeholder = next((u for u in own if is_presumed_placeholder(u)), "") or next((u for u in own if is_placeholder(u)), "")
         if not best:
             if tag == "img" and placeholder:
-                self._add(placeholder, "privremena slika", a, placeholder_of="?")
+                self._add(placeholder, "pretpostavljena privremena slika" if is_presumed_placeholder(placeholder)
+                          else "privremena slika", a, placeholder_of="?")
             return
         how = how or ("srcset" if srcset else "CSS pozadina" if tag not in ("img", "source") and CSS_BG.search(a.get("style", ""))
                       else "data atribut" if best != a.get("src") else "img")
@@ -300,8 +320,7 @@ def _walk(n, out: dict, depth: int = 0) -> None:
     for k, v in n.items():
         if isinstance(v, (dict, list)) and k not in ("review", "aggregateRating", "author", "publisher", "logo"):
             _walk(v, out, depth + 1)
-    if "@graph" in n:
-        _walk(n["@graph"], out, depth + 1)
+    # "@graph" is a list value of n: the loop above has already walked it (walking it again counted products twice)
 
 
 # ------------------------------------------------------------------ page kind
@@ -349,14 +368,47 @@ def read(html: str, final_url: str) -> dict:
     for block in r.ld:
         _walk(block, data)
     images: list[dict] = []
-    seen: set[str] = set()
+    by_url: dict[str, dict] = {}
+    set_aside = {"placeholders": [], "icons": [], "repeats": 0}
+
+    def key(u: str) -> str:
+        return u.split("#", 1)[0]
 
     def add(rec: dict) -> None:
-        u = rec["url"]
-        if u in seen or len(images) >= MAX_IMAGES:
+        """One record per address: the same photo met again (og:image, then the product's structured data, then an
+        <img> with its alt) adds what it knows instead of being dropped."""
+        u = key(rec["url"])
+        rec["url"] = u
+        if rec["how"] == "privremena slika" or is_safe_placeholder(u):
+            if len(set_aside["placeholders"]) < 10:
+                set_aside["placeholders"].append(u)
             return
-        seen.add(u)
-        images.append(rec)
+        if rec.get("icon"):
+            if len(set_aside["icons"]) < 10:
+                set_aside["icons"].append(u)
+            return
+        old = by_url.get(u)
+        if old is None:
+            if len(images) >= MAX_IMAGES:
+                return
+            rec["how_all"] = [rec["how"]]
+            by_url[u] = rec
+            images.append(rec)
+            return
+        set_aside["repeats"] += 1
+        if rec["how"] not in old["how_all"]:
+            old["how_all"].append(rec["how"])
+        for k in ("alt", "title", "card", "attrs"):
+            if rec.get(k) and not old.get(k):
+                old[k] = rec[k]
+        old["width"] = max(old.get("width") or 0, rec.get("width") or 0)
+        old["larger"] = list(dict.fromkeys((old.get("larger") or []) + [x for x in rec.get("larger") or [] if x != u]))
+        if rec.get("ld_product"):
+            if not old.get("ld_product"):
+                old["ld_product"] = rec["ld_product"]
+            elif rec["ld_product"]["name"] != old["ld_product"]["name"]:
+                # the page links this photo to two different products: kept, but never as a sure match
+                old.setdefault("ld_conflict", [old["ld_product"]["name"]]).append(rec["ld_product"]["name"])
 
     def plain(url: str, how: str, **kw) -> dict:
         return {"url": urljoin(final_url, url), "how": how, "alt": kw.get("alt", ""), "title": "", "width": 0, "larger": [],
@@ -387,12 +439,11 @@ def read(html: str, final_url: str) -> dict:
             if n >= MAX_SCRIPT_URLS:
                 break
             u = m.group(0).replace("\\/", "/").replace("\\u002F", "/").replace("&amp;", "&")
-            if not is_placeholder(u) and u not in seen:
+            if not is_placeholder(u) and key(u) not in by_url:
                 add(plain(u, "skripta (JSON)"))
                 n += 1
     found = len(r.imgs) + n
-    placeholders = sum(1 for x in images if x["how"] == "privremena slika")
     return {"title": (r.meta.get("og:title") or r.title)[:200], "site_name": r.meta.get("og:site_name", ""),
             "images": images, "links": r.links, "products": data["products"], "types": sorted(data["types"]),
-            "list_items": data["list_items"], "found": found, "placeholders": placeholders,
+            "list_items": data["list_items"], "found": found, "set_aside": set_aside,
             "kind": "", "html_title": r.title[:200]}

@@ -9,7 +9,7 @@ from .. import db
 from ..adapters import canva as canva_ad
 from ..adapters import notify
 from ..adapters.base import is_live
-from ..services import budget, checks, dedupe, ephemeris, images, product_sources, products, renderer, rss, storage
+from ..services import budget, checks, dedupe, ephemeris, images, photo_checks, product_match, product_sources, products, renderer, rss, storage
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
@@ -666,7 +666,7 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
                      values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                   [article_id, social_post_id, tpl["id"], "web_featured" if template_key == "web_featured" else tpl["format"],
                    tpl["width"], tpl["height"], path, origin, lic, credit, alt, h, primary, run_id,
-                   ps.get("image_url"), ps.get("page_url"), bool(ps)])
+                   photo_checks.safe_url(ps.get("image_url")) or None, photo_checks.safe_url(ps.get("page_url")) or None, bool(ps)])
 
 
 def _research_enabled() -> bool:
@@ -736,7 +736,7 @@ def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin
                      alt_text, content_hash, run_id, placement, sort, source_url, source_page_url, third_party)
                      values (%s,'web_inline',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                   [article_id, w, h, path, origin, lic, credit, caption, alt, hsh, run_id, placement, n,
-                   src.get("image_url"), src.get("page_url"), bool(src)])
+                   photo_checks.safe_url(src.get("image_url")) or None, photo_checks.safe_url(src.get("page_url")) or None, bool(src)])
 
 
 def _save_embed(article_id: str, n: int, c: dict, *, alt: str, caption: str, placement: str, run_id: str) -> dict:
@@ -793,7 +793,8 @@ def _product_slots(v: dict, headings: list[str], limit: int = MAX_PRODUCT_IMAGES
             free.remove(hd)
         label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
         out.append({"after_heading": place, "source": "product", "page": p.get("url"), "alt_text": label, "caption": label,
-                    "product": {k: p.get(k) for k in ("brand", "name", "url", "url_removed", "link_ok")}})
+                    # PR 33: the same product fields as the photo test (variant, volume, identifiers... when Milica gave them)
+                    "product": product_match.product_fields(p)})
     return out
 
 
@@ -1099,7 +1100,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                      "dodaj fotografiju pre odobravanja.")
     spec = {**o, "photo_asset": None, "has_photo": photo is not None, "made_for_headline": v["headline"],
             "body_images_made": len(inline), "third_party_images": sum(1 for x in inline if x["third_party"]) + (1 if photo_source else 0),
-            "picks": picks, "image_research_problems": problems[:8]}
+            "picks": picks, "image_research_problems": [photo_checks.scrub_text(x) for x in problems[:8]]}
     note = " ".join(notes)
     with db.tx() as c:
         if move_state:

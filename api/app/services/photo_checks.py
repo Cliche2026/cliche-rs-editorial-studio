@@ -133,16 +133,41 @@ def _scaled(v: str, factor: float) -> str:
     return str(max(1, round(int(v) * factor)))
 
 
+def image_service(url: str) -> str:
+    """The image service an address belongs to, recognised by its documented address form, or "" (unknown: never
+    rewritten). Salesforce Commerce Cloud (/dw/image/, demandware.static), Adobe Scene7 (/is/image/, scene7.com),
+    imgix (*.imgix.net), Shopify (cdn.shopify.com, /cdn/shop/, /s/files/), Cloudinary (/image/upload/)."""
+    p = urlsplit(url)
+    host, path = (p.hostname or "").lower(), p.path
+    if "/dw/image/" in path or "demandware.static" in path or host.endswith("demandware.net"):
+        return "salesforce"
+    if "/is/image/" in path or host.endswith("scene7.com"):
+        return "scene7"
+    if host.endswith(".imgix.net"):
+        return "imgix"
+    if host == "cdn.shopify.com" or path.startswith("/cdn/shop/") or "/s/files/" in path:
+        return "shopify"
+    if "/image/upload/" in path or host.endswith("cloudinary.com"):
+        return "cloudinary"
+    return ""
+
+
+SERVICE_PARAMS = {"salesforce": ("sw", "sh"), "scene7": ("wid", "hei"), "imgix": ("w", "h"), "shopify": ("width", "height")}
+
+
 def larger_variant(url: str, have_w: int = 0) -> str | None:
-    """The same photo at a larger size from a known image service (address parameters only, never a signed or
-    protected address): Salesforce Commerce sw/sh, Scene7 wid/hei, width/height, w/h, Shopify _400x, Cloudinary w_400.
-    None when nothing can be asked for."""
+    """The same photo at a larger size from a RECOGNISED image service, using only that service's size parameters
+    (image_service). Never a signed or protected address, never an unknown host. None when nothing can be asked for."""
     if signed(url):
+        return None
+    svc = image_service(url)
+    if not svc:
         return None
     p = urlsplit(url)
     q = parse_qsl(p.query, keep_blank_values=True)
     keys = {k.lower(): (k, v) for k, v in q}
-    for wk, hk in (("sw", "sh"), ("wid", "hei"), ("width", "height"), ("w", "h"), ("imwidth", "imheight")):
+    if svc in SERVICE_PARAMS:
+        wk, hk = SERVICE_PARAMS[svc]
         if wk in keys and keys[wk][1].isdigit():
             cur = int(keys[wk][1])
             if cur >= TARGET_WIDTH:
@@ -156,18 +181,38 @@ def larger_variant(url: str, have_w: int = 0) -> str | None:
                     v = _scaled(v, f)
                 new.append((k, v))
             return urlunsplit((p.scheme, p.netloc, p.path, urlencode(new), p.fragment))
-    m = re.search(r"_(\d{2,4})x(\d{2,4})?(?=(?:@2x)?\.(?:jpe?g|png|webp)$)", p.path, re.I)   # Shopify
-    if m and int(m.group(1)) < TARGET_WIDTH:
-        path = p.path[:m.start()] + f"_{TARGET_WIDTH}x" + p.path[m.end():]
-        return urlunsplit((p.scheme, p.netloc, path, p.query, p.fragment))
-    m = re.search(r"/(?:[a-z]_[^/,]+,)*w_(\d{2,4})(?:,[a-z]_[^/,]+)*/", p.path)   # Cloudinary transformation
-    if m and "/image/upload/" in p.path and int(m.group(1)) < TARGET_WIDTH:
-        seg = m.group(0)
-        f = TARGET_WIDTH / int(m.group(1))
-        seg2 = re.sub(r"w_(\d+)", f"w_{TARGET_WIDTH}", seg)
-        seg2 = re.sub(r"h_(\d+)", lambda x: "h_" + _scaled(x.group(1), f), seg2)
-        return urlunsplit((p.scheme, p.netloc, p.path.replace(seg, seg2, 1), p.query, p.fragment))
+    if svc == "shopify":
+        m = re.search(r"_(\d{2,4})x(\d{2,4})?(?=(?:@2x)?\.(?:jpe?g|png|webp)$)", p.path, re.I)
+        if m and int(m.group(1)) < TARGET_WIDTH:
+            path = p.path[:m.start()] + f"_{TARGET_WIDTH}x" + p.path[m.end():]
+            return urlunsplit((p.scheme, p.netloc, path, p.query, p.fragment))
+    if svc == "cloudinary":
+        m = re.search(r"/(?:[a-z]_[^/,]+,)*w_(\d{2,4})(?:,[a-z]_[^/,]+)*/", p.path)
+        if m and int(m.group(1)) < TARGET_WIDTH:
+            seg = m.group(0)
+            f = TARGET_WIDTH / int(m.group(1))
+            seg2 = re.sub(r"w_(\d+)", f"w_{TARGET_WIDTH}", seg)
+            seg2 = re.sub(r"h_(\d+)", lambda x: "h_" + _scaled(x.group(1), f), seg2)
+            return urlunsplit((p.scheme, p.netloc, p.path.replace(seg, seg2, 1), p.query, p.fragment))
     return None
+
+
+SECRET_PARAM = re.compile(r"^(?:sig|signature|token|access_token|auth|key|apikey|api_key|policy|hmac|hash|key-pair-id|"
+                          r"expires|x-amz-.*|x-goog-.*|session|sid|jwt)$", re.I)
+
+
+def safe_url(url: str) -> str:
+    """An address fit for records, reports and logs: query parameters that carry signatures, tokens or keys are
+    replaced by "…" (the address keeps working only inside the run that read it)."""
+    try:
+        p = urlsplit(url or "")
+        if not p.query:
+            return url or ""
+        parts = [(part.split("=", 1)[0] + "=…") if SECRET_PARAM.match(part.split("=", 1)[0]) else part
+                 for part in p.query.split("&")]
+        return urlunsplit((p.scheme, p.netloc, p.path, "&".join(parts), ""))
+    except ValueError:
+        return ""
 
 
 def size_in_address(url: str) -> int:
@@ -178,3 +223,11 @@ def size_in_address(url: str) -> int:
             return int(v)
     m = re.search(r"_(\d{2,4})x(?:\d{2,4})?(?=(?:@2x)?\.(?:jpe?g|png|webp)$)", p.path, re.I) or re.search(r"/w_(\d{2,4})[,/]", p.path)
     return int(m.group(1)) if m else 0
+
+
+URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>()]+")
+
+
+def scrub_text(text: str) -> str:
+    """Every address inside a message with its secret parameters masked (for notes kept in the database)."""
+    return URL_IN_TEXT.sub(lambda m: safe_url(m.group(0)), text or "")

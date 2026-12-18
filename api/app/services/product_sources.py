@@ -461,6 +461,10 @@ def _file_words(u: str) -> str:
     return re.sub(r"[-_.+%]+", " ", " ".join(parts))
 
 
+def _file_name(u: str) -> str:
+    return (urlsplit(u).path.rsplit("/", 1)[-1] or u)[:60]
+
+
 def own_text(c: dict) -> str:
     return " ".join([c.get("alt") or "", c.get("img_title") or "", _file_words(c["image_url"])])
 
@@ -487,13 +491,22 @@ def rank_page(page: dict, final: str, ident: pm.Identity, media: set[str], tried
     text names another product never take a slot."""
     host = _host(final)
     ranked, skipped = [], []
+    aside = page.get("set_aside") or {}
+    for u in (aside.get("placeholders") or [])[:5]:
+        skipped.append({"image_url": u, "page_url": final, "stage": "čitanje stranice",
+                        "reason": "privremena slika (prazan piksel, animacija, vektorska ikonica), nije fotografija"})
+    if aside.get("icons") or aside.get("repeats"):
+        skipped.append({"image_url": "", "page_url": final, "stage": "čitanje stranice",
+                        "reason": f"izostavljeno pre rangiranja: {len(aside.get('icons') or [])} ikonica, "
+                                  f"{aside.get('repeats', 0)} ponovljenih adresa (spojene sa istom fotografijom)"})
     for i, im in enumerate(page["images"]):
         u = im["url"]
         base = {"image_url": u, "page_url": final, "reason": ""}
-        if im["how"] == "privremena slika" or page_images.is_placeholder(u):
-            skipped.append({**base, "reason": "privremena slika za lenjo učitavanje (nije fotografija); prava adresa nije nađena u elementu",
-                            "stage": "čitanje stranice"})
+        if im["how"] == "privremena slika" or page_images.is_safe_placeholder(u):
+            skipped.append({**base, "reason": "privremena slika (prazan piksel, animacija ili ikonica), nije fotografija; "
+                                              "prava adresa nije nađena u elementu", "stage": "čitanje stranice"})
             continue
+        presumed = page_images.is_presumed_placeholder(u)
         if images.is_media(u, media):
             skipped.append({**base, "reason": "fotografija je na medijskom ili agencijskom serveru", "stage": "čitanje stranice"})
             continue
@@ -504,8 +517,25 @@ def rank_page(page: dict, final: str, ident: pm.Identity, media: set[str], tried
              "width": im.get("width") or 0, "found_via": im["how"], "larger": [x for x in im.get("larger") or [] if x != u],
              "card": im.get("card") or "", "ld_product": im.get("ld_product"), "attrs": im.get("attrs") or "",
              "image_host": _host(u), "source_host": host, "page_kind": page.get("kind") or "", "position": i + 1}
-        c["match"] = pm.judge(ident, own_text(c), card_text(c), (page.get("title") or "") + " " + urlsplit(final).path,
-                              product_page=product_page)
+        c["match"] = pm.judge(ident, " ".join([c["alt"], c["img_title"]]), card_text(c),
+                              (page.get("title") or "") + " " + urlsplit(final).path, product_page=product_page,
+                              file_text=_file_words(u))
+        if im.get("ld_conflict"):
+            # the page's structured data ties this photo to different products: never a sure match
+            names = ", ".join(dict.fromkeys(im["ld_conflict"]))[:120]
+            if c["match"]["level"] in ("tacno", "delimicno"):
+                c["match"] = {**c["match"], "level": "delimicno",
+                              "reason": f"stranica ovu fotografiju vezuje za različite proizvode ({names}); {c['match']['reason']}"}
+            elif c["match"]["level"] == "pogresno":
+                c["match"] = {**c["match"], "level": "nepoznato", "wrong": [],
+                              "reason": f"stranica ovu fotografiju vezuje za različite proizvode ({names})"}
+        c["how_all"] = im.get("how_all") or [im["how"]]
+        c["presumed_placeholder"] = presumed
+        if presumed and not (c["match"]["level"] in ("tacno", "delimicno") and c["match"]["scope"] in
+                             ("fotografija", "kartica", "fotografija i kartica") and (c["alt"] or c["card"] or c.get("ld_product"))):
+            skipped.append({**base, "reason": "pretpostavljena privremena slika (ime fajla kaže lazyload/placeholder), a opis ni "
+                                              "kartica ne imenuju proizvod: nije preuzeta", "stage": "čitanje stranice"})
+            continue
         if c["match"]["level"] == "pogresno":
             skipped.append({**base, "reason": "pogrešan proizvod po tekstu: " + c["match"]["reason"], "stage": "rangiranje",
                             "match": c["match"]["level"]})
@@ -516,6 +546,8 @@ def rank_page(page: dict, final: str, ident: pm.Identity, media: set[str], tried
         score += HOW_BONUS.get(im["how"], 0) if (im["how"] != "og:image" or product_page) else 0
         if photo_checks.LOGO_WORD.search(own_text(c) + " " + c["attrs"]):
             score -= 60
+        if presumed:
+            score -= 50
         known_small = c["width"] and c["width"] < images.MIN_WIDTH
         if known_small and not c["larger"] and not photo_checks.larger_variant(u):
             score -= 40
@@ -573,11 +605,39 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
                          "match": (c.get("match") or {}).get("level", ""), "found_via": c.get("found_via", ""),
                          "image_host": c.get("image_host", ""), "source_host": c.get("source_host", ""), **kw})
 
+    def download(url: str) -> tuple[bytes, dict, str]:
+        """One photo through the budget (robots.txt and every redirect checked there). The FINAL address after
+        redirects is what counts: it must not be a media/agency host or another brand's site of the text."""
+        tried_imgs.add(url)
+        data, _, final = budget.get(url, IMG_ACCEPT, images.MAX_IMAGE_BYTES)
+        final = final or url
+        tried_imgs.add(final)
+        if final != url:
+            if images.is_media(final, media):
+                raise images.ImageRejected(f"preusmereno na medijski ili agencijski server ({_host(final)}), ne preuzima se")
+            if any(is_brand_host(_host(final), b) for b in others if b and fold(b) != fold(brand)):
+                raise images.ImageRejected(f"preusmereno na sajt drugog brenda iz teksta ({_host(final)})")
+        return data, photo_checks.inspect(data), final
+
+    def gone_or_broken(e: Exception) -> bool:
+        """A listed address that simply isn't there or isn't an image (another listed version may be tried). A refusal
+        (403, 429, robots.txt, a protection page) or a limit is never followed by more requests to that photo."""
+        t = str(e)
+        return bool(re.search(r"vratio (404|410)\b|nije ispravna slika", t)) and not t.startswith("preskočeno")
+
     def fetch(c: dict, fkind: str, role: str, stats: dict) -> None:
-        tried_imgs.add(c["image_url"])
+        listed = [u for u in c["larger"] if not page_images.is_placeholder(u) and not images.is_media(u, media)]
         try:
-            data, _, _ = budget.get(c["image_url"], IMG_ACCEPT, images.MAX_IMAGE_BYTES)
-            info = photo_checks.inspect(data)
+            try:
+                data, info, final = download(c["image_url"])
+            except images.ImageRejected as e:
+                alt = next((u for u in listed if u not in tried_imgs), None)
+                if not (gone_or_broken(e) and alt) or budget.left():
+                    raise
+                # the listed version is not there: the page names another version of the same photo
+                c["listed_fallback"] = f"navedena verzija nije dostupna ({str(e)[:60]}); korišćena druga verzija koju stranica navodi"
+                c["image_url"] = alt
+                data, info, final = download(alt)
         except (images.ImageRejected, UnsafeUrl) as e:
             reject(c, str(e), "preuzimanje")
             return
@@ -585,26 +645,39 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
             reject(c, f"greška: {str(e)[:120]}", "preuzimanje")
             return
         stats["downloaded"] += 1
-        # a larger version of the SAME photo: first what the page itself names, then a known image service's size
-        # parameter (never a signed address). Kept only when really larger and the same picture.
+        if final != c["image_url"]:
+            c["requested_url"], c["image_url"] = c["image_url"], final
+        c["image_host"] = _host(c["image_url"])
+        # a larger version of the SAME photo: first the versions the page itself names (another one when one is not
+        # there), then the size parameter of a recognised image service (never a signed or unknown address). Kept only
+        # when really larger and the same picture.
         if info["w"] < photo_checks.TARGET_WIDTH:
-            alt = next((u for u in c["larger"] if u not in tried_imgs and not page_images.is_placeholder(u)), None) \
-                or photo_checks.larger_variant(c["image_url"])
-            if alt and alt not in tried_imgs and not budget.left() and not images.is_media(alt, media):
-                tried_imgs.add(alt)
+            alts = [u for u in listed if u not in tried_imgs][:2]
+            service = photo_checks.larger_variant(c.get("requested_url") or c["image_url"])
+            if service and service not in tried_imgs and not images.is_media(service, media):
+                alts.append(service)
+            for alt in alts:
+                if budget.left() or alt in tried_imgs:
+                    break
                 try:
-                    data2, _, _ = budget.get(alt, IMG_ACCEPT, images.MAX_IMAGE_BYTES)
-                    info2 = photo_checks.inspect(data2)
-                    if info2["w"] > info["w"] and photo_checks.same_material(info, info2):
-                        c["larger_found"] = f"veća verzija iste fotografije: {info2['w']}×{info2['h']} (umesto {info['w']}×{info['h']})"
-                        c["smaller_url"], c["image_url"], c["image_host"] = c["image_url"], alt, _host(alt)
-                        data, info = data2, info2
-                        stats["downloaded"] += 1
-                    else:
-                        c["larger_note"] = ("veća adresa ne daje veću sliku" if info2["w"] <= info["w"]
-                                            else "veća adresa daje drugu fotografiju, ne koristi se")
+                    data2, info2, final2 = download(alt)
                 except Exception as e:  # noqa: BLE001 - the smaller photo stays
                     c["larger_note"] = f"veća verzija nije dostupna ({str(e)[:80]})"
+                    if isinstance(e, images.ImageRejected) and gone_or_broken(e):
+                        continue   # try the next listed version
+                    break
+                stats["downloaded"] += 1
+                if info2["w"] > info["w"] and photo_checks.same_material(info, info2):
+                    c["larger_found"] = f"veća verzija iste fotografije: {info2['w']}×{info2['h']} (umesto {info['w']}×{info['h']})"
+                    c["smaller_url"], c["image_url"], c["image_host"] = c["image_url"], final2, _host(final2)
+                    c.pop("larger_note", None)
+                    data, info = data2, info2
+                    break
+                c["larger_note"] = ("veća adresa ne daje veću sliku" if info2["w"] <= info["w"]
+                                    else "veća adresa daje drugu fotografiju, ne koristi se")
+        if info["transparent"] >= 0.97 or (info["w"] <= 64 and info["h"] <= 64 and info["colours"] <= 3):
+            reject(c, "prazna (providna) ili sićušna grafika: privremena slika, nije fotografija", "provera slike")
+            return
         c["width"], c["height"] = info["w"], info["h"]
         c["info"] = {k: info[k] for k in ("w", "h", "alpha", "transparent", "colours", "flat", "fg_colour", "dhash")}
         matched = c["match"]["level"] in ("tacno", "delimicno") and c["match"]["scope"] != "stranica"
@@ -619,11 +692,11 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
         for other in usable + limited:
             if photo_checks.duplicate(info, other["info"]) and _variant(other) == key:
                 if info["w"] * info["h"] > other["info"]["w"] * other["info"]["h"] and info["w"] >= images.MIN_WIDTH:
-                    reject(other, f"duplikat fotografije {c['image_url'][-60:]} (zadržana veća verzija)", "duplikat",
+                    reject(other, f"duplikat fotografije {_file_name(c['image_url'])} (zadržana veća verzija)", "duplikat",
                            duplicate_of=c["image_url"])
                     (usable if other in usable else limited).remove(other)
                     break
-                reject(c, f"duplikat fotografije {other['image_url'][-60:]} (zadržana veća ili bolja verzija)", "duplikat",
+                reject(c, f"duplikat fotografije {_file_name(other['image_url'])} (zadržana veća ili bolja verzija)", "duplikat",
                        duplicate_of=other["image_url"])
                 return
         c["source_kind"], c["source_role"] = fkind, role
@@ -780,4 +853,7 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
 def production_prepare(c: dict, data: bytes) -> None:
     """Production check of one photo: a web-ready JPEG (kept for later, no second download) and the Designer's preview."""
     c["data"], c["w"], c["h"] = images.normalize(data)
+    # PR 33: formats from the size actually kept (normalize only shrinks to images.MAX_WIDTH): the featured slot then
+    # never takes a photo that would have to be enlarged
+    c["formats"] = photo_checks.suitability(c["w"], c["h"])
     c["preview"] = images.thumbnail(c["data"])

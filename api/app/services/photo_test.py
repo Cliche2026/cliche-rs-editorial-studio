@@ -27,13 +27,13 @@ from datetime import datetime, timezone
 from PIL import Image
 
 from .. import db
-from . import images, page_images, product_match, product_sources, storage
+from . import images, page_images, photo_checks, product_match, product_sources, storage
 
 MAX_PRODUCTS = 8
 PER_PRODUCT = 5          # photos taken from one product page, as in production (product_candidates limit)
 MAX_REJECTED = 16        # rejected photos listed per product
 MAX_LIMITED = 4          # relevant photos under the size standard listed per product (leads, never used)
-PREVIEW_PX = 320
+PREVIEW_PX = 480        # whole photo in the test report (shown uncropped, larger on click)
 LABEL = "Nepotvrđen kandidat"   # no visual check in the test: never shown as a confirmed original
 # limits that keep the test light on the 4 GB server (owner's check 2026-12-17)
 WORKERS = 2              # products read at the same time
@@ -114,6 +114,17 @@ def _measure_and_preview(data: bytes) -> tuple[int, int, str]:
     return w, h, "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
 
 
+def _scrub(x):
+    """Every address in the report with its secret query parameters masked (photo_checks.safe_url)."""
+    if isinstance(x, dict):
+        return {k: _scrub(v) for k, v in x.items() if k != "preview"} | ({"preview": x["preview"]} if "preview" in x else {})
+    if isinstance(x, list):
+        return [_scrub(v) for v in x]
+    if isinstance(x, str) and "://" in x and not x.startswith("data:"):
+        return photo_checks.scrub_text(x)
+    return x
+
+
 def _limited(r: dict) -> dict:
     return {"image_url": r["image_url"], "page_url": r["page_url"], "reason": r["reason"], "width": r.get("width"),
             "height": r.get("height"), "match": r.get("match", ""), "match_label": product_match.LEVEL_LABEL.get(r.get("match", ""), ""),
@@ -144,7 +155,9 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
     def prepare(c: dict, data: bytes) -> None:
         c["width"], c["height"], c["preview"] = _measure_and_preview(data)
 
-    found, attempts, bad = product_sources.search(prod, v, media, budget, prepare, on_page=on_page, keep_limited_preview=True)
+    # the same product fields production passes (handlers._product_slots): one identification logic for both
+    found, attempts, bad = product_sources.search(product_match.product_fields(prod), v, media, budget, prepare, on_page=on_page,
+                                                  keep_limited_preview=True)
     out["limited"] = [_limited(r) for r in bad if r.get("limited")][:MAX_LIMITED]
     plain = [r for r in bad if not r.get("limited")]
     out["rejected"] = [{k: r.get(k) for k in ("image_url", "page_url", "reason", "stage", "match", "found_via", "image_host",
@@ -166,6 +179,8 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                 "found_via": c.get("found_via", ""), "image_host": c.get("image_host", ""), "source_host": c.get("source_host", ""),
                 "page_kind": page_images.PAGE_KIND_LABEL.get(c.get("page_kind") or "", ""),
                 "larger_found": c.get("larger_found", ""), "larger_note": c.get("larger_note", ""), "smaller_url": c.get("smaller_url", ""),
+                "requested_url": c.get("requested_url", ""), "listed_fallback": c.get("listed_fallback", ""),
+                "variant": (m.get("variant") or {}).get("status", ""), "variant_note": (m.get("variant") or {}).get("note", ""),
                 "formats": c.get("formats") or {}, "match_note": product_sources.MATCH_NOTE,
                 "rights": rights.get(c["page_url"]) or _rights("", c["page_url"], c.get("source_kind") or "")}
         item["name_match"], item["name_hits"] = {"tacno": ("da", m.get("hits", [])), "delimicno": ("delimično", m.get("hits", []))}.get(
@@ -257,6 +272,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
                             "Kandidati nisu vizuelno provereni: to radi samo Nina u produkciji (plaćen pregled).",
                             f"Ograničenja testa: najviše {MAX_REQUESTS} zahteva, {MAX_TEST_BYTES // 1_000_000} MB i {DEADLINE} s; "
                             "poštuje se robots.txt sajtova."]}
+        report = _scrub(report)   # no signature, token or key from any address goes into the file or the screen
         storage.save(_path(str(article_id)), json.dumps(report, ensure_ascii=False).encode())
         db.audit("user" if user else "system", str(user["id"]) if user and user.get("id") else None, "photo_test.run", "article", article_id,
                  {k: summary[k] for k in ("products", "with_candidates", "candidates")})

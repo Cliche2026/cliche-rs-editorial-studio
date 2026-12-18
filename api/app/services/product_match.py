@@ -60,7 +60,20 @@ MODIFIERS: dict[str, set[str]] = {
     "za usne": {"usne", "lip", "lips", "levres", "labbra"},
     "za ruke": {"ruke", "hand", "hands", "mains"},
     "za sunčanje": {"spf", "sun", "solaire", "suncanje"},
+    "dnevna": {"dnevna", "dnevni", "dnevnu", "day", "jour", "giorno"},
 }
+NEUTRAL_MODIFIERS = {"dnevna"}   # "krema" names the day cream too: only a night cream contradicts it
+PRODUCT_KEYS = ("brand", "name", "url", "url_removed", "link_ok", "removed_why", "variant", "shade", "color", "nijansa", "size",
+                "volume", "category", "product_type", "sku", "ean", "gtin", "gtin8", "gtin12", "gtin13", "gtin14", "mpn", "model")
+VARIANT_KEYS = ("variant", "shade", "color", "nijansa", "size")
+ID_KEYS = ("sku", "ean", "gtin", "gtin8", "gtin12", "gtin13", "gtin14", "mpn")
+DIMENSION = re.compile(r"^\d{2,5}x\d{2,5}$|^\d{2,4}w$|^\d@?x$")
+
+
+def product_fields(p: dict) -> dict:
+    """The product as Studio knows it (PR 33): the same fields in the photo test and in production, only those that
+    really have a value. Nothing is added."""
+    return {k: p[k] for k in PRODUCT_KEYS if isinstance(p, dict) and p.get(k) not in (None, "", [])}
 CONCENTRATION = [("edp", re.compile(r"\b(?:edp|eau de parfum)\b")), ("edt", re.compile(r"\b(?:edt|eau de toilette)\b")),
                  ("edc", re.compile(r"\b(?:edc|eau de cologne)\b")), ("ekstrakt", re.compile(r"\b(?:extrait de parfum|elixir)\b"))]
 VOLUME = re.compile(r"\b(\d{1,4}(?:[.,]\d)?)\s?(ml|g|l|oz)\b")
@@ -80,6 +93,7 @@ NUMBER = re.compile(r"^\d{2,4}$")
 GENERIC = {"the", "and", "za", "i", "sa", "od", "de", "la", "le", "les", "du", "des", "of", "for", "with", "new", "novi",
            "nova", "novo", "edition", "izdanje", "set", "mini", "travel", "size", "original", "classic", "by", "a", "en",
            "di", "et", "und", "ml", "g", "oz", "spf", "pa", "plus"}
+TYPE_VOCAB: set[str] = set()   # filled below
 LEVELS = ("tacno", "delimicno", "nepoznato", "pogresno")
 LEVEL_LABEL = {"tacno": "potpuno podudaranje u tekstu", "delimicno": "delimično podudaranje u tekstu",
                "nepoznato": "nepoznato: tekst oko slike ne imenuje proizvod", "pogresno": "pogrešan proizvod po tekstu"}
@@ -128,11 +142,11 @@ class Identity:
     def __init__(self, product: dict) -> None:
         self.brand = product.get("brand") or ""
         name = product.get("name") or ""
-        variant = " ".join(str(product.get(k) or "") for k in ("variant", "shade", "color", "nijansa", "size")).strip()
+        variant = " ".join(str(product.get(k) or "") for k in VARIANT_KEYS).strip()
         self.brand_words = set(words(self.brand))
         ws = [w for w in _split_codes(words(name)) if w not in self.brand_words]
         self.all_words = ws
-        self.types = types_in(set(ws) | set(words(product.get("category") or "")))
+        self.types = types_in(set(ws) | set(words(f"{product.get('category') or ''} {product.get('product_type') or ''}")))
         type_vocab = set().union(*TYPE_GROUPS.values())
         mod_vocab = set().union(*MODIFIERS.values())
         self.modifiers = modifiers_in(set(ws))
@@ -140,11 +154,14 @@ class Identity:
         self.codes = [w for w in ws if _code(w)]
         self.numbers = [(ws[i - 1] if i else "", w) for i, w in enumerate(ws) if NUMBER.match(w)
                         and not (i + 1 < len(ws) and ws[i + 1] in ("ml", "g", "l", "oz"))]
-        self.volume = {f"{m.group(1)}{m.group(2)}" for m in VOLUME.finditer(fold(name))}
+        self.volume = volumes_in(f"{name} {product.get('volume') or ''}")
         conc_words = {"edp", "edt", "edc", "eau", "de", "parfum", "toilette", "cologne"} if self.concentration else set()
         self.distinct = [w for w in ws if w not in GENERIC and w not in type_vocab and w not in mod_vocab and w not in conc_words
                          and w not in self.codes and not NUMBER.match(w) and (len(w) >= 2) and not w.isdigit()]
         self.variant_words = [w for w in words(variant) if w not in GENERIC]
+        self.variant_label = variant
+        self.ids = {re.sub(r"\D", "", str(product.get(k))) if k != "sku" and k != "mpn" else fold(str(product.get(k))).replace(" ", "")
+                    for k in ID_KEYS if product.get(k)} - {""}
 
     @property
     def empty(self) -> bool:
@@ -154,14 +171,22 @@ class Identity:
         return f"{self.brand} {' '.join(self.all_words)}".strip()
 
 
+def volumes_in(text: str) -> set[str]:
+    return {f"{m.group(1).replace(',', '.')}{m.group(2)}" for m in VOLUME.finditer(fold(text))}
+
+
 def _hay(text: str) -> tuple[set[str], str]:
     ws = _split_codes(words(text))
     return set(ws), " " + " ".join(ws) + " "
 
 
-def compare(ident: Identity, text: str) -> tuple[str, list[str], list[str]]:
-    """(level, what matches, what contradicts) for one piece of text (a photo's description and file name, its
-    product card, or a page's title and address)."""
+def compare(ident: Identity, text: str, file_text: str = "") -> tuple[str, list[str], list[str]]:
+    """(level, what matches, what contradicts) for one piece of text (a photo's description, its product card, or a
+    page's title and address). file_text (a photo's file name) can only add matches and model codes: its numbers are
+    often sizes (1080x810, 400), so they never contradict a shade or a number of the name."""
+    fws = [w for w in words(file_text) if not DIMENSION.match(w)]
+    text_only = text
+    text = f"{text} {' '.join(fws)}"
     ws, joined = _hay(text)
     squashed = joined.replace(" ", "")
     if not ws:
@@ -186,7 +211,7 @@ def compare(ident: Identity, text: str) -> tuple[str, list[str], list[str]]:
         if others:
             wrong.append(f"drugi model ({', '.join(others[:3]).upper()} umesto {code.upper()})")
     # numbers after a word of the name (a shade, a model number): "rouge dior 999" vs "rouge dior 720"
-    plain = " " + " ".join(w for w in joined.split() if w not in ident.brand_words) + " "
+    plain = " " + " ".join(w for w in _hay(text_only)[1].split() if w not in ident.brand_words) + " "
     for prev, num in ident.numbers:
         if num in ws:
             hits.append(num)
@@ -203,6 +228,8 @@ def compare(ident: Identity, text: str) -> tuple[str, list[str], list[str]]:
             wrong.append(f"druga vrsta proizvoda ({', '.join(sorted(their_types))} umesto {', '.join(sorted(ident.types))})")
     their_mods = modifiers_in(ws)
     extra_mods = their_mods - ident.modifiers
+    if not ident.modifiers:
+        extra_mods -= NEUTRAL_MODIFIERS
     if extra_mods and (not ident.types or ident.types & their_types):
         wrong.append(f"drugi proizvod iste vrste ({', '.join(sorted(extra_mods))})")
     hits += sorted(ident.modifiers & their_mods)
@@ -237,34 +264,100 @@ def compare(ident: Identity, text: str) -> tuple[str, list[str], list[str]]:
     return "nepoznato", hits, []
 
 
-def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_page: bool = False) -> dict:
-    """The level of one photo, looking at its own words first (alt, title, file name), then its product card (or the
-    structured data of the product it belongs to), then, on a product's own page only, the page's title and address.
-    On a category, collection or campaign page the page's title says nothing about one photo."""
+def variant_check(ident: Identity, text: str, file_text: str = "") -> dict:
+    """Is the exact variant the text asks for named? {"status": "", "potvrđena", "druga" or "nije potvrđena", "note"}.
+    "" = the product names no variant. A missing detail is "nije potvrđena", never proof of a match and never
+    "wrong"; a reliably named different volume, colour or identifier is "druga" (another variant of the product)."""
+    hay = f"{text} {file_text}"
+    ws = set(_split_codes(words(hay)))
+    their_ids = set(re.findall(r"(?<!\d)\d{8,14}(?!\d)", fold(text))) | {w for w in words(text) if len(w) >= 5 and any(c.isdigit() for c in w)}
+    checks, notes = [], []
+    if ident.ids:
+        if ident.ids & their_ids:
+            checks.append("potvrđena")
+            notes.append("isti identifikator proizvoda (SKU/EAN/GTIN)")
+        elif {x for x in their_ids if x.isdigit() and 8 <= len(x) <= 14} and any(x.isdigit() and 8 <= len(x) <= 14 for x in ident.ids):
+            checks.append("druga")
+            notes.append("drugi EAN/GTIN (druga varijanta ili pakovanje)")
+    if ident.volume:
+        theirs = volumes_in(hay)
+        if ident.volume & theirs:
+            checks.append("potvrđena")
+        elif theirs:
+            checks.append("druga")
+            notes.append(f"druga zapremina ({', '.join(sorted(theirs))} umesto {', '.join(sorted(ident.volume))})")
+        else:
+            checks.append("nije potvrđena")
+            notes.append(f"zapremina {', '.join(sorted(ident.volume))} nije potvrđena")
+    if ident.variant_words:
+        mine = [w for w in ident.variant_words if w not in TYPE_VOCAB]
+        their_numbers = {w for w in words(text) if NUMBER.match(w)} - {re.sub(r"\D", "", v) for v in volumes_in(text)}
+        my_numbers = {w for w in mine if NUMBER.match(w)}
+        if mine and all(w in ws for w in mine):
+            checks.append("potvrđena")
+        elif my_numbers and their_numbers - my_numbers - {n for _, n in ident.numbers} and not my_numbers & their_numbers:
+            # a shade given by its number, and the description names another number (not a file size)
+            checks.append("druga")
+            notes.append(f"druga nijansa ({', '.join(sorted(their_numbers - my_numbers))[:20]} umesto {ident.variant_label})")
+        else:
+            other_colours = sorted((ws & COLOR_WORDS) - set(mine) - set(ident.all_words) - ident.brand_words)
+            if other_colours and not any(w in ws for w in mine):
+                checks.append("druga")
+                notes.append(f"druga nijansa ili boja ({', '.join(other_colours[:3])} umesto {ident.variant_label})")
+            else:
+                checks.append("nije potvrđena")
+                notes.append(f"varijanta „{ident.variant_label}“ nije potvrđena")
+    hw = set(_split_codes(words(text)))
+    missing_mods = ident.modifiers - modifiers_in(hw | set(words(file_text)))
+    if missing_mods:
+        checks.append("nije potvrđena")
+        notes.append(f"nije potvrđeno da je {', '.join(sorted(missing_mods))}")
+    if ident.concentration and not concentration_in(hay):
+        checks.append("nije potvrđena")
+        notes.append(f"koncentracija {', '.join(sorted(ident.concentration)).upper()} nije navedena")
+    status = ("druga" if "druga" in checks else "nije potvrđena" if "nije potvrđena" in checks
+              else "potvrđena" if checks else "")
+    return {"status": status, "note": "; ".join(notes)}
+
+
+def judge(ident: Identity, own: str, card: str = "", page: str = "", *, product_page: bool = False, file_text: str = "") -> dict:
+    """The level of one photo, looking at its own words first (alt, title; file_text = its file name), then its
+    product card (or the structured data of the product it belongs to), then, on a product's own page only, the
+    page's title and address. On a category, collection or campaign page the page's title says nothing about one
+    photo. A full match needs the exact variant too: a variant that is missing or different makes it partial."""
     if ident.empty:
-        return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": "proizvod nema naziv po kom se prepoznaje"}
-    lv_own, h_own, w_own = compare(ident, own)
+        return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": "proizvod nema naziv po kom se prepoznaje",
+                "variant": {"status": "", "note": ""}}
+    lv_own, h_own, w_own = compare(ident, own, file_text)
     lv_card, h_card, w_card = compare(ident, card) if card else ("nepoznato", [], [])
     if w_own or w_card:
         wrong = w_own or w_card
         return {"level": "pogresno", "scope": "fotografija" if w_own else "kartica", "hits": h_own + h_card, "wrong": wrong,
-                "reason": "; ".join(wrong)}
+                "reason": "; ".join(wrong), "variant": {"status": "", "note": ""}}
     best = max((lv_own, "fotografija", h_own), (lv_card, "kartica", h_card), key=lambda x: LEVEL_RANK[x[0]])
-    lv_both, h_both, w_both = compare(ident, own + " " + card)
+    lv_both, h_both, w_both = compare(ident, own + " " + card, file_text)
     if not w_both and LEVEL_RANK[lv_both] > LEVEL_RANK[best[0]]:
         best = (lv_both, "fotografija i kartica", h_both)
     if best[0] in ("tacno", "delimicno"):
-        return {"level": best[0], "scope": best[1], "hits": sorted(set(best[2])), "wrong": [],
-                "reason": f"{LEVEL_LABEL[best[0]]} ({best[1]}: {', '.join(sorted(set(best[2])))[:80]})"}
+        var = variant_check(ident, own + " " + card, file_text)
+        level = best[0]
+        reason = f"{LEVEL_LABEL[best[0]]} ({best[1]}: {', '.join(sorted(set(best[2])))[:80]})"
+        if level == "tacno" and var["status"] in ("druga", "nije potvrđena"):
+            level = "delimicno"
+            reason = f"{LEVEL_LABEL['delimicno']}: proizvod je imenovan, ali {var['note']} ({best[1]})"
+        elif var["note"]:
+            reason += f"; {var['note']}"
+        return {"level": level, "scope": best[1], "hits": sorted(set(best[2])), "wrong": [], "reason": reason, "variant": var}
     if product_page and page:
         lv_p, h_p, w_p = compare(ident, page)
         if w_p:
             return {"level": "pogresno", "scope": "stranica", "hits": h_p, "wrong": w_p,
-                    "reason": "stranica proizvoda je o drugom proizvodu: " + "; ".join(w_p)}
+                    "reason": "stranica proizvoda je o drugom proizvodu: " + "; ".join(w_p), "variant": {"status": "", "note": ""}}
         if lv_p == "tacno":
-            return {"level": "delimicno", "scope": "stranica", "hits": h_p, "wrong": [],
-                    "reason": "na stranici ovog proizvoda; sama fotografija ga ne imenuje"}
-    return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": LEVEL_LABEL["nepoznato"]}
+            var = variant_check(ident, page)
+            return {"level": "delimicno", "scope": "stranica", "hits": h_p, "wrong": [], "variant": var,
+                    "reason": "na stranici ovog proizvoda; sama fotografija ga ne imenuje" + (f"; {var['note']}" if var["note"] else "")}
+    return {"level": "nepoznato", "scope": "", "hits": [], "wrong": [], "reason": LEVEL_LABEL["nepoznato"], "variant": {"status": "", "note": ""}}
 
 
 def variant_key(text: str) -> str:
@@ -280,3 +373,5 @@ COLOR_WORDS = {"crna", "crni", "black", "noir", "nero", "bela", "beli", "white",
                "gray", "gris", "roze", "pink", "rose", "nude", "bez", "beige", "braon", "brown", "smeda", "zlatna", "gold",
                "srebrna", "silver", "ljubicasta", "purple", "violet", "zuta", "yellow", "narandzasta", "orange", "bordo",
                "burgundy", "coral", "koral", "berry", "plum", "mauve", "taupe", "navy", "teget", "kamel", "camel", "ivory"}
+
+TYPE_VOCAB.update(*TYPE_GROUPS.values())

@@ -32,8 +32,16 @@ function Stat({ n, label, tone = "" }: { n: number | string; label: string; tone
 
 const host = (u?: string) => { try { return new URL(u || "").hostname.replace(/^www\./, ""); } catch { return u || ""; } };
 
+// PR 33 review: the whole photo, never cropped, and a larger look on click (the test's own preview, nothing loaded)
+function Thumb({ src, alt, onOpen }: { src?: string; alt: string; onOpen: (x: { src: string; alt: string }) => void }) {
+  if (!src) return null;
+  return <button type="button" className="block w-full bg-[var(--color-ivory-2)] cursor-zoom-in" title="Uvećaj" onClick={() => onOpen({ src, alt })}>
+    <img src={src} alt={alt} className="w-full aspect-[4/3] object-contain" /></button>;
+}
+
 function Product({ p }: { p: any }) {
   const ok = p.candidates?.length > 0;
+  const [big, setBig] = useState<{ src: string; alt: string } | null>(null);
   return (
     <div className="rounded-xl border border-[var(--color-line)] bg-white p-4">
       <div className="flex flex-wrap items-center gap-2 mb-2">
@@ -59,13 +67,16 @@ function Product({ p }: { p: any }) {
 
       {ok && <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-3 mt-3">{p.candidates.map((c: any, i: number) => (
         <div key={i} className="rounded-lg border border-[var(--color-line)] overflow-hidden">
-          <img src={c.preview} alt={c.alt || p.product} className="w-full aspect-[4/3] object-cover bg-[var(--color-ivory-2)]" />
+          <Thumb src={c.preview} alt={c.alt || p.product} onOpen={setBig} />
           <div className="p-2 text-xs space-y-1">
             <div className="flex flex-wrap gap-1"><span className="badge badge-gold">{c.label}</span>
               <span className={`badge ${LEVEL[c.match]?.[0] || ""}`}>{LEVEL[c.match]?.[1] || c.match}</span></div>
             <div><b>{c.width} × {c.height} px</b>{c.position ? <span className="text-[var(--color-muted)]"> · {c.position}. na stranici · ocena {c.score}</span> : null}</div>
             {c.match_reason && <div>Zašto izabrana: {c.match_reason}</div>}
+            {c.variant_note && <div className="text-[var(--color-warn)]">Varijanta: {c.variant_note}</div>}
             {c.larger_found && <div className="text-[var(--color-ok)]">{c.larger_found}</div>}
+            {c.listed_fallback && <div className="text-[var(--color-muted)]">{c.listed_fallback}</div>}
+            {c.requested_url && <div className="text-[var(--color-muted)] break-all">Preusmereno sa: {host(c.requested_url)}</div>}
             {c.larger_note && <div className="text-[var(--color-muted)]">Veća verzija: {c.larger_note}</div>}
             {(c.source_kind || c.source_role) && <div className="text-[var(--color-muted)]">{[c.source_kind, c.source_role].filter(Boolean).join(" · ")}</div>}
             <Where c={c} />
@@ -86,7 +97,7 @@ function Product({ p }: { p: any }) {
       {p.limited?.length > 0 && <div className="mt-3"><div className="label">Ograničena rezolucija (ispod {800} px, ne koriste se automatski)</div>
         <div className="grid sm:grid-cols-3 md:grid-cols-4 gap-2">{p.limited.map((c: any, i: number) => (
           <div key={i} className="rounded-lg border border-[var(--color-line)] overflow-hidden text-xs">
-            {c.preview && <img src={c.preview} alt="" className="w-full aspect-[4/3] object-cover bg-[var(--color-ivory-2)]" />}
+            <Thumb src={c.preview} alt={c.image_url} onOpen={setBig} />
             <div className="p-2 space-y-1"><span className={`badge ${LEVEL[c.match]?.[0] || ""}`}>{LEVEL[c.match]?.[1] || c.match}</span>
               <div><b>{c.width} × {c.height} px</b></div><div className="text-[var(--color-muted)]">{c.reason}</div><Where c={c} />
               <a href={c.image_url} target="_blank" rel="noreferrer noopener" className="underline">fotografija</a></div></div>))}</div></div>}
@@ -96,6 +107,10 @@ function Product({ p }: { p: any }) {
           {r.stage && <span className="badge mr-1">{r.stage}</span>}
           {r.image_url ? <a href={r.image_url} target="_blank" rel="noreferrer noopener" className="underline break-all">{r.image_url.split("/").pop()?.slice(0, 60) || r.image_url}</a> : null}
           {r.image_url ? " — " : ""}{r.reason}{r.image_host && r.source_host && r.image_host !== r.source_host ? <span className="text-[var(--color-muted)]"> (fajl na {r.image_host})</span> : null}</li>)}</ul></details>}
+
+      {big && <div role="dialog" aria-label="Uvećana fotografija" className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 cursor-zoom-out"
+        onClick={() => setBig(null)}>
+        <img src={big.src} alt={big.alt} className="max-w-full max-h-full object-contain bg-white" /></div>}
     </div>);
 }
 
