@@ -310,3 +310,19 @@ Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additi
   and `\d brand_product_pages` (expected: no 026 on production until PR 35 is released).
 - Retry-After: honoured in full; `retry_after_s` bigint; ≥ 100 years or past a date's range → pause until 9999-12-31
   (shown as "bez roka"); active pauses are read by `pause_until > now()` however old the row is.
+
+### Third review (owner, 2026-12-18)
+- 503 with Retry-After: the whole answering host (the redirect target, if any) is paused at least as long as the
+  site asked (`pause_for` = max(own rule, Retry-After)); an unreadable robots.txt honours it too; a 429 on robots.txt
+  is a wait, not "no rules". Within one search a host that answered 429, or 503 + Retry-After, is not asked again.
+- Shared cache: the gate of the asking product is checked before the cache, on a cached result's final address and
+  every redirect on its way (webget records the chain); a refused product never gets or counts another's result.
+- `brand_store.record()` returns `saved` true/false; a rolled-back save reports 0 rows and the error (production adds
+  it to the image-research problems, the photo test shows it). One automatic retry for transient DB errors; every
+  check carries the search's `run_id` (027), so saving the same search twice writes nothing twice.
+- 027 changes only known earlier forms (unique (brand_id,url) or (brand_id,url,product_norm,variant_key)); an unknown
+  unique rule, unique index or column type stops it before any change, with the reason (tested through `migrate()`).
+- `photo_checks.safe_url` drops user/password and masks secret path segments; `scrub_text` masks bare tokens; the
+  photo test report is scrubbed in values and keys before it is stored or shown.
+- A GTIN-only and an MPN-only record of the same page/name/variant stay separate rows (only a shared identifier, or
+  none on either side, joins a row); such a page is offered without the "earlier success" bonus.

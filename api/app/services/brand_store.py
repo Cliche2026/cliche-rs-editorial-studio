@@ -2,6 +2,7 @@
 from existing Studio data, and the owner's edits. Logic without the database is in services/brand_library."""
 from __future__ import annotations
 
+import psycopg
 from datetime import datetime, timedelta, timezone
 
 from psycopg.types.json import Jsonb
@@ -131,7 +132,9 @@ def upsert_page(brand_id, source_id, g: dict, *, article_id: str | None, success
                         where brand_id = %s and url = %s and product_norm = %s and variant_key = %s
                         order by (id_key = '') desc, created_at""",
                     [brand_id, g["url"], g.get("product_norm") or "", g.get("variant_key") or ""], conn):
-        if not bl.ids_conflict(mine, bl.comparable_ids(r["identifiers"])):
+        # third review: only the SAME identity joins a row (a shared identifier, or none on either side); a GTIN-only
+        # and an MPN-only record stay two rows — no conflict is not proof of the same variant
+        if bl.same_identity(mine, bl.comparable_ids(r["identifiers"])):
             ik = r["id_key"]
             break
     return db.one("""
@@ -265,27 +268,42 @@ def _check_row(conn, memory: bl.SearchMemory, brand_id, source_id, page_id, url:
     until = pause_until(pause_s)
     db.exec("""insert into source_checks(mode, brand_id, brand_source_id, product_page_id, article_id, url, host, level, outcome,
                                          http_status, retry_after_s, relevant, usable, max_width, max_height, note, pause_level,
-                                         pause_key, pause_until)
-               values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                         pause_key, pause_until, run_id)
+               values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             [memory.mode, brand_id, source_id, page_id, memory.article_id, bl.clean_url(url) or "", bl.host_of(url), level, outcome,
              # any Retry-After at or past FOREVER is kept as FOREVER: the same meaning ("bez roka"), and it always fits the column
              code, min(retry, bl.FOREVER) if retry is not None else None, relevant, usable, w, h, bl.scrub(note)[:300], pause_level if until or outcome in ("uspeh", "rucno") else None,
-             pause_key if until or outcome in ("uspeh", "rucno") else None, until], conn)
+             pause_key if until or outcome in ("uspeh", "rucno") else None, until, getattr(memory, "run_id", None)], conn)
 
 
 def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
     """After a search: every page, sitemap and failed photo becomes a check; production also earns pauses, counts
     successes and failures, remembers product pages that worked and new sources Nina met. A test writes only its own
-    rows (mode "test"): no pause, no counter, no new source. Never raises: the library must never stop Nina."""
+    rows (mode "test"): no pause, no counter, no new source. Never raises: the library must never stop Nina.
+
+    Third review, point 3: everything is written in ONE transaction. The answer says honestly what happened:
+    saved=True with the counts, or saved=False with the error and ZERO counts (a rolled-back write saved nothing).
+    A short database hiccup (lost connection, deadlock, serialization) is retried once; the search's run_id on its
+    checks makes a retry safe: if the first attempt was in fact committed, nothing is written twice."""
     if memory is None:
         return {}
-    done = {"checks": 0, "pages": 0, "sources": 0}
-    try:
-        with db.tx() as c:
-            _record(c, memory, searches, v, done)
-    except Exception as e:  # noqa: BLE001
-        done["error"] = str(e)[:200]
-    return done
+    last = ""
+    for attempt in (1, 2):
+        done = {"checks": 0, "pages": 0, "sources": 0}
+        try:
+            with db.tx() as c:
+                if db.val("select exists(select 1 from source_checks where run_id = %s)", [memory.run_id], c):
+                    return {**done, "saved": True, "already_saved": True}
+                _record(c, memory, searches, v, done)
+            return {**done, "saved": True}
+        except (psycopg.OperationalError, psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected) as e:
+            last = f"{type(e).__name__}: {bl.scrub(str(e))[:160]}"
+            continue
+        except Exception as e:  # noqa: BLE001
+            last = f"{type(e).__name__}: {bl.scrub(str(e))[:160]}"
+            break
+    return {"checks": 0, "pages": 0, "sources": 0, "saved": False,
+            "error": f"biblioteka brendova nije sačuvala ovu pretragu ({last}); ništa iz nje nije upisano"}
 
 
 def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> None:
@@ -356,6 +374,8 @@ def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> 
                     pause_level = bl.escalate(refused, bl.section_of(url))
                 elif outcome == "previse_zahteva":
                     pause_level = "domen"
+                elif outcome == "greska_servera" and retry is not None:
+                    pause_level = "domen"    # 503 + Retry-After: the service asked the whole host to wait
                 elif outcome in ("greska_servera", "mreza"):
                     recent = db.val("""select count(*) from source_checks where mode = 'produkcija' and host = %s
                                          and outcome in ('greska_servera', 'mreza') and created_at > now() - interval '1 day'""", [host], c) or 0
@@ -365,7 +385,9 @@ def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> 
                 elif outcome == "nije_pronadjeno" and level == "stranica":
                     pause_level = "stranica"
                 if pause_level:
-                    pause_key_ = bl.pause_key(pause_level, url)
+                    who = bl.answering_host(result)
+                    target = f"https://{who}/" if pause_level == "domen" and who and who != host else url
+                    pause_key_ = bl.pause_key(pause_level, target)
                     pause_s = bl.pause_for(pause_level, outcome, streak=_streak(pause_key_, c), retry_after=retry,
                                            robots_unreadable="nije dostupan" in result)
             elif prod and outcome == "uspeh":

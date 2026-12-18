@@ -119,12 +119,13 @@ def _measure_and_preview(data: bytes) -> tuple[int, int, str]:
 
 
 def _scrub(x):
-    """Every address in the report with its secret query parameters masked (photo_checks.safe_url)."""
+    """The report as it may be stored and shown: every address (values AND keys) with its secret parts masked — query
+    parameters, path tokens, user/password — and bare tokens in messages (PR 35, third review, point 5)."""
     if isinstance(x, dict):
-        return {k: _scrub(v) for k, v in x.items() if k != "preview"} | ({"preview": x["preview"]} if "preview" in x else {})
-    if isinstance(x, list):
+        return {(_scrub(k) if isinstance(k, str) else k): (v if k == "preview" else _scrub(v)) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
         return [_scrub(v) for v in x]
-    if isinstance(x, str) and "://" in x and not x.startswith("data:"):
+    if isinstance(x, str) and not x.startswith("data:"):
         return photo_checks.scrub_text(x)
     return x
 
@@ -319,6 +320,9 @@ def run(article_id: str, user: dict | None = None) -> dict:
                    "package_originals": package["originals"], "package_ai": package["ai"],
                    "package_empty": package["empty_product_slots"]}
         report = {"article_id": str(article_id), "library": {"used": memory is not None, "test_rows": library_written.get("checks", 0),
+                                                             # third review, point 3: a rolled-back save says so (0 rows)
+                                                             "saved": bool(library_written.get("saved")),
+                                                             "error": library_written.get("error", ""),
                                                              "degraded": memory.degraded if memory is not None else "",
                                                              "note": "Probni test čita biblioteku brendova, a upisuje samo "
                                                                      "probne zapise: ne pauzira izvore i ne menja produkciju."}, "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests,

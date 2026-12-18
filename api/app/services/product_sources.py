@@ -165,6 +165,8 @@ class Budget:
         self._cache: dict[tuple[str, str], tuple] = {}
         self._cached_bytes = 0
         self._inflight: dict[tuple[str, str], threading.Event] = {}
+        # PR 35, third review: a host that answered 429, or 503 with Retry-After, is not asked again in this run
+        self._host_wait: dict[str, str] = {}
 
     def left(self, lease: Lease | None = None) -> str | None:
         if time.monotonic() > self.until - 1:
@@ -202,8 +204,19 @@ class Budget:
             lease.add(hits=1)
         if hit[0] == "ok":
             self.cache_bytes_saved += len(hit[1])
-            return hit[1:]
+            return hit[1:4]
         raise hit[1](hit[2])
+
+    def _cached_gate(self, key: tuple[str, str], gate) -> str | None:
+        """PR 35, third review, point 2: a result another product put in the shared cache is checked against THIS
+        product's gate — the final address and every redirect on the way — before it is given or counted."""
+        hit = self._cache.get(key)
+        if not gate or hit is None or hit[0] != "ok":
+            return None
+        for u in [*(hit[4] if len(hit) > 4 else ()), hit[3]]:
+            if u and (why := gate(u)):
+                return why
+        return None
 
     def _remember(self, key: tuple[str, str], value: tuple) -> None:
         if value[0] == "ok":
@@ -215,6 +228,8 @@ class Budget:
     def get(self, url: str, accept: str, limit: int, *, robots: bool = True, lease: Lease | None = None,
             gate=None) -> tuple[bytes, str, str]:
         key = self._key(url, accept)
+        if gate and (why := gate(url)):     # before the cache, a request already running, or the network
+            raise images.ImageRejected(why)
         while True:
             with self._l:
                 cached = key in self._cache
@@ -223,6 +238,8 @@ class Budget:
                     self._inflight[key] = threading.Event()
             if cached:
                 with self._l:
+                    if (why := self._cached_gate(key, gate)):
+                        raise images.ImageRejected(why)
                     return self._from_cache(key, lease)
             if wait is None:
                 break
@@ -239,7 +256,7 @@ class Budget:
                                                    "dok je čekao isti zahtev drugog proizvoda")
                     continue
         try:
-            body, ctype, final = self._fetch(url, accept, limit, robots, lease, gate)
+            body, ctype, final, chain = self._fetch(url, accept, limit, robots, lease, gate)
         except (images.ImageRejected, UnsafeUrl) as e:
             if not str(e).startswith(("preskočeno", LEASE_STOP, GATE_STOP)) and "prevelika" not in str(e) \
                     and GATE_STOP not in str(e):
@@ -248,10 +265,10 @@ class Budget:
             raise
         else:
             with self._l:
-                self._remember(key, ("ok", body, ctype, final))
+                self._remember(key, ("ok", body, ctype, final, tuple(chain)))
                 fkey = self._key(final or url, accept)
                 if fkey != key and fkey not in self._cache:
-                    self._remember(fkey, ("ok", body, ctype, final))   # the redirect's target, too
+                    self._remember(fkey, ("ok", body, ctype, final, ()))   # the redirect's target, too
             return body, ctype, final
         finally:
             with self._l:
@@ -259,11 +276,27 @@ class Budget:
             if ev:
                 ev.set()
 
-    def _fetch(self, url: str, accept: str, limit: int, robots: bool, lease: Lease | None, gate=None) -> tuple[bytes, str, str]:
+    def _waiting(self, url: str) -> str | None:
+        with self._l:
+            return self._host_wait.get((urlsplit(url).hostname or "").lower())
+
+    def _note_wait(self, e: Exception) -> None:
+        """A 429, or a 503 that names its Retry-After: that host is not asked again in this run (the library pauses
+        it for the time the site asked; later runs keep to that pause)."""
+        m = re.search(r"(\S+) je vratio (429|503)\b", str(e))
+        if m and (m.group(2) == "429" or "Retry-After" in str(e)):
+            with self._l:
+                self._host_wait.setdefault(m.group(1).lower(), f"preskočeno: {m.group(1)} je tražio da sačekamo "
+                                                              f"({m.group(2)}), u ovoj pretrazi se ne pita ponovo")
+
+    def _fetch(self, url: str, accept: str, limit: int, robots: bool, lease: Lease | None,
+               gate=None) -> tuple[bytes, str, str, list]:
         # PR 35 review (second round, point 3): the brand library's gate (a source the owner rejected, a paused page,
         # section or domain) is asked BEFORE the first request and before every redirect, so no request is ever sent
         # to such an address; the refusal is not cached (another product may be allowed there)
         if gate and (why := gate(url)):
+            raise images.ImageRejected(why)
+        if (why := self._waiting(url)):
             raise images.ImageRejected(why)
         if robots and (why := self.refused(url, lease)):
             raise images.ImageRejected(why)
@@ -282,10 +315,13 @@ class Budget:
         stats: dict = {}
 
         def hop(target: str) -> str | None:   # each redirect: the library's gate, one more request, the target's robots.txt
-            return (gate(target) if gate else None) or self._slot(lease) or (self.refused(target, lease) if robots else None)
+            return ((gate(target) if gate else None) or self._waiting(target) or self._slot(lease)
+                    or (self.refused(target, lease) if robots else None))
         try:
-            return images._get(url, accept, reserve, timeout=timeout, check_redirect=hop, stats=stats)
+            body, ctype, final = images._get(url, accept, reserve, timeout=timeout, check_redirect=hop, stats=stats)
+            return body, ctype, final, list(stats.get("chain") or [])
         except images.ImageRejected as e:
+            self._note_wait(e)
             if reserve < limit and "prevelika" in str(e):
                 if lease and lease.max_bytes - lease.bytes < self.max_bytes - self.bytes + reserve:
                     raise images.ImageRejected(f"{LEASE_STOP}podaci dodeljeni ovom proizvodu nisu dovoljni za ovu datoteku") from e
@@ -314,13 +350,14 @@ class Budget:
             raise
         except images.ImageRejected as e:
             m = re.search(r"vratio (\d{3})", str(e))
-            if m and 400 <= int(m.group(1)) < 500:
-                pass   # "unavailable" (404, 403...): no rules apply
+            if m and 400 <= int(m.group(1)) < 500 and m.group(1) != "429":
+                pass   # "unavailable" (404, 403...): no rules apply (a 429 is a request to wait, not "no rules")
             elif str(e).startswith(("preskočeno", LEASE_STOP)):
                 return None, "", str(e)   # out of budget: not remembered, another product may still read it
             else:
+                ra = re.search(r"Retry-After: \d+ s", str(e))
                 refusal = (f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); po pravilu RFC 9309 "
-                           "sajt se tada ne čita")
+                           "sajt se tada ne čita" + (f" {ra.group(0)}" if ra else ""))
         except Exception as e:  # noqa: BLE001
             refusal = f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); sajt se tada ne čita"
         with self._l:

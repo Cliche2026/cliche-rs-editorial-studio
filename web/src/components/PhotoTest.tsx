@@ -147,6 +147,7 @@ export function PhotoTestReport({ r }: { r: any }) {
         {s.interrupted ? <> · prekinuto ograničenjem: <b className="text-[var(--color-err)]">{s.interrupted}</b></> : null}
         {r.stopped_by_limit ? <div className="text-[var(--color-err)]">{r.stopped_by_limit}</div> : null}</div>}
       {r.library?.used && <p className="text-xs text-[var(--color-muted)]">{r.library.note} Probnih zapisa: {r.library.test_rows}.</p>}
+      {r.library?.used && r.library.error && <p className="text-xs text-[var(--color-warn)]">Upis u biblioteku nije uspeo: {r.library.error}</p>}
       <div>
         <div className="kicker mb-2">Probni nalaz</div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">

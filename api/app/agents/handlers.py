@@ -841,7 +841,9 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         [s.get("product") or {} for s in prod_slots], v, media, net, product_sources.production_prepare, workers=PRODUCT_WORKERS,
         memory=memory)
     if memory is not None:
-        brand_store.record(memory, found_all, v)   # what this search learned (checks, pauses, pages that worked)
+        saved = brand_store.record(memory, found_all, v)   # what this search learned (checks, pauses, pages that worked)
+        if not saved.get("saved"):   # third review, point 3: a failed save is reported, never shown as saved
+            problems.append(saved.get("error") or "biblioteka brendova nije sačuvala ovu pretragu")
     searches = dict(zip((s["slot"] for s in prod_slots), found_all))
     for s in slots:
         ids: list[str] = []

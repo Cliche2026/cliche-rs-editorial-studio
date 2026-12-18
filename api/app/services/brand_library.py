@@ -46,6 +46,7 @@ FROM_LABEL = {"milicina_pretraga": "Miličino istraživanje (već plaćeno)", "l
               "uklonjen_link": "Miličin uklonjeni link", "izvor_teksta": "izvor teksta", "link_teksta": "link u tekstu",
               "vizual": "ranije upotrebljena fotografija", "nina": "Nina tokom pretrage", "vlasnica": "dodala vlasnica",
               "izbor_zemalja": "hreflang potvrđenog sajta (jak dokaz)", "urednistvo": "dodalo uredništvo (ne vlasnica)", "biblioteka_uspesna": "biblioteka: ranije uspešna stranica",
+              "biblioteka": "biblioteka: stranica istog naziva, identitet nepotvrđen",
               "tekst": "tekst članka"}
 NOT_COUNTRY = {"eu", "io", "co", "ai", "tv", "me", "fm", "ly", "to", "cc", "ws", "gg", "sh", "is", "it"}  # "it" handled below
 COUNTRY_WORDS = {"usa": "us", "us": "us", "uk": "gb", "gb": "gb", "srbija": "rs", "serbia": "rs", "rs": "rs"}
@@ -107,6 +108,20 @@ def ids_conflict(a: dict[str, set[str]], b: dict[str, set[str]]) -> str:
     return next((k for k in ("gtin", "mpn") if a.get(k) and b.get(k) and not (a[k] & b[k])), "")
 
 
+def ids_shared(a: dict[str, set[str]], b: dict[str, set[str]]) -> bool:
+    """At least one identifier of the same kind with the same value (a positive proof, not just "no conflict")."""
+    return any(a.get(k) and b.get(k) and (a[k] & b[k]) for k in ("gtin", "mpn"))
+
+
+def same_identity(a: dict[str, set[str]], b: dict[str, set[str]]) -> bool:
+    """Third review: may two records with this product name and variant be ONE row? Only when neither declares a
+    comparable identifier, or when they share one and contradict on none. A GTIN-only and an MPN-only record are NOT
+    merged: no conflict is not proof of the same variant."""
+    if not a and not b:
+        return True
+    return ids_shared(a, b) and not ids_conflict(a, b)
+
+
 def id_key(identifiers: dict) -> str:
     """The identity a library row was made for ("gtin:00012345678905|mpn:ab12"); "" without comparable identifiers."""
     c = comparable_ids(identifiers)
@@ -124,6 +139,8 @@ def page_fits(page: dict, product: dict, brand_name: str = "") -> tuple[bool, st
     clash = ids_conflict(comparable_ids(product), comparable_ids(page.get("identifiers") or {}))
     if clash:
         return False, f"drugi identifikator ({clash.upper()})"
+    mine_ids, page_ids = comparable_ids(product), comparable_ids(page.get("identifiers") or {})
+    unproven = bool(mine_ids and page_ids and not ids_shared(mine_ids, page_ids))
     _label, key, vol = variant_of(product)
     pkey = page.get("variant_key") or ""
     pvol = page.get("volume") or ""
@@ -132,7 +149,8 @@ def page_fits(page: dict, product: dict, brand_name: str = "") -> tuple[bool, st
     mine_v, theirs_v = key.split("|")[0], pkey.split("|")[0]
     if mine_v and theirs_v and mine_v != theirs_v:
         return False, "druga varijanta"
-    return True, ""
+    # both declare identifiers, but of different kinds (GTIN vs MPN): a place to look, never "this product's page"
+    return True, ("identitet nije potvrđen (različite vrste oznaka)" if unproven else "")
 
 
 def better_name(a: str, b: str) -> str:
@@ -264,8 +282,7 @@ def scrub(text: str) -> str:
     return BARE_SECRET.sub("[skriveno]", out)
 
 
-BARE_SECRET = re.compile(r"\beyJ[\w-]{8,}\.[\w-]+(?:\.[\w-]*)?|(?i:bearer)\s+[\w.~+/=-]{12,}"
-                         r"|(?i:\b(?:token|signature|sig|api_?key|access_token|password|secret)=)[^\s&\"']+")
+BARE_SECRET = photo_checks.BARE_SECRET
 
 
 def press_prefix(url: str) -> str:
@@ -507,11 +524,19 @@ def pause_for(level: str, outcome: str, *, streak: int = 1, retry_after: int | N
         return min(90, 7 * 2 ** (streak - 1)) * DAY
     if outcome == "previse_zahteva":
         return max(60, retry_after if retry_after is not None else DAY)
+    # third review, point 1: a 503 (or an unreadable robots.txt) that names its Retry-After is never tried before that time
     if outcome in ("greska_servera", "mreza"):
-        return min(7, (1, 3, 7)[min(streak, 3) - 1]) * DAY
+        return max(min(7, (1, 3, 7)[min(streak, 3) - 1]) * DAY, retry_after or 0)
     if outcome == "robots" and robots_unreadable:
-        return DAY
+        return max(DAY, retry_after or 0)
     return None
+
+
+def answering_host(text: str) -> str:
+    """The host that actually answered with an error ("x.example je vratio 503"): after a redirect it is the target,
+    not the address that was asked, and its pause belongs to it."""
+    m = re.search(r"(?:^|\s)([a-z0-9.-]+\.[a-z]{2,}) je vratio \d{3}", text or "", re.I)
+    return m.group(1).lower() if m else ""
 
 
 def escalate(refused_pages: dict[str, set[str]], section: str) -> str:
@@ -616,6 +641,10 @@ class SearchMemory:
                  pages: list[dict] | None = None, pauses: dict | None = None, web_sources: list[str] | None = None,
                  article_id: str | None = None, degraded: str = "") -> None:
         self.mode = mode
+        # third review, point 3: one id per search; every check it writes carries it, so a repeated save never
+        # writes the same search twice (record() looks for it first)
+        import uuid
+        self.run_id = str(uuid.uuid4())
         # review 18.12., point 7: the library could not be read in full; only the owner's rejections (and pauses) were
         # read again, and a source whose status is unknown is not used for automatic choices
         self.degraded = degraded
@@ -742,10 +771,13 @@ class SearchMemory:
         for g in self.pages:
             if g.get("brand_norm") != bn or g.get("status") != "uspesna" or g["url"] in seen:
                 continue
-            fits, _why = page_fits(g, product, self.brands.get(bn, {}).get("name") or brand)
+            fits, why = page_fits(g, product, self.brands.get(bn, {}).get("name") or brand)
             if not fits:
                 continue   # another product, variant, volume or identifier on the same page: never its row (PR 33)
             seen.add(g["url"])
+            if why:   # identity not shown by a shared identifier: no "earlier success" bonus, an ordinary place to look
+                out.append((g["url"], f"zapamćena stranica istog naziva — {why} (mesto za proveru)", "biblioteka"))
+                continue
             out.append((g["url"], "zapamćena stranica ovog proizvoda (biblioteka: mesto za proveru, nije potvrda fotografije)",
                         "biblioteka_uspesna"))
         ident = pm.Identity(product)

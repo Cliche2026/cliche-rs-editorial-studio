@@ -205,20 +205,33 @@ def larger_variant(url: str, have_w: int = 0) -> str | None:
 
 def safe_url(url: str) -> str:
     """An address fit for records, reports and logs: the same secret parts signed() looks for (SECRET_PARAM query keys,
-    SECRET_PATH segments) are replaced by "…". The full address is used only inside the run that read it."""
+    SECRET_PATH segments) are replaced by "…". The full address is used only inside the run that read it.
+    PR 35, third review, point 5: also no user name/password, and every secret-looking path segment (a value after
+    token/sig/key…, a JWT, a long random or hex string) becomes a one-way fingerprint (brand_library.mask_path)."""
+    from .brand_library import mask_path   # lazy: brand_library imports this module
     try:
         p = urlsplit(url or "")
+        host = p.hostname or ""
+        port = p.port
     except ValueError:
         return ""
+    netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
     path = SECRET_PATH.sub(lambda m: m.group(0).split("=", 1)[0] + "=…" if "=" in m.group(0) else "/s--…--", p.path)
+    path = mask_path(path)
     parts = [(part.split("=", 1)[0] + "=…") if SECRET_PARAM.match(part.split("=", 1)[0]) else part
              for part in p.query.split("&")] if p.query else []
-    return urlunsplit((p.scheme, p.netloc, path, "&".join(parts), ""))
+    return urlunsplit((p.scheme, netloc, path, "&".join(parts), ""))
+
+
+# a secret outside an address (an error message quoting a header or a parameter): JWT, Bearer token, token=…
+BARE_SECRET = re.compile(r"\beyJ[\w-]{8,}\.[\w-]+(?:\.[\w-]*)?|(?i:bearer)\s+[\w.~+/=-]{12,}"
+                         r"|(?i:\b(?:token|signature|sig|api_?key|access_token|password|secret)=)(?!…)[^\s&\"']+")   # a value already masked ("…") stays as it is
 
 
 URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>()]+")
 
 
 def scrub_text(text: str) -> str:
-    """Every address inside a message with its secret parameters masked (for notes kept in the database)."""
-    return URL_IN_TEXT.sub(lambda m: safe_url(m.group(0)), text or "")
+    """Every address inside a message with its secret parts masked, and bare secrets too (for notes kept in the
+    database, reports and the screen)."""
+    return BARE_SECRET.sub("[skriveno]", URL_IN_TEXT.sub(lambda m: safe_url(m.group(0)), text or ""))

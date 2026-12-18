@@ -120,6 +120,7 @@ def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_
         if 300 <= status < 400 and loc:
             url = urljoin(url, loc)
             stats["hops"] = stats.get("hops", 0) + 1
+            stats.setdefault("chain", []).append(url)   # PR 35: every redirect target, for a later gate check of a cached result
             continue
         return Page(status, ctype or "", body, url)
     raise UnsafeUrl("previše preusmeravanja")

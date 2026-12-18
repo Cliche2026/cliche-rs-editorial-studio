@@ -49,11 +49,10 @@ def test_different_gtins_on_one_page_stay_two_rows():
 def test_only_identifiers_of_the_same_kind_are_compared():
     b = brand_store.ensure_brand("Lancôme")
     url = "https://lancome.example/genifique-2"
-    a = brand_store.upsert_page(b["id"], None, _g(url, {"gtin13": "3614273069540"}), article_id=None)
-    # an MPN next to a GTIN is not a contradiction (different kinds), nor is a shop's own SKU
-    m = brand_store.upsert_page(b["id"], None, _g(url, {"mpn": "LC-123"}), article_id=None)
-    s = brand_store.upsert_page(b["id"], None, _g(url, {"sku": "shop-998"}), article_id=None)
-    assert a["id"] == m["id"] == s["id"]
+    a = brand_store.upsert_page(b["id"], None, _g(url, {"gtin13": "3614273069540", "mpn": "LC-123"}), article_id=None)
+    # the same MPN joins (a shared value); a shop's SKU is never compared (third review: a SKU alone is no proof either)
+    m = brand_store.upsert_page(b["id"], None, _g(url, {"mpn": "lc-123", "sku": "shop-998"}), article_id=None)
+    assert a["id"] == m["id"]
     assert set(db.val("select identifiers from brand_product_pages where id = %s", [a["id"]])) == {"gtin13", "mpn", "sku"}
     # a second, different MPN is a contradiction: its own row
     m2 = brand_store.upsert_page(b["id"], None, _g(url, {"mpn": "LC-999"}), article_id=None)
@@ -242,12 +241,15 @@ def test_027_upgrades_the_first_draft_of_026_without_losing_rows():
 
 def test_027_refuses_a_structure_it_cannot_bring_to_the_final_form():
     up = (MIG_DIR / "027_brand_library_upgrade.sql").read_text()
-    with db.tx() as cn:
-        cn.execute("alter table brand_product_pages add constraint extra_rule unique (brand_id, host, url)")
-    # the loop drops unknown uniqueness rules too, so this one is replaced, not refused: the result is the final form
-    with db.tx() as cn:
-        cn.execute(up)
-    assert db.val("select count(*) from pg_constraint where conrelid = 'brand_product_pages'::regclass and contype = 'u'") == 1
+    db.exec("alter table brand_product_pages add constraint extra_rule unique (brand_id, host, url)")
+    try:
+        # third review, point 4: an unknown uniqueness rule is never dropped: the migration stops and changes nothing
+        with pytest.raises(psycopg.Error, match="extra_rule"):
+            with db.tx() as cn:
+                cn.execute(up)
+        assert db.val("select count(*) from pg_constraint where conname = 'extra_rule'") == 1
+    finally:
+        db.exec("alter table brand_product_pages drop constraint if exists extra_rule")
     # a missing table is refused and nothing changes (the migration's own transaction rolls back)
     with pytest.raises(psycopg.Error):
         with db.tx() as cn:
