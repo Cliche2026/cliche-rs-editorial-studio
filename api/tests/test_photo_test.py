@@ -129,10 +129,18 @@ def test_photo_test_reports_and_changes_nothing(site, owner_headers):
     reasons = " | ".join(x["reason"] for x in volvo["rejected"])
     assert "samostalni logo" in reasons
     # PR 33: relevant photos under 800 px are leads with limited resolution, not candidates
-    assert sorted((x["width"], x["height"]) for x in volvo["limited"]) == [(300, 200), (600, 400)]
+    assert sorted((x["width"], x["height"]) for x in volvo["limited"]) == [(600, 400)]
     assert all("ograničena rezolucija" in x["reason"] for x in volvo["limited"])
+    # PR 34: a thumbnail the page declares 300 px wide, without a larger version and without the product's name, is
+    # not downloaded at all (it never takes the page's identity)
+    assert "mala sličica (300×?) bez veće verzije" in reasons
     assert cand["match"] == "tacno" and cand["found_via"] == "og:image" and cand["image_host"] == "volvocars.test"
-    assert volvo["counts"]["addresses"] == 4 and volvo["counts"]["downloaded"] == 4 and volvo["counts"]["usable"] == 1
+    assert volvo["counts"]["addresses"] == 4 and volvo["counts"]["downloaded"] == 3 and volvo["counts"]["usable"] == 1
+    assert volvo["counts"]["avoided"] == 1 and volvo["counts"]["relevant"] == 1 and cand["relevant"] is True
+    assert volvo["network"]["basic_search"] is True and volvo["network"]["status_code"] == "zavrsena_relevantni"
+    assert rep["summary"]["basic_search_all"] is True and rep["cache_hits"] >= 0
+    # Lexus has no link and no known brand site: "no known allowed source", not "not started" and not "finished"
+    assert lexus["network"]["status_code"] == "nema_izvora" and rep["summary"]["no_source"] == 1
     assert volvo["heading"] == "Volvo XC90 Nordic Core za porodicu"
     # rights belong to the candidate's own page, in neutral words: where it was found, not who owns it
     assert cand["rights"]["kind"] == "pretpostavljeni zvanični sajt brenda" and cand["rights"]["page_url"] == cand["page_url"]

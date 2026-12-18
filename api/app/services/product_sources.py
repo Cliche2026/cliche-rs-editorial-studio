@@ -43,6 +43,12 @@ relevant photos under images.MIN_WIDTH are kept as leads with limited resolution
 fingerprint, colour and variant) keep the larger one; a standalone logo is dropped only on several signals. The page
 stays the provenance of a photo served from another host (a CDN): both hosts and how the photo was found are kept.
 
+PR 34 (owner 2026-12-18): all products of one text are searched together (search_many), in three rounds with fair
+shares of the run's one budget — basic coverage for every product first, then products without a good candidate,
+then more photos — products in parallel, and each address read once per run (Budget cache, memory only). Icons,
+social and share buttons, tracking pixels, sprites, navigation and small thumbnails are left out before download and
+never take the page's identity; the match weighs distinctive words above generic ones (product_match).
+
 Every request (robots.txt, sitemaps, pages, photos) goes through one Budget: requests, bytes and seconds, with each
 request's timeout cut to the time left. robots.txt is honoured for pages and sitemaps; a site that refuses (403, 429,
 a protection page) is reported, never retried or worked around.
@@ -53,6 +59,7 @@ import base64
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import unicodedata
 from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
@@ -95,10 +102,49 @@ SITEMAP_BYTES = 3_000_000
 ROBOTS_BYTES = 200_000
 
 
+CACHE_BYTES = 40_000_000   # bodies kept in memory for one run (pages, robots, sitemaps, photos): never saved
+
+
+class Lease:
+    """A share of the run's Budget given to one product in one round (PR 34): at most this many requests, bytes and
+    seconds. What it does not use stays in the common pool. stats = the product's running totals over all rounds."""
+
+    def __init__(self, *, requests: int, max_bytes: int, seconds: float, stats: dict | None = None, label: str = "") -> None:
+        self.max_requests, self.max_bytes, self.seconds = requests, max_bytes, seconds
+        self.until = time.monotonic() + seconds
+        self.requests = self.bytes = self.cache_hits = 0
+        self.stats = stats if stats is not None else {}
+        self.label = label
+
+    def left(self) -> str | None:
+        if time.monotonic() > self.until:
+            return f"{LEASE_STOP}isteklo vreme dodeljeno ovom proizvodu ({self.label})"
+        if self.requests >= self.max_requests:
+            return f"{LEASE_STOP}iskorišćeno {self.max_requests} zahteva dodeljenih ovom proizvodu ({self.label})"
+        if self.bytes >= self.max_bytes:
+            return f"{LEASE_STOP}iskorišćeni podaci dodeljeni ovom proizvodu ({self.label})"
+        return None
+
+    def add(self, requests: int = 0, nbytes: int = 0, hits: int = 0) -> None:
+        self.requests += requests
+        self.bytes += nbytes
+        self.cache_hits += hits
+        for k, n in (("requests", requests), ("bytes", nbytes), ("cache_hits", hits)):
+            self.stats[k] = self.stats.get(k, 0) + n
+
+
+LEASE_STOP = "pauza: "   # a product's share of one round is used up (the rest of the run goes on)
+
+
 class Budget:
     """Network limits for one search (the photo test, or one article in production), shared by its threads. Every
     request reserves its slot, its bytes (the size limit it may read) and its time BEFORE it starts, under a lock; each
     redirect it follows takes one more slot. Bytes are counted as read (webget stats), failed and cut transfers too.
+
+    PR 34: one run keeps what it has already read in memory (CACHE_BYTES at most, never on disk, gone when the run
+    ends): the same address — a page several products share, robots.txt, a sitemap, a photo, a redirect target — is
+    requested once; a request already running for another product is waited for instead of repeated, and a refusal
+    or a missing page is remembered too. A request may be charged to a product's Lease.
 
     Source rules (owner 2026-12-17): robots.txt is honoured for every request — pages, sitemaps, photos and every
     redirect target — following RFC 9309: no robots.txt (4xx) means no rules; a robots.txt that can't be read because
@@ -107,60 +153,152 @@ class Budget:
 
     def __init__(self, *, requests: int, max_bytes: int, seconds: int, per_request: float) -> None:
         self.max_requests, self.max_bytes, self.seconds, self.per_request = requests, max_bytes, seconds, per_request
-        self.until = time.monotonic() + seconds
+        self.started = time.monotonic()
+        self.until = self.started + seconds
         self.requests = 0
         self.bytes = 0          # bytes read, plus bytes reserved by requests still running
+        self.cache_hits = 0
+        self.cache_bytes_saved = 0
         self._l = threading.Lock()
         self._robots: dict[str, tuple[RobotFileParser | None, str, str]] = {}
+        self._cache: dict[tuple[str, str], tuple] = {}
+        self._cached_bytes = 0
+        self._inflight: dict[tuple[str, str], threading.Event] = {}
 
-    def left(self) -> str | None:
+    def left(self, lease: Lease | None = None) -> str | None:
         if time.monotonic() > self.until - 1:
             return f"preskočeno: dostignuto vremensko ograničenje od {self.seconds} s"
         if self.requests >= self.max_requests:
             return f"preskočeno: dostignuto ograničenje od {self.max_requests} zahteva"
         if self.bytes >= self.max_bytes:
             return f"preskočeno: dostignuto ograničenje od {self.max_bytes / 1_000_000:g} MB preuzetih podataka"
-        return None
+        return lease.left() if lease else None
 
-    def _slot(self) -> str | None:
+    def remaining(self) -> tuple[int, int, float]:
         with self._l:
-            if (stop := self.left()):
+            return (max(0, self.max_requests - self.requests), max(0, self.max_bytes - self.bytes),
+                    max(0.0, self.until - 1 - time.monotonic()))
+
+    def _slot(self, lease: Lease | None = None) -> str | None:
+        with self._l:
+            if (stop := self.left(lease)):
                 return stop
             self.requests += 1
+            if lease:
+                lease.add(requests=1)
         return None
 
-    def get(self, url: str, accept: str, limit: int, *, robots: bool = True) -> tuple[bytes, str, str]:
-        if robots and (why := self.refused(url)):
+    @staticmethod
+    def _key(url: str, accept: str) -> tuple[str, str]:
+        return url.split("#", 1)[0], accept.split(",", 1)[0]
+
+    def _from_cache(self, key: tuple[str, str], lease: Lease | None):
+        hit = self._cache.get(key)
+        if hit is None:
+            return None
+        self.cache_hits += 1
+        if lease:
+            lease.add(hits=1)
+        if hit[0] == "ok":
+            self.cache_bytes_saved += len(hit[1])
+            return hit[1:]
+        raise hit[1](hit[2])
+
+    def _remember(self, key: tuple[str, str], value: tuple) -> None:
+        if value[0] == "ok":
+            if self._cached_bytes + len(value[1]) > CACHE_BYTES:
+                return
+            self._cached_bytes += len(value[1])
+        self._cache[key] = value
+
+    def get(self, url: str, accept: str, limit: int, *, robots: bool = True, lease: Lease | None = None) -> tuple[bytes, str, str]:
+        key = self._key(url, accept)
+        while True:
+            with self._l:
+                cached = key in self._cache
+                wait = None if cached else self._inflight.get(key)
+                if not cached and wait is None:
+                    self._inflight[key] = threading.Event()
+            if cached:
+                with self._l:
+                    return self._from_cache(key, lease)
+            if wait is None:
+                break
+            # the same address is being read for another product right now: wait for it instead of asking again, but
+            # never past this run's time nor past the time of this product's share of the round (PR 34 review)
+            until = min(self.until - 1, lease.until) if lease else self.until - 1
+            wait.wait(max(0.0, until - time.monotonic()))
+            with self._l:
+                if key not in self._cache:
+                    if time.monotonic() >= self.until - 1:
+                        raise images.ImageRejected(f"preskočeno: dostignuto vremensko ograničenje od {self.seconds} s")
+                    if lease and time.monotonic() >= lease.until:
+                        raise images.ImageRejected(f"{LEASE_STOP}isteklo vreme dodeljeno ovom proizvodu ({lease.label}) "
+                                                   "dok je čekao isti zahtev drugog proizvoda")
+                    continue
+        try:
+            body, ctype, final = self._fetch(url, accept, limit, robots, lease)
+        except (images.ImageRejected, UnsafeUrl) as e:
+            if not str(e).startswith(("preskočeno", LEASE_STOP)) and "prevelika" not in str(e):
+                with self._l:
+                    self._remember(key, ("err", type(e), str(e)))   # a refusal or a missing page: never asked again
+            raise
+        else:
+            with self._l:
+                self._remember(key, ("ok", body, ctype, final))
+                fkey = self._key(final or url, accept)
+                if fkey != key and fkey not in self._cache:
+                    self._remember(fkey, ("ok", body, ctype, final))   # the redirect's target, too
+            return body, ctype, final
+        finally:
+            with self._l:
+                ev = self._inflight.pop(key, None)
+            if ev:
+                ev.set()
+
+    def _fetch(self, url: str, accept: str, limit: int, robots: bool, lease: Lease | None) -> tuple[bytes, str, str]:
+        if robots and (why := self.refused(url, lease)):
             raise images.ImageRejected(why)
         with self._l:
-            if (stop := self.left()):
+            if (stop := self.left(lease)):
                 raise images.ImageRejected(stop)
             self.requests += 1
-            reserve = min(limit, self.max_bytes - self.bytes)
+            room = self.max_bytes - self.bytes
+            if lease:
+                lease.add(requests=1)
+                room = min(room, lease.max_bytes - lease.bytes)
+            reserve = max(0, min(limit, room))
             self.bytes += reserve
-        timeout = max(1.0, min(self.per_request, self.until - time.monotonic()))
+        until = min(self.until, lease.until) if lease else self.until
+        timeout = max(1.0, min(self.per_request, until - time.monotonic()))
         stats: dict = {}
 
         def hop(target: str) -> str | None:   # each redirect: one more request, and the target's robots.txt
-            return self._slot() or (self.refused(target) if robots else None)
+            return self._slot(lease) or (self.refused(target, lease) if robots else None)
         try:
             return images._get(url, accept, reserve, timeout=timeout, check_redirect=hop, stats=stats)
         except images.ImageRejected as e:
             if reserve < limit and "prevelika" in str(e):
+                if lease and lease.max_bytes - lease.bytes < self.max_bytes - self.bytes + reserve:
+                    raise images.ImageRejected(f"{LEASE_STOP}podaci dodeljeni ovom proizvodu nisu dovoljni za ovu datoteku") from e
                 raise images.ImageRejected(f"preskočeno: ukupno ograničenje od {self.max_bytes / 1_000_000:g} MB preuzetih podataka") from e
             raise
         finally:
+            got = stats.get("bytes", 0)
             with self._l:
-                self.bytes += stats.get("bytes", 0) - reserve   # what was really read (a cut transfer too)
+                self.bytes += got - reserve   # what was really read (a cut transfer too)
+                if lease:
+                    lease.add(nbytes=got)
 
-    def robots(self, base: str) -> tuple[RobotFileParser | None, str, str]:
+    def robots(self, base: str, lease: Lease | None = None) -> tuple[RobotFileParser | None, str, str]:
         """(rules, raw text, refusal) for a site, read once per search. rules None = no rules; refusal = the site's
         robots.txt could not be read because of a server or network error (RFC 9309: then nothing is read there)."""
-        if base in self._robots:
-            return self._robots[base]
+        with self._l:
+            if base in self._robots:
+                return self._robots[base]
         parsed, raw, refusal = None, "", ""
         try:
-            body, _, _ = self.get(base + "/robots.txt", "text/plain,*/*", ROBOTS_BYTES, robots=False)
+            body, _, _ = self.get(base + "/robots.txt", "text/plain,*/*", ROBOTS_BYTES, robots=False, lease=lease)
             raw = body.decode("utf-8", "replace")
             parsed = RobotFileParser()
             parsed.parse(raw.splitlines())
@@ -170,25 +308,48 @@ class Budget:
             m = re.search(r"vratio (\d{3})", str(e))
             if m and 400 <= int(m.group(1)) < 500:
                 pass   # "unavailable" (404, 403...): no rules apply
-            elif str(e).startswith("preskočeno"):
-                refusal = str(e)   # out of budget: nothing more is read anyway
+            elif str(e).startswith(("preskočeno", LEASE_STOP)):
+                return None, "", str(e)   # out of budget: not remembered, another product may still read it
             else:
                 refusal = (f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); po pravilu RFC 9309 "
                            "sajt se tada ne čita")
         except Exception as e:  # noqa: BLE001
             refusal = f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); sajt se tada ne čita"
-        self._robots[base] = (parsed, raw, refusal)
+        with self._l:
+            self._robots[base] = (parsed, raw, refusal)
         return self._robots[base]
 
-    def refused(self, url: str) -> str | None:
+    def refused(self, url: str, lease: Lease | None = None) -> str | None:
         """Why robots.txt does not let Studio read this address, or None."""
         p = urlsplit(url)
-        rules, _, refusal = self.robots(f"{p.scheme}://{p.netloc}")
+        rules, _, refusal = self.robots(f"{p.scheme}://{p.netloc}", lease)
         if refusal:
             return refusal
         if rules is not None and not rules.can_fetch(UA_TOKEN, url):
             return f"robots.txt sajta {p.hostname} ne dozvoljava automatsko čitanje ove adrese"
         return None
+
+    def view(self, lease: Lease | None) -> "BudgetView":
+        return BudgetView(self, lease)
+
+
+class BudgetView:
+    """The Budget as one product sees it in one round: every request is also charged to its Lease."""
+
+    def __init__(self, budget: Budget, lease: Lease | None) -> None:
+        self.budget, self.lease = budget, lease
+
+    def get(self, url: str, accept: str, limit: int, *, robots: bool = True) -> tuple[bytes, str, str]:
+        return self.budget.get(url, accept, limit, robots=robots, lease=self.lease)
+
+    def left(self) -> str | None:
+        return self.budget.left(self.lease)
+
+    def robots(self, base: str):
+        return self.budget.robots(base, self.lease)
+
+    def refused(self, url: str) -> str | None:
+        return self.budget.refused(url, self.lease)
 
 
 def production_budget() -> Budget:
@@ -402,15 +563,17 @@ def _sitemap_pages(base: str, ident: pm.Identity, attempts: list[dict], budget: 
             attempts.append({"url": sm, "role": "mapa sajta brenda", "ok": True, "result": f"indeks sa {len(locs)} mapa"})
             continue
         same = [u for u in locs if images._site(_host(u)) == site]
-        scored = sorted(((s, len(u), u) for u in same if (s := _names(u, ident))), key=lambda x: (-x[0], x[1]))
-        hits += [u for _, _, u in scored[:3]]
+        scored = [(s, len(u), u) for u in same if (s := _names(u, ident))]
+        hits += scored
+        full = sum(1 for x in scored if x[0] == 2)
         foreign = len(locs) - len(same)
         attempts.append({"url": sm, "role": "mapa sajta brenda", "ok": True,
-                         "result": (f"{len(locs)} stranica, {len(scored)} sa nazivom modela" if locs else "prazna mapa")
+                         "result": (f"{len(locs)} stranica: {full} sa punim nazivom modela, {len(scored) - full} delimično"
+                                    if locs else "prazna mapa")
                          + (f"; {foreign} adresa na drugom sajtu se ne otvara" if foreign else "")})
-        if hits:
-            break
-    return hits
+        if full:
+            break   # PR 34: a partial name (one word of it) does not end the search of the other map files
+    return [u for _, _, u in sorted(hits, key=lambda x: (-x[0], x[1]))[:3]]
 
 
 def candidate_pages(product: dict, v: dict) -> list[tuple[str, str]]:
@@ -495,29 +658,44 @@ def proven_other(c: dict) -> bool:
 
 HOW_BONUS = {"ld+json Product": 20, "og:image": 6, "data atribut (veća verzija)": 6, "srcset": 5, "data atribut": 5,
              "picture/source": 5, "noscript": 3, "ld+json": 3}
+ZONE_LABEL = "navigacija, zaglavlje ili podnožje stranice"
+
+
+def _relevant_own(m: dict) -> bool:
+    """The photo's OWN words, its product card or the product's structured data name the product (not the page)."""
+    return m.get("level") in ("tacno", "delimicno") and m.get("scope") in ("fotografija", "kartica", "fotografija i kartica")
 
 
 def rank_page(page: dict, final: str, ident: pm.Identity, media: set[str], tried: set[str], *,
               product_page: bool) -> tuple[list[dict], list[dict]]:
     """(candidates, best first; skipped photos with why). Every address the page offers (up to page_images.MAX_IMAGES)
     is judged on what the page says about it BEFORE anything is downloaded. Placeholders, media hosts and photos whose
-    text names another product never take a slot."""
+    text names another product never take a slot.
+
+    PR 34: icons, social and share buttons, tracking pixels and CSS sprites are set aside by the page reader; photos of
+    the page's navigation, header or footer, stylesheet graphics and small thumbnails without a larger version are
+    not downloaded unless their own words name the product, and they never take the page's identity (a photo is "on
+    this product's page" only when it is in the page's content and may be a real photo)."""
     host = _host(final)
     ranked, skipped = [], []
     aside = page.get("set_aside") or {}
     for u in (aside.get("placeholders") or [])[:5]:
-        skipped.append({"image_url": u, "page_url": final, "stage": "čitanje stranice",
-                        "reason": "privremena slika (prazan piksel, animacija, vektorska ikonica), nije fotografija"})
-    if aside.get("icons") or aside.get("repeats"):
+        skipped.append({"image_url": u, "page_url": final, "stage": "čitanje stranice", "avoided": True,
+                        "reason": "privremena slika ili piksel za praćenje, nije fotografija: nije preuzeta"})
+    for x in (aside.get("icons") or [])[:5]:
+        skipped.append({"image_url": x["url"], "page_url": final, "stage": "čitanje stranice", "avoided": True,
+                        "reason": f"{x['why']}: nije preuzeta"})
+    more_icons = max(0, aside.get("icon_count", len(aside.get("icons") or [])) - 5)
+    if more_icons or aside.get("repeats"):
         skipped.append({"image_url": "", "page_url": final, "stage": "čitanje stranice",
-                        "reason": f"izostavljeno pre rangiranja: {len(aside.get('icons') or [])} ikonica, "
+                        "reason": f"izostavljeno pre rangiranja: još {more_icons} ikonica ili grafika, "
                                   f"{aside.get('repeats', 0)} ponovljenih adresa (spojene sa istom fotografijom)"})
     for i, im in enumerate(page["images"]):
         u = im["url"]
         base = {"image_url": u, "page_url": final, "reason": ""}
         if im["how"] == "privremena slika" or page_images.is_safe_placeholder(u):
             skipped.append({**base, "reason": "privremena slika (prazan piksel, animacija ili ikonica), nije fotografija; "
-                                              "prava adresa nije nađena u elementu", "stage": "čitanje stranice"})
+                                              "prava adresa nije nađena u elementu", "stage": "čitanje stranice", "avoided": True})
             continue
         presumed = page_images.is_presumed_placeholder(u)
         if images.is_media(u, media):
@@ -525,13 +703,21 @@ def rank_page(page: dict, final: str, ident: pm.Identity, media: set[str], tried
             continue
         if u in tried:
             continue
+        dw, dh = im.get("dw") or 0, im.get("dh") or 0
+        zone = im.get("zone") or ""
+        has_larger = bool([x for x in im.get("larger") or [] if x != u]) or bool(photo_checks.larger_variant(u))
+        small = bool(dw) and dw < images.MIN_WIDTH and not has_larger
+        css_sheet = im["how"] == page_images.STYLESHEET_HOW
+        # the page's identity is inherited only by a photo of its content that may be a real photo (PR 34)
+        inherits = product_page and not zone and not small and not css_sheet
         c = {"kind": "image", "image_url": u, "page_url": final, "host": host, "publisher": (page.get("site_name") or host)[:80],
              "page_title": page.get("title") or "", "brand_page": True, "alt": im.get("alt") or "", "img_title": im.get("title") or "",
              "width": im.get("width") or 0, "found_via": im["how"], "larger": [x for x in im.get("larger") or [] if x != u],
              "card": im.get("card") or "", "ld_product": im.get("ld_product"), "attrs": im.get("attrs") or "",
-             "image_host": _host(u), "source_host": host, "page_kind": page.get("kind") or "", "position": i + 1}
+             "image_host": _host(u), "source_host": host, "page_kind": page.get("kind") or "", "position": i + 1,
+             "zone": zone, "declared": [dw, dh]}
         c["match"] = pm.judge(ident, " ".join([c["alt"], c["img_title"]]), card_text(c),
-                              (page.get("title") or "") + " " + urlsplit(final).path, product_page=product_page,
+                              (page.get("title") or "") + " " + urlsplit(final).path, product_page=inherits,
                               file_text=_file_words(u), ids=_declared_ids(im))
         if im.get("ld_conflict"):
             # the page's structured data ties this photo to different products: never a sure match
@@ -544,30 +730,51 @@ def rank_page(page: dict, final: str, ident: pm.Identity, media: set[str], tried
                               "reason": f"stranica ovu fotografiju vezuje za različite proizvode ({names})"}
         c["how_all"] = im.get("how_all") or [im["how"]]
         c["presumed_placeholder"] = presumed
-        if presumed and not (c["match"]["level"] in ("tacno", "delimicno") and c["match"]["scope"] in
-                             ("fotografija", "kartica", "fotografija i kartica") and (c["alt"] or c["card"] or c.get("ld_product"))):
+        own = _relevant_own(c["match"])
+        if presumed and not (own and (c["alt"] or c["card"] or c.get("ld_product"))):
             skipped.append({**base, "reason": "pretpostavljena privremena slika (ime fajla kaže lazyload/placeholder), a opis ni "
-                                              "kartica ne imenuju proizvod: nije preuzeta", "stage": "čitanje stranice"})
+                                              "kartica ne imenuju proizvod: nije preuzeta", "stage": "čitanje stranice", "avoided": True})
             continue
         if c["match"]["level"] == "pogresno":
             skipped.append({**base, "reason": "pogrešan proizvod po tekstu: " + c["match"]["reason"], "stage": "rangiranje",
-                            "match": c["match"]["level"]})
+                            "match": c["match"]["level"], "avoided": True})
+            continue
+        if zone and not own:
+            skipped.append({**base, "reason": f"{ZONE_LABEL} ({zone}), a sama fotografija ne imenuje proizvod: nije preuzeta",
+                            "stage": "čitanje stranice", "avoided": True})
+            continue
+        if css_sheet and not own:
+            skipped.append({**base, "reason": "grafika iz stilova stranice (CSS), nije vezana ni za jedan element ni za proizvod: "
+                                              "nije preuzeta", "stage": "čitanje stranice", "avoided": True})
+            continue
+        if small and not own:
+            skipped.append({**base, "reason": f"mala sličica ({dw}×{dh or '?'}) bez veće verzije, a ne imenuje proizvod: nije preuzeta",
+                            "stage": "čitanje stranice", "avoided": True})
             continue
         lv = c["match"]
         score = {"tacno": 300, "delimicno": 200}.get(lv["level"], 100)
         score += {"fotografija": 30, "fotografija i kartica": 30, "kartica": 25}.get(lv["scope"], 0)
+        score += min(60, lv.get("strength") or 0)          # more of the name (and the type, the line in order) first
         score += HOW_BONUS.get(im["how"], 0) if (im["how"] != "og:image" or product_page) else 0
         if photo_checks.LOGO_WORD.search(own_text(c) + " " + c["attrs"]):
             score -= 60
         if presumed:
             score -= 50
-        known_small = c["width"] and c["width"] < images.MIN_WIDTH
-        if known_small and not c["larger"] and not photo_checks.larger_variant(u):
-            score -= 40
+        if zone:
+            score -= 40                                     # named, but in the menu or footer: a thumbnail at best
+        if css_sheet:
+            score -= 20
+        if small or (dw and dw < images.MIN_WIDTH):
+            score -= 40 if small else 10
+        if dw and dh and dw / dh >= BANNER_RATIO and lv["scope"] not in ("fotografija", "fotografija i kartica"):
+            score -= 15                                     # a wide banner the photo's own words don't tie to the product
         c["score"] = score - i * 0.01
         ranked.append(c)
     ranked.sort(key=lambda c: -c["score"])
     return ranked, skipped
+
+
+BANNER_RATIO = 2.3      # wider than this: a page banner or a strip, rarely a photo of one product
 
 
 def follow_links(page: dict, final: str, ident: pm.Identity, media: set[str], seen: set[str]) -> list[str]:
@@ -585,282 +792,664 @@ def follow_links(page: dict, final: str, ident: pm.Identity, media: set[str], se
     return out
 
 
-def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, enough: int = ENOUGH,
-           on_page=None, keep_limited_preview: bool = False) -> tuple[list[dict], list[dict], list[dict]]:
-    """Usable photos of one product: from the primary link, then the fallbacks.
+def headline_types(v: dict) -> str:
+    """The product type the article gives ALL its products ("5 seruma za hidrataciju…" -> "serum"), when its headline
+    names exactly one type. Used only to tell another type apart (PR 34), never to confirm a photo."""
+    t = pm.types_in(set(pm.words(v.get("headline") or "")))
+    return next(iter(t)) if len(t) == 1 else ""
 
-    prepare(c, data) checks one downloaded photo of at least images.MIN_WIDTH and stores what the caller needs on c
-    (preview, size...); it raises images.ImageRejected when the photo can't be used. on_page(url, final, html, kind,
-    ranked) lets the caller look at an opened page. Returns (usable candidates, attempts, rejected photos); each
-    candidate carries source_kind, source_role, its own page, how it was found and its text match. Relevant photos
-    smaller than MIN_WIDTH are returned among the rejected with limited=True (a lead, never used in production)."""
-    product, old_note = with_old_link(product, v)
-    brand = product.get("brand") or ""
-    ident = pm.Identity(product)
-    others = text_brands(v)
-    attempts: list[dict] = []
-    if old_note:
-        attempts.append({"url": product.get("url_removed") or "", "role": "stari članak", "kind": "", "kind_label": "",
-                         "ok": None, "result": old_note + (f" ({product['removed_why'][-80:]})" if product.get("removed_why") else "")})
-    usable: list[dict] = []
-    limited: list[dict] = []
-    rejected: list[dict] = []
-    tried_imgs: set[str] = set()
-    seen_pages: set[str] = set()
-    opened = 0
 
-    def done() -> bool:
-        # the page's title or address is not enough: at least one photo must name the product itself
-        return len(usable) >= MAX_USABLE or (len(usable) >= enough and any(evidence(c) == "fotografija" for c in usable))
+STATUS_LABEL = {"zavrsena_relevantni": "pretraga završena, ima relevantnih kandidata",
+                "zavrsena_bez_relevantnih": "pretraga završena bez relevantnog kandidata",
+                "prekinuta": "pretraga prekinuta zbog ograničenja",
+                "nije_zapoceta": "pretraga nije započeta",
+                "nema_izvora": "nema poznatog dozvoljenog izvora"}
+ROUND_LABEL = {1: "1. krug: osnovna pretraga", 2: "2. krug: proizvodi bez dobrog kandidata", 3: "3. krug: dodatne fotografije"}
 
-    def reject(c: dict, reason: str, stage: str, **kw) -> None:
-        rejected.append({"image_url": c["image_url"], "page_url": c["page_url"], "reason": reason[:200], "stage": stage,
-                         "match": (c.get("match") or {}).get("level", ""), "found_via": c.get("found_via", ""),
-                         "image_host": c.get("image_host", ""), "source_host": c.get("source_host", ""), **kw})
 
-    def download(url: str) -> tuple[bytes, dict, str]:
+class ProductSearch:
+    """The search for one product's photos, in steps that can be given a share of the run's budget (PR 34):
+
+    * round 1 — basic coverage: the product's own pages until ONE relevant usable photo (its words or its product
+      card name the product, or it is the main photo of the product's own page);
+    * round 2 — a product still without a good candidate: the other pages, links of a category page to the product's
+      own page and the brand's sitemap;
+    * round 3 — more photos (other angles, campaign photos, larger versions) for every product, up to its limit.
+
+    Everything a round has opened stays: photos ranked on a page but not downloaded yet wait for a later round, so a
+    page is never opened twice."""
+
+    def __init__(self, product: dict, v: dict, media: set[str], prepare, *, enough: int = ENOUGH, on_page=None,
+                 keep_limited_preview: bool = False) -> None:
+        product, old_note = with_old_link(product, v)
+        if not product.get("context_type") and (ht := headline_types(v)):
+            product = {**product, "context_type": ht}
+        elif not product.get("context_type") and set(pm.words(v.get("headline") or "")) & pm.CAR_WORDS:
+            # owner 2026-12-18: "5 porodičnih automobila": the products are cars (only for their equipment packages)
+            product = {**product, "context_type": "automobil"}
+        self.product, self.v, self.media, self.prepare = product, v, media, prepare
+        self.enough, self.on_page, self.keep_limited_preview = enough, on_page, keep_limited_preview
+        self.brand = product.get("brand") or ""
+        self.ident = pm.Identity(product)
+        self.others = text_brands(v)
+        self.attempts: list[dict] = []
+        if old_note:
+            self.attempts.append({"url": product.get("url_removed") or "", "role": "stari članak", "kind": "", "kind_label": "",
+                                  "ok": None, "result": old_note + (f" ({product['removed_why'][-80:]})" if product.get("removed_why") else "")})
+        self.usable: list[dict] = []
+        self.limited: list[dict] = []
+        self.rejected: list[dict] = []
+        self.tried_imgs: set[str] = set()
+        self.seen_pages: set[str] = set()
+        self.opened = 0
+        self.queue: list[tuple[str, str, bool]] = [(u, r, True) for u, r in candidate_pages(product, v)]
+        self.sitemaps_read = False
+        self.pending: list[dict] = []           # ranked, not downloaded yet: {"c", "fkind", "role", "page"}
+        self.per_page: dict[str, dict] = {}     # page -> {"att", "downloaded", "weak", "usable", "ranked", "addresses"}
+        self.stats: dict = {"requests": 0, "bytes": 0, "cache_hits": 0}
+        self.rounds: list[dict] = []
+        self.stopped = ""                       # the run's own limit stopped this product's search
+        self.net: BudgetView | None = None
+        self._result: tuple | None = None
+        self.starved = ""
+        self._paused = ""                       # this round's share ran out before a request (it waits for the next)
+        self.round = 1
+        self.tried = False                      # a page, map or photo of this product was really asked for (or read from memory)
+        self.no_source = not self.queue and not (not self.ident.empty and brand_sites(product, v))
+        self._final: dict | None = None
+
+    # ------------------------------------------------------------ state
+    @staticmethod
+    def relevance(c: dict) -> str:
+        """PR 34 review: what a candidate is for THIS product.
+        * "relevantan"  — the photo's own words (alt, title, file name), its product card or the structured data of
+                          the product it belongs to name the product;
+        * "potencijalni"— it is on the product's own page, but nothing of its own names the product (page title or
+                          address only): kept for the visual check, never counted as relevant;
+        * "tehnicki"    — a technically sound photo the text does not tie to the product;
+        * "pogresan"    — the text proves another product or variant (never offered)."""
+        m = c.get("match") or {}
+        if proven_other(c):
+            return "pogresan"
+        if _relevant_own(m):
+            return "relevantan"
+        if m.get("level") == "delimicno" and m.get("scope") == "stranica":
+            return "potencijalni"
+        return "tehnicki"
+
+    @classmethod
+    def relevant(cls, c: dict) -> bool:
+        return cls.relevance(c) == "relevantan"
+
+    def good(self) -> bool:
+        """At least one usable photo that is a relevant candidate (its own identification, not the page's)."""
+        return any(self.relevant(c) for c in self.usable)
+
+    def done(self) -> bool:
+        """Enough photos AND at least one relevant one: five weak or page-only photos never end the search."""
+        u = self.usable
+        if not self.good():
+            return False
+        return len(u) >= MAX_USABLE or (len(u) >= self.enough and any(evidence(c) == "fotografija" for c in u))
+
+    def reached(self) -> bool:
+        """The product's search was really tried: a page, map or photo was asked for or read from the run's memory
+        (a share of the budget alone is not a search; a request refused by a limit counts, it was tried)."""
+        return self.tried
+
+    def has_work(self) -> bool:
+        """Search work left: photos waiting, pages to open or the brand's sitemap not yet read."""
+        return bool(self.pending or self.queue or (not self.sitemaps_read and not self.ident.empty and brand_sites(self.product, self.v)))
+
+    def can_enlarge(self) -> bool:
+        """A larger version of a kept photo is still waiting to be checked (round 3; owner 2026-12-18: this alone is
+        enough for round 3, also when nothing else is left to search or the list is already full)."""
+        return any(self._wants_larger(c) for c in self.usable + self.limited)
+
+    @staticmethod
+    def _wants_larger(c: dict) -> bool:
+        """A larger version is waiting AND would help: the photo is under the standard or can't fill the featured
+        format (1600×900) yet. A photo that already fills it is not downloaded again."""
+        if not c.get("_alts"):
+            return False
+        w, h = c.get("width") or 0, c.get("height") or 0
+        return w < images.MIN_WIDTH or not photo_checks.suitability(w, h).get("featured", {}).get("ok", False)
+
+    # ------------------------------------------------------------ one round
+    def run_round(self, n: int, net: BudgetView) -> None:
+        self.net = net
+        before = dict(self.stats)
+        start_usable = len(self.usable)
+        # round 3: more photos of the pages already opened up to MAX_USABLE; new pages only while not done()
+        # (owner 2026-12-18: a full list still checks the larger versions waiting for round 3)
+        goal = {1: self.good, 2: self.good, 3: lambda: len(self.usable) >= MAX_USABLE and self.good() and not self.can_enlarge()}[n]
+        stop = ""
+        self._paused = ""
+        self.round = n
+        while not goal():
+            if (stop := net.left() or self._paused):
+                break
+            if n == 3 and self._enlarge_next():
+                continue
+            if self._download_next(n):
+                continue
+            if not (n == 3 and self.done()) and self._open_next(n):
+                continue
+            stop = ""
+            break
+        if stop and not stop.startswith(LEASE_STOP):
+            self.stopped = stop
+        lease = net.lease
+        self.rounds.append({"round": n, "label": ROUND_LABEL[n],
+                            "requests": self.stats.get("requests", 0) - before.get("requests", 0),
+                            "bytes": self.stats.get("bytes", 0) - before.get("bytes", 0),
+                            "cache_hits": self.stats.get("cache_hits", 0) - before.get("cache_hits", 0),
+                            "share": lease.max_requests if lease else None,
+                            "new_usable": len(self.usable) - start_usable, "stop": stop})
+
+    def _download_next(self, n: int) -> bool:
+        """Download the best photo waiting, when the round allows it: rounds 1-2 take photos the text ties to the
+        product (round 2 also up to WEAK_SLOTS unknown ones per page), round 3 the rest within each page's limits."""
+        full = len(self.usable) >= MAX_USABLE
+        for item in sorted(self.pending, key=lambda x: -x["c"]["score"]):
+            c, pg = item["c"], self.per_page[item["page"]]
+            if pg["downloaded"] >= PER_PAGE:
+                continue
+            if full and not self.relevant(c):
+                continue            # the list is full: only a photo that names the product itself may still replace one
+            weak = c["match"]["level"] == "nepoznato"
+            if weak and (n == 1 and any(x["c"]["match"]["level"] != "nepoznato" for x in self.pending) or pg["weak"] >= WEAK_SLOTS):
+                continue
+            if n == 1 and weak and pg["downloaded"] >= 1:
+                continue            # basic coverage: one unknown photo of a page at most
+            self.pending.remove(item)
+            if self._fetch(c, item["fkind"], item["role"]) is None:
+                self.pending.append(item)    # this product's share is used up: the photo waits for a later round
+                return True
+            pg["downloaded"] += 1
+            pg["weak"] += weak
+            return True
+        return False
+
+    def _open_next(self, n: int) -> bool:
+        """Open the next page: the product's own pages first, then (from round 2, or in round 1 when nothing else is
+        left) the brand's sitemap."""
+        while self.queue:
+            url, role, may_follow = self.queue.pop(0)
+            if url in self.seen_pages:
+                continue
+            self._open(url, role, may_follow=may_follow)
+            return True
+        if not self.sitemaps_read and not self.ident.empty and (n >= 2 or not any(self.relevant(c) for c in self.usable)):
+            self.sitemaps_read = True
+            sites = brand_sites(self.product, self.v)
+            if not sites and not self.usable:
+                self.attempts.append({"url": "", "role": "rezervna pretraga", "ok": False, "kind": "", "kind_label": "",
+                                      "result": "Studio ne zna nijednu adresu sajta ovog brenda (ni u tekstu ni u sačuvanim linkovima), "
+                                                "pa nema gde da se traži dalje bez nove usluge pretrage"})
+            for base in sites:
+                if self.net.left():
+                    self.sitemaps_read = False   # not read: a later round may still read it
+                    break
+                self.tried = True
+                try:
+                    pages = _sitemap_pages(base, self.ident, self.attempts, self.net)
+                except UnsafeUrl as e:
+                    self.attempts.append({"url": base, "role": "mapa sajta brenda", "ok": False, "result": str(e)[:120]})
+                    continue
+                self.queue += [(u, "stranica modela iz mape sajta brenda", True) for u in pages if u not in self.seen_pages]
+            paused = [a for a in self.attempts if a.get("role") == "mapa sajta brenda" and str(a.get("result", "")).startswith(LEASE_STOP)]
+            if paused:   # this product's share ran out while reading the map: it is read again in a later round
+                for a in paused:
+                    self.attempts.remove(a)
+                self.sitemaps_read = False
+                self._paused = paused[0]["result"]
+            return bool(self.queue) or bool(sites)
+        return False
+
+    # ------------------------------------------------------------ network steps
+    def _reject(self, c: dict, reason: str, stage: str, **kw) -> None:
+        self.rejected.append({"image_url": c["image_url"], "page_url": c["page_url"], "reason": reason[:200], "stage": stage,
+                              "match": (c.get("match") or {}).get("level", ""), "found_via": c.get("found_via", ""),
+                              "image_host": c.get("image_host", ""), "source_host": c.get("source_host", ""), **kw})
+
+    def _download(self, url: str) -> tuple[bytes, dict, str]:
         """One photo through the budget (robots.txt and every redirect checked there). The FINAL address after
         redirects is what counts: it must not be a media/agency host or another brand's site of the text."""
-        tried_imgs.add(url)
-        data, _, final = budget.get(url, IMG_ACCEPT, images.MAX_IMAGE_BYTES)
+        self.tried_imgs.add(url)
+        self.tried = True
+        data, _, final = self.net.get(url, IMG_ACCEPT, images.MAX_IMAGE_BYTES)
         final = final or url
-        tried_imgs.add(final)
+        self.tried_imgs.add(final)
         if final != url:
-            if images.is_media(final, media):
+            if images.is_media(final, self.media):
                 raise images.ImageRejected(f"preusmereno na medijski ili agencijski server ({_host(final)}), ne preuzima se")
-            if any(is_brand_host(_host(final), b) for b in others if b and fold(b) != fold(brand)):
+            if any(is_brand_host(_host(final), b) for b in self.others if b and fold(b) != fold(self.brand)):
                 raise images.ImageRejected(f"preusmereno na sajt drugog brenda iz teksta ({_host(final)})")
         return data, photo_checks.inspect(data), final
 
-    def gone_or_broken(e: Exception) -> bool:
+    @staticmethod
+    def _gone_or_broken(e: Exception) -> bool:
         """A listed address that simply isn't there or isn't an image (another listed version may be tried). A refusal
         (403, 429, robots.txt, a protection page) or a limit is never followed by more requests to that photo."""
         t = str(e)
-        return bool(re.search(r"vratio (404|410)\b|nije ispravna slika", t)) and not t.startswith("preskočeno")
+        return bool(re.search(r"vratio (404|410)\b|nije ispravna slika", t)) and not t.startswith(("preskočeno", LEASE_STOP))
 
-    def fetch(c: dict, fkind: str, role: str, stats: dict) -> None:
+    def _fetch(self, c: dict, fkind: str, role: str) -> int | None:
+        """Download and check one ranked photo; 1 when it became a usable candidate, None when this product's share of
+        the round ran out before the photo was asked for (it waits for a later round)."""
+        media, net = self.media, self.net
         listed = [u for u in c["larger"] if not page_images.is_placeholder(u) and not images.is_media(u, media)]
         try:
             try:
-                data, info, final = download(c["image_url"])
+                data, info, final = self._download(c["image_url"])
             except images.ImageRejected as e:
-                alt = next((u for u in listed if u not in tried_imgs), None)
-                if not (gone_or_broken(e) and alt) or budget.left():
+                alt = next((u for u in listed if u not in self.tried_imgs), None)
+                if not (self._gone_or_broken(e) and alt) or net.left():
                     raise
                 # the listed version is not there: the page names another version of the same photo
                 c["listed_fallback"] = f"navedena verzija nije dostupna ({str(e)[:60]}); korišćena druga verzija koju stranica navodi"
                 c["image_url"] = alt
-                data, info, final = download(alt)
+                data, info, final = self._download(alt)
         except (images.ImageRejected, UnsafeUrl) as e:
-            reject(c, str(e), "preuzimanje")
-            return
+            if str(e).startswith(LEASE_STOP):
+                self.tried_imgs.discard(c["image_url"])
+                self._paused = str(e)
+                return None
+            self._reject(c, str(e), "preuzimanje")
+            return 0
         except Exception as e:  # noqa: BLE001
-            reject(c, f"greška: {str(e)[:120]}", "preuzimanje")
-            return
-        stats["downloaded"] += 1
+            self._reject(c, f"greška: {str(e)[:120]}", "preuzimanje")
+            return 0
+        self.per_page[c["page_url"]]["fetched"] = self.per_page[c["page_url"]].get("fetched", 0) + 1
         if final != c["image_url"]:
             c["requested_url"], c["image_url"] = c["image_url"], final
         c["image_host"] = _host(c["image_url"])
-        # a larger version of the SAME photo: first the versions the page itself names (another one when one is not
-        # there), then the size parameter of a recognised image service (never a signed or unknown address). Kept only
-        # when really larger and the same picture.
-        if info["w"] < photo_checks.TARGET_WIDTH:
-            alts = [u for u in listed if u not in tried_imgs][:2]
-            service = photo_checks.larger_variant(c.get("requested_url") or c["image_url"])
-            if service and service not in tried_imgs and not images.is_media(service, media):
-                alts.append(service)
-            for alt in alts:
-                if budget.left() or alt in tried_imgs:
-                    break
-                try:
-                    data2, info2, final2 = download(alt)
-                except Exception as e:  # noqa: BLE001 - the smaller photo stays
-                    c["larger_note"] = f"veća verzija nije dostupna ({str(e)[:80]})"
-                    if isinstance(e, images.ImageRejected) and gone_or_broken(e):
-                        continue   # try the next listed version
-                    break
-                stats["downloaded"] += 1
-                if info2["w"] > info["w"] and photo_checks.same_material(info, info2):
-                    c["larger_found"] = f"veća verzija iste fotografije: {info2['w']}×{info2['h']} (umesto {info['w']}×{info['h']})"
-                    c["smaller_url"], c["image_url"], c["image_host"] = c["image_url"], final2, _host(final2)
-                    c.pop("larger_note", None)
-                    data, info = data2, info2
-                    break
-                c["larger_note"] = ("veća adresa ne daje veću sliku" if info2["w"] <= info["w"]
-                                    else "veća adresa daje drugu fotografiju, ne koristi se")
+        # a larger version of the SAME photo (PR 34 review: by round). Under the MIN_WIDTH standard it is looked for at
+        # once (the photo can't be used without it); a photo that is already usable is kept as it is in rounds 1-2 and
+        # its optional larger version waits for round 3, when every product has had its chance.
+        c["_alts"] = self._larger_alts(c, listed)
+        if info["w"] < images.MIN_WIDTH or (self.round >= 3 and info["w"] < photo_checks.TARGET_WIDTH):
+            data, info = self._larger(c, data, info)
+        elif info["w"] < photo_checks.TARGET_WIDTH and c["_alts"]:
+            c["larger_note"] = "veća verzija se traži u 3. krugu, kad svi proizvodi dobiju kandidata"
         if info["transparent"] >= 0.97 or (info["w"] <= 64 and info["h"] <= 64 and info["colours"] <= 3):
-            reject(c, "prazna (providna) ili sićušna grafika: privremena slika, nije fotografija", "provera slike")
-            return
+            self._reject(c, "prazna (providna) ili sićušna grafika: privremena slika, nije fotografija", "provera slike")
+            return 0
         c["width"], c["height"] = info["w"], info["h"]
         c["info"] = {k: info[k] for k in ("w", "h", "alpha", "transparent", "colours", "flat", "fg_colour", "dhash")}
-        matched = c["match"]["level"] in ("tacno", "delimicno") and c["match"]["scope"] != "stranica"
+        matched = _relevant_own(c["match"])
         is_logo, signals = photo_checks.logo_check(info, own_text(c) + " " + c.get("attrs", ""), matched)
         if is_logo:
-            reject(c, "samostalni logo ili grafika, ne fotografija proizvoda (" + ", ".join(signals) + ")", "provera slike")
-            return
+            self._reject(c, "samostalni logo ili grafika, ne fotografija proizvoda (" + ", ".join(signals) + ")", "provera slike")
+            return 0
+        if not matched and info["w"] <= 160 and info["h"] <= 160:
+            # PR 34: a small square graphic (an icon the page did not declare) never takes the page's identity
+            self._reject(c, f"mala grafika ({info['w']}×{info['h']}), ne fotografija proizvoda", "provera slike")
+            return 0
         c["formats"] = photo_checks.suitability(info["w"], info["h"])
+        if info["w"] / max(1, info["h"]) >= BANNER_RATIO and c["match"]["scope"] not in ("fotografija", "fotografija i kartica"):
+            c["score"] -= 15
+            c["banner"] = True
         # the same picture twice (another size or address): the better one stays. Different shades, colours,
         # packaging or the back of a product are never duplicates.
         key = _variant(c)
-        for other in usable + limited:
+        for other in self.usable + self.limited:
             if photo_checks.duplicate(info, other["info"]) and _variant(other) == key:
                 if info["w"] * info["h"] > other["info"]["w"] * other["info"]["h"] and info["w"] >= images.MIN_WIDTH:
-                    reject(other, f"duplikat fotografije {_file_name(c['image_url'])} (zadržana veća verzija)", "duplikat",
-                           duplicate_of=c["image_url"])
-                    (usable if other in usable else limited).remove(other)
+                    self._reject(other, f"duplikat fotografije {_file_name(c['image_url'])} (zadržana veća verzija)", "duplikat",
+                                 duplicate_of=c["image_url"])
+                    (self.usable if other in self.usable else self.limited).remove(other)
                     break
-                reject(c, f"duplikat fotografije {_file_name(other['image_url'])} (zadržana veća ili bolja verzija)", "duplikat",
-                       duplicate_of=other["image_url"])
-                return
+                self._reject(c, f"duplikat fotografije {_file_name(other['image_url'])} (zadržana veća ili bolja verzija)", "duplikat",
+                             duplicate_of=other["image_url"])
+                return 0
         c["source_kind"], c["source_role"] = fkind, role
         c["evidence"] = evidence(c)
         if info["w"] < images.MIN_WIDTH:
             c["limited"] = True
-            if keep_limited_preview:
+            if self.keep_limited_preview:
                 try:
                     c["preview"] = "data:image/jpeg;base64," + base64.b64encode(images.thumbnail(data, 240)).decode()
                 except Exception:  # noqa: BLE001
                     pass
-            limited.append(c)
-            return
+            self.limited.append(c)
+            return 0
         try:
-            prepare(c, data)
+            self.prepare(c, data)
         except (images.ImageRejected, UnsafeUrl) as e:
-            reject(c, str(e), "provera slike")
-            return
+            self._reject(c, str(e), "provera slike")
+            return 0
         except Exception as e:  # noqa: BLE001
-            reject(c, f"greška: {str(e)[:120]}", "provera slike")
-            return
-        usable.append(c)
-        stats["usable"] += 1
+            self._reject(c, f"greška: {str(e)[:120]}", "provera slike")
+            return 0
+        self.usable.append(c)
+        if len(self.usable) > MAX_USABLE:
+            # a relevant photo came in over a full list: the weakest photo that is not relevant makes room
+            weakest = min((x for x in self.usable if not self.relevant(x)), key=lambda x: x["score"], default=None)
+            if weakest is not None:
+                self.usable.remove(weakest)
+                self._reject(weakest, "zamenjena fotografijom koja sama imenuje proizvod (najviše "
+                                      f"{MAX_USABLE} kandidata po proizvodu)", "rangiranje")
+        return 1
 
-    def try_page(url: str, role: str, *, may_follow: bool = True) -> list[str]:
-        nonlocal opened
-        seen_pages.add(url)
-        kind = classify(url, brand, media, other_brands=others)
+    def _larger_alts(self, c: dict, listed: list[str]) -> list[str]:
+        """Larger versions of the SAME photo that may be asked for: the versions the page itself names, then the size
+        parameter of a recognised image service (never a signed or unknown address)."""
+        alts = [u for u in listed if u not in self.tried_imgs and u != c["image_url"]][:2]
+        service = photo_checks.larger_variant(c.get("requested_url") or c["image_url"])
+        if service and service not in self.tried_imgs and service not in alts and not images.is_media(service, self.media):
+            alts.append(service)
+        return alts
+
+    def _larger(self, c: dict, data: bytes, info: dict) -> tuple[bytes, dict]:
+        """Try c's larger versions; kept only when really larger and the same picture. (data, info) of the photo kept."""
+        alts, c["_alts"] = c.get("_alts") or [], []
+        for alt in alts:
+            if self.net.left() or alt in self.tried_imgs:
+                break
+            try:
+                data2, info2, final2 = self._download(alt)
+            except Exception as e:  # noqa: BLE001 - the smaller photo stays
+                if str(e).startswith(LEASE_STOP):
+                    self.tried_imgs.discard(alt)
+                    c["_alts"] = [alt] + [x for x in alts if x != alt and x not in self.tried_imgs]   # a later turn
+                    self._paused = str(e)
+                    break
+                c["larger_note"] = f"veća verzija nije dostupna ({str(e)[:80]})"
+                if isinstance(e, images.ImageRejected) and self._gone_or_broken(e):
+                    continue   # try the next listed version
+                break
+            self.per_page[c["page_url"]]["fetched"] += 1
+            if info2["w"] > info["w"] and photo_checks.same_material(info, info2):
+                c["larger_found"] = f"veća verzija iste fotografije: {info2['w']}×{info2['h']} (umesto {info['w']}×{info['h']})"
+                c["smaller_url"], c["image_url"], c["image_host"] = c["image_url"], final2, _host(final2)
+                c.pop("larger_note", None)
+                return data2, info2
+            c["larger_note"] = ("veća adresa ne daje veću sliku" if info2["w"] <= info["w"]
+                                else "veća adresa daje drugu fotografiju, ne koristi se")
+        return data, info
+
+    def _enlarge_next(self) -> bool:
+        """Round 3: the optional larger version of one usable photo, relevant ones first and those that do not yet fill
+        the featured format (1600×900) before the others. The photo is checked again as in production."""
+        waiting = [c for c in self.usable + self.limited if self._wants_larger(c)]
+        if not waiting:
+            return False
+        c = max(waiting, key=lambda x: (self.relevant(x), not (x.get("formats") or {}).get("featured", {}).get("ok", True), x["score"]))
+        old, old_formats = dict(c["info"]), c.get("formats")
+        data, info = self._larger(c, b"", old)
+        if not data:
+            return True        # nothing larger: the photo stays as it was
+        if c in self.limited and info["w"] < images.MIN_WIDTH:
+            return True        # larger, but still under the standard: stays a lead
+        c["formats"] = photo_checks.suitability(info["w"], info["h"])
+        try:
+            self.prepare(c, data)
+        except Exception as e:  # noqa: BLE001 - the larger file can't be used: the checked smaller one stays
+            c["larger_note"] = f"veća verzija nije prošla proveru ({str(e)[:80]})"
+            c["image_url"] = c.pop("smaller_url", c["image_url"])
+            c["formats"] = old_formats
+            c.pop("larger_found", None)
+            return True
+        c["width"], c["height"] = info["w"], info["h"]
+        c["info"] = {k: info[k] for k in ("w", "h", "alpha", "transparent", "colours", "flat", "fg_colour", "dhash")}
+        if c in self.limited:   # now meets the standard: a usable candidate
+            self.limited.remove(c)
+            c.pop("limited", None)
+            self.usable.append(c)
+        return True
+
+    def _open(self, url: str, role: str, *, may_follow: bool = True) -> None:
+        brand, media, net = self.brand, self.media, self.net
+        self.seen_pages.add(url)
+        kind = classify(url, brand, media, other_brands=self.others)
         att = {"url": url, "role": role, "kind": kind, "kind_label": KIND_LABEL[kind]}
-        attempts.append(att)
+        self.attempts.append(att)
         if kind == "medij":
             att.update(ok=False, result="nije otvarano: medijski sajt, odatle se slike ne preuzimaju")
-            return []
+            return
         if kind == "drugi_brend":
             att.update(ok=False, result="nije otvarano: sajt drugog brenda iz teksta, nije izvor za ovaj proizvod")
-            return []
-        if opened >= MAX_PAGES or (stop := budget.left()):
-            att.update(ok=False, result=stop if opened < MAX_PAGES else f"preskočeno: već je otvoreno {MAX_PAGES} stranice za ovaj proizvod")
-            return []
+            return
+        if self.opened >= MAX_PAGES:
+            att.update(ok=False, result=f"preskočeno: već je otvoreno {MAX_PAGES} stranice za ovaj proizvod")
+            return
         try:
-            if (why := budget.refused(url)):
+            self.tried = True
+            if (why := net.refused(url)):
+                if why.startswith(("preskočeno", LEASE_STOP)):
+                    raise images.ImageRejected(why)
                 att.update(ok=False, result="nije otvarano: " + why)
-                return []
-            opened += 1
-            body, ctype, final = budget.get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
+                return
+            body, ctype, final = net.get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
+            self.opened += 1
         except (images.ImageRejected, UnsafeUrl) as e:
+            if str(e).startswith(LEASE_STOP):
+                # this product's share of the round is used up: the page waits for a later round
+                self.attempts.remove(att)
+                self.seen_pages.discard(url)
+                self.queue.insert(0, (url, role, may_follow))
+                self._paused = str(e)
+                return
+            if not str(e).startswith("preskočeno"):
+                self.opened += 1     # the page was asked for (and refused or missing)
             att.update(ok=False, result=str(e)[:160])
-            return []
+            return
         except Exception as e:  # noqa: BLE001
+            self.opened += 1
             att.update(ok=False, result=f"greška: {str(e)[:120]}")
-            return []
+            return
         att["final_url"] = final
-        seen_pages.add(final)
+        self.seen_pages.add(final)
         if "html" not in (ctype or "").lower():
             att.update(ok=False, result=f"nije HTML stranica ({(ctype or '')[:40]})")
-            return []
+            return
         html = body.decode("utf-8", "replace")
         # where the page really is, after redirects: the photos count only when that is still an allowed source
-        fkind = classify(final, brand, media, other_brands=others, page=html)
+        fkind = classify(final, brand, media, other_brands=self.others, page=html)
         moved = images._site(_host(final)) != images._site(_host(url))
         if moved or fkind != kind:
             att.update(kind=fkind, kind_label=KIND_LABEL[fkind])
         if PROTECTION.search(html[:20000]) and len(html) < 60000:
             att.update(ok=False, result="sajt je pokazao zaštitnu stranicu (CAPTCHA ili provera pregledača) umesto proizvoda: "
                                         "stranica se ne obrađuje i ne pokušava ponovo")
-            return []
+            return
         if fkind not in USABLE_KINDS or (moved and kind in ("brend", "press") and fkind not in ("brend", "press")):
             where = f"preusmereno na {_host(final)}: " if moved else ""
             att.update(ok=False, result=where + f"{KIND_LABEL[fkind]}, fotografije se ne uzimaju automatski")
-            return []
+            return
         page = page_images.read(html, final)
         cards = {im["card"] for im in page["images"] if im.get("card")}
         page["kind"] = page_images.page_kind(final, page, len(cards))
-        if page["kind"] == "unknown" and _names(final, ident, page.get("title") or "") == 2:
+        if page["kind"] == "unknown" and _names(final, self.ident, page.get("title") or "") == 2:
             page["kind"] = "product"     # the page's own title and address name exactly this product
         att.update(page_kind=page["kind"], page_kind_label=page_images.PAGE_KIND_LABEL[page["kind"]])
-        ranked, skipped = rank_page(page, final, ident, media, tried_imgs, product_page=page["kind"] == "product")
-        for s in skipped:
-            rejected.append({"page_url": final, "image_host": _host(s["image_url"]), "source_host": _host(final), **s})
-        if on_page:
-            on_page(url, final, html, fkind, ranked)
-        stats = {"addresses": len(page["images"]), "downloaded": 0, "usable": 0}
-        weak = 0
-        picked = []
-        for c in ranked:
-            if len(picked) >= PER_PAGE:
-                break
-            if c["match"]["level"] == "nepoznato":
-                if weak >= WEAK_SLOTS:   # photos the text says nothing about never take every slot
-                    continue
-                weak += 1
-            picked.append(c)
-        for c in picked:
-            if len(usable) >= MAX_USABLE:
-                break
-            fetch(c, fkind, role, stats)
-        not_taken = [c for c in ranked if c not in picked]
-        for n, c in enumerate(not_taken):
-            if n >= MAX_LISTED_SKIPS:
-                rejected.append({"image_url": "", "page_url": final, "stage": "rangiranje", "match": "",
-                                 "reason": f"još {len(not_taken) - n} adresa sa ove stranice nije preuzeto (niže rangirane)"})
-                break
-            reject(c, f"nije preuzeta: niže rangirana ({pm.LEVEL_LABEL[c['match']['level']]}; mesto {ranked.index(c) + 1} od {len(ranked)})",
-                   "rangiranje")
-        page_limited = [c for c in limited if c["page_url"] == final]
-        att.update(ok=True, found=stats["usable"], addresses=stats["addresses"], downloaded=stats["downloaded"],
-                   usable=stats["usable"], limited=len(page_limited),
-                   result=(f"{stats['usable']} upotrebljivih fotografija" if stats["usable"] else "nema upotrebljive fotografije")
-                   + f" ({stats['addresses']} adresa pronađeno, {len(ranked)} rangirano, {stats['downloaded']} preuzeto"
-                   + (f", {len(page_limited)} ograničene rezolucije" if page_limited else "") + ")")
-        if not may_follow or page["kind"] == "product" or any(evidence(c) == "fotografija" for c in usable if c["page_url"] == final):
-            return []
-        return follow_links(page, final, ident, media, seen_pages)
+        ranked, skipped = rank_page(page, final, self.ident, media, self.tried_imgs, product_page=page["kind"] == "product")
+        for s_ in skipped:
+            self.rejected.append({"page_url": final, "image_host": _host(s_["image_url"]), "source_host": _host(final), **s_})
+        if self.on_page:
+            self.on_page(url, final, html, fkind, ranked)
+        self.per_page[final] = {"att": att, "downloaded": 0, "weak": 0, "usable": 0, "fetched": 0, "ranked": len(ranked),
+                                "addresses": len(page["images"]), "avoided": sum(1 for x in skipped if x.get("avoided"))}
+        queued = {x["c"]["image_url"] for x in self.pending}
+        self.pending += [{"c": c, "fkind": fkind, "role": role, "page": final} for c in ranked if c["image_url"] not in queued]
+        att.update(ok=True)
+        if may_follow and page["kind"] != "product" and not any(_relevant_own(c["match"]) for c in ranked):
+            # a category, collection or campaign page without a photo that names the product: its links to the
+            # product's own page are tried next
+            for link in follow_links(page, final, self.ident, media, set(self.seen_pages) | {u for u, _, _ in self.queue}):
+                self.queue.insert(0, (link, f"stranica proizvoda sa stranice {_host(url)} (link sa nazivom proizvoda)", False))
 
-    def visit(url: str, role: str) -> None:
-        for link in try_page(url, role):
-            if done():
-                break
-            try_page(link, f"stranica proizvoda sa stranice {_host(url)} (link sa nazivom proizvoda)", may_follow=False)
-
-    for url, role in candidate_pages(product, v):
-        if done():
-            break
-        visit(url, role)
-    if not done():
-        sites = brand_sites(product, v)
-        for base in sites:
-            if done() or ident.empty or budget.left():
-                break
-            try:
-                pages = _sitemap_pages(base, ident, attempts, budget)
-            except UnsafeUrl as e:
-                attempts.append({"url": base, "role": "mapa sajta brenda", "ok": False, "result": str(e)[:120]})
+    # ------------------------------------------------------------ result
+    def finish(self) -> tuple[list[dict], list[dict], list[dict]]:
+        """(usable candidates best first, attempts, rejected photos), as search() returned them since PR 32."""
+        if self._result is not None:
+            return self._result
+        final = self._snapshot()          # the real state, before the waiting pages and photos are cleared
+        for url, role, _ in self.queue:
+            if final["status"] in ("zavrsena_relevantni",) or (not self.stopped and not self.starved and self.done()):
+                # the search reached its goal: a fallback page not opened is not a missing budget
+                self.attempts.append({"url": url, "role": role, "kind": "", "kind_label": "", "ok": None,
+                                      "result": "nije otvarano: nije bilo potrebno, Nina je već našla dovoljno relevantnih fotografija"})
                 continue
-            for url in pages:
-                if done() or url in seen_pages:
-                    continue
-                visit(url, "stranica modela iz mape sajta brenda")
-        if not sites and not usable:
-            attempts.append({"url": "", "role": "rezervna pretraga", "ok": False, "kind": "", "kind_label": "",
-                             "result": "Studio ne zna nijednu adresu sajta ovog brenda (ni u tekstu ni u sačuvanim linkovima), "
-                                       "pa nema gde da se traži dalje bez nove usluge pretrage"})
-    for c in limited:   # relevant but small: a lead (and where a larger one was looked for), never used automatically
-        rejected.append({"image_url": c["image_url"], "page_url": c["page_url"], "stage": "rezolucija", "limited": True,
-                         "reason": f"ograničena rezolucija ({c['width']}×{c['height']}, standard je najmanje {images.MIN_WIDTH} px širine)"
-                                   + (f"; {c['larger_note']}" if c.get("larger_note") else "; veća verzija nije pronađena"),
-                         "match": c["match"]["level"], "match_reason": c["match"]["reason"], "found_via": c["found_via"],
-                         "image_host": c["image_host"], "source_host": c["source_host"], "width": c["width"], "height": c["height"],
-                         "formats": c.get("formats"), "preview": c.get("preview"), "page_kind": c.get("page_kind")})
-    usable.sort(key=lambda c: -c["score"])
-    return usable, attempts, rejected
+            self.attempts.append({"url": url, "role": role, "kind": "", "kind_label": "", "ok": False,
+                                  "result": (self.starved if self.starved and not self.reached() else self.stopped)
+                                  or "preskočeno: mrežni budžet nije bio dovoljan za ovu stranicu"})
+        self.queue = []
+        for final, pg in self.per_page.items():
+            waiting = [x["c"] for x in self.pending if x["page"] == final]
+            for n, c in enumerate(sorted(waiting, key=lambda c: -c["score"])):
+                if n >= MAX_LISTED_SKIPS:
+                    self.rejected.append({"image_url": "", "page_url": final, "stage": "rangiranje", "match": "",
+                                          "reason": f"još {len(waiting) - n} adresa sa ove stranice nije preuzeto (niže rangirane)"})
+                    break
+                why = f"pretraga je prekinuta ({self.stopped})" if self.stopped else "niže rangirana"
+                self._reject(c, f"nije preuzeta: {why} ({pm.LEVEL_LABEL[c['match']['level']]}; mesto {c['position']} na stranici)",
+                             "rangiranje")
+            page_limited = [c for c in self.limited if c["page_url"] == final]
+            usable = sum(1 for c in self.usable if c["page_url"] == final)
+            pg["att"].update(found=usable, addresses=pg["addresses"], downloaded=pg["fetched"], usable=usable,
+                             limited=len(page_limited), avoided=pg["avoided"],
+                             result=(f"{usable} upotrebljivih fotografija" if usable else "nema upotrebljive fotografije")
+                             + f" ({pg['addresses']} adresa pronađeno, {pg['ranked']} rangirano, {pg['fetched']} preuzeto"
+                             + (f", {pg['avoided']} izbegnuto bez preuzimanja" if pg["avoided"] else "")
+                             + (f", {len(page_limited)} ograničene rezolucije" if page_limited else "") + ")")
+        self.pending = []
+        for c in self.limited:   # relevant but small: a lead (and where a larger one was looked for), never used automatically
+            self.rejected.append({"image_url": c["image_url"], "page_url": c["page_url"], "stage": "rezolucija", "limited": True,
+                                  "reason": f"ograničena rezolucija ({c['width']}×{c['height']}, standard je najmanje {images.MIN_WIDTH} px širine)"
+                                            + (f"; {c['larger_note']}" if c.get("larger_note") else "; veća verzija nije pronađena"),
+                                  "match": c["match"]["level"], "match_reason": c["match"]["reason"], "found_via": c["found_via"],
+                                  "image_host": c["image_host"], "source_host": c["source_host"], "width": c["width"], "height": c["height"],
+                                  "formats": c.get("formats"), "preview": c.get("preview"), "page_kind": c.get("page_kind")})
+        self.usable.sort(key=lambda c: -c["score"])
+        self._result = (self.usable, self.attempts, self.rejected)
+        return self._result
+
+    def _snapshot(self) -> dict:
+        """How the search ended, read from its real state (PR 34 review: taken BEFORE finish() clears the pages and
+        photos still waiting, so an interrupted search is never shown as finished)."""
+        if self._final is not None:
+            return self._final
+        work_left = self.has_work()
+        allowed = [a for a in self.attempts if a.get("kind") not in ("medij", "drugi_brend") and a.get("role") != "stari članak"]
+        if not self.tried:
+            if self.starved:
+                code, why = "nije_zapoceta", self.starved
+            elif self.no_source or not allowed:
+                code, why = "nema_izvora", "Studio ne zna nijednu dozvoljenu stranicu ni sajt brenda za ovaj proizvod"
+            else:
+                code, why = "nije_zapoceta", self.stopped or "nije dobio deo mrežnog budžeta"
+        elif self.stopped and work_left and not self.done():
+            code, why = "prekinuta", self.stopped
+        elif self.good():
+            code, why = "zavrsena_relevantni", ""
+        else:
+            code, why = "zavrsena_bez_relevantnih", ""
+        self._final = {"status": code, "why": why, "work_left": work_left}
+        return self._final
+
+    def report(self) -> dict:
+        """What this product's search used and how it ended (shown in the photo test, PR 34)."""
+        final = self._snapshot()
+        kinds = [self.relevance(c) for c in self.usable]
+        return {"requests": self.stats.get("requests", 0), "bytes": self.stats.get("bytes", 0),
+                "cache_hits": self.stats.get("cache_hits", 0),
+                "avoided": sum(1 for r in self.rejected if r.get("avoided")),
+                "basic_search": self.reached(), "status_code": final["status"],
+                "status": STATUS_LABEL[final["status"]] + (f": {final['why']}" if final["why"] else ""),
+                "rounds": self.rounds, "relevant": kinds.count("relevantan"), "potential": kinds.count("potencijalni"),
+                "technical": kinds.count("tehnicki"), "usable": len(self.usable)}
+
+
+def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, enough: int = ENOUGH,
+           on_page=None, keep_limited_preview: bool = False) -> tuple[list[dict], list[dict], list[dict]]:
+    """Usable photos of ONE product: from the primary link, then the fallbacks (the three rounds of ProductSearch, with
+    the whole budget). Several products of one text go through search_many, which shares the budget fairly.
+
+    prepare(c, data) checks one downloaded photo of at least images.MIN_WIDTH and stores what the caller needs on c
+    (preview, size...); it raises images.ImageRejected when the photo can't be used. on_page(url, final, html, kind,
+    ranked) lets the caller look at an opened page. Returns (usable candidates, attempts, rejected photos); each
+    candidate carries source_kind, source_role, its own page, how it was found and its text match. Relevant photos
+    smaller than MIN_WIDTH are returned among the rejected with limited=True (a lead, never used in production)."""
+    s = ProductSearch(product, v, media, prepare, enough=enough, on_page=on_page, keep_limited_preview=keep_limited_preview)
+    lease = Lease(requests=budget.max_requests, max_bytes=budget.max_bytes, seconds=budget.seconds, stats=s.stats, label="ceo budžet")
+    for n in (1, 2, 3):
+        s.run_round(n, budget.view(lease))
+    return s.finish()
+
+
+MIN_SHARE = 3            # requests that make a basic search possible (robots.txt, the page, one photo)
+ROUND1_MAX = 12          # requests a product may use in round 1 (basic coverage) at most
+ROUND_TIME = {1: 0.55, 2: 0.65, 3: 1.0}   # share of the time still left that a round may use
+
+
+def search_many(products: list[dict], v: dict, media: set[str], budget: Budget, prepare, *, workers: int = 2,
+                on_page_for=None, keep_limited_preview: bool = False) -> list[ProductSearch]:
+    """The photos of all products of one text, with the run's budget shared fairly (owner 2026-12-18, PR 34):
+
+    1. every product gets its basic search first, with an equal share of what is left reserved for each product not yet
+       searched (at most ROUND1_MAX requests), so the last product is never left without one;
+    2. products still without a good candidate share what is left equally (the other pages, category links, sitemap);
+    3. every product with fewer than MAX_USABLE photos shares the rest for more photos (new pages only while it has
+       fewer than ENOUGH), and every product with a larger version of a kept photo waiting (also with a full list or
+       nothing else to search) checks it, relevant photos and those that can't fill the featured format first; a
+       share a product does not use returns to the pool.
+
+    Products are searched in parallel (workers); pages, robots.txt, sitemaps and photos they share are read once
+    (Budget cache). The run's total limits are not changed. on_page_for(i) gives product i's on_page callback."""
+    searches = [ProductSearch(p, v, media, prepare, on_page=on_page_for(i) if on_page_for else None,
+                              keep_limited_preview=keep_limited_preview) for i, p in enumerate(products)]
+    if not searches:
+        return []
+    workers = max(1, min(workers, len(searches)))
+
+    def run(n: int, group: list[ProductSearch], cap: int | None = None) -> None:
+        if not group:
+            return
+        reqs, nbytes, secs = budget.remaining()
+        if reqs // len(group) < MIN_SHARE:
+            # too little for everyone: whole shares for as many products as it allows, in the text's order; the others
+            # are told that the run's limit did not reach them (never a silent 0)
+            for s in group[max(1, reqs // MIN_SHARE):]:
+                s.starved = f"preskočeno: ukupno ograničenje od {budget.max_requests} zahteva nije dovoljno za sve proizvode"
+            group = group[:max(1, reqs // MIN_SHARE)]
+        share_r = reqs // len(group)
+        if cap:
+            share_r = min(share_r, cap)
+        share_b = nbytes // len(group)
+        share_t = max(1.0, secs * ROUND_TIME[n] * workers / len(group))
+        share_t = min(share_t, secs)
+
+        def one(s: ProductSearch) -> None:
+            lease = Lease(requests=max(0, share_r), max_bytes=max(0, share_b), seconds=share_t, stats=s.stats,
+                          label=f"{n}. krug, {share_r} zahteva")
+            try:
+                s.run_round(n, budget.view(lease))
+            except Exception as e:  # noqa: BLE001 - one product never stops the others
+                s.attempts.append({"url": "", "role": ROUND_LABEL[n], "ok": False, "kind": "", "kind_label": "",
+                                   "result": f"greška u pretrazi: {str(e)[:120]}"})
+        if workers == 1:
+            for s in group:
+                one(s)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                list(ex.map(one, group))
+
+    run(1, searches, ROUND1_MAX)
+    run(2, [s for s in searches if not s.good() and s.has_work()])
+    for _ in range(2):   # round 3, then once more with whatever the others left unused
+        # owner 2026-12-18: also a product whose only work left is a larger version of a kept photo (a full list too)
+        group = [s for s in searches if (len(s.usable) < MAX_USABLE and s.has_work()) or s.can_enlarge()]
+        if not group or budget.left():
+            break
+        run(3, group)
+    final = budget.left()
+    for s in searches:   # the run's own limit ended the search of a product that still had pages or photos waiting
+        if final and not s.done() and s.has_work() and not s.stopped:
+            s.stopped = final
+    return searches
 
 
 def production_prepare(c: dict, data: bytes) -> None:

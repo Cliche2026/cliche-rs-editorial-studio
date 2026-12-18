@@ -749,6 +749,7 @@ def _save_embed(article_id: str, n: int, c: dict, *, alt: str, caption: str, pla
 
 
 MAX_PREVIEWS = 30
+PRODUCT_WORKERS = 2       # products of one text searched at the same time (PR 34; as in the photo test)
 
 
 def _product_pages(v: dict) -> list[str]:
@@ -822,6 +823,11 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             by_id[c["id"]] = c
     stock = _stock()
     previews = 0
+    # PR 34: all products of the text are searched together: each gets its basic search first, then those without a
+    # good candidate, then more photos, in parallel, within the article's one budget (shared pages read once)
+    prod_slots = [s for s in slots if s["source"] == "product"]
+    searches = dict(zip((s["slot"] for s in prod_slots), product_sources.search_many(
+        [s.get("product") or {} for s in prod_slots], v, media, net, product_sources.production_prepare, workers=PRODUCT_WORKERS)))
     for s in slots:
         ids: list[str] = []
         if s["source"] == "instagram":
@@ -829,7 +835,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         if s["source"] == "brand":
             ids = [c["id"] for c in brand if c["kind"] == "image"]
         if s["source"] == "product":   # that product's own pages: Milica's link, then official fallbacks (owner 17.12.)
-            found, attempts, bad = product_sources.search(s.get("product") or {}, v, media, net, product_sources.production_prepare)
+            found, attempts, bad = searches[s["slot"]].finish()
             found = [c for c in found if not product_sources.proven_other(c)]   # never offered (already left out by the search)
             s["attempts"] = attempts
             failed = [f"{a['role']}: {a.get('result', '')}" for a in attempts if a.get("ok") is False]
