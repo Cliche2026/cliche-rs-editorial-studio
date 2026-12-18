@@ -251,7 +251,7 @@ Owner: "ugasni dnevni. Napravi sada jedan šaljivi horoskop".
 - "Pokreni agenta" for Zora and her Redakcija action now make the weekly horoscope ("Napiši šaljivi nedeljni horoskop").
 - Tests: `test_daily_horoscope_off.py`; the two tests that exercise daily code switch it on for their run.
 
-## Brand & media library (PR 35, 2026-12-18, migration 026) — NOT merged, NOT installed
+## Brand & media library (PR 35, 2026-12-18, migrations 026 + 027) — NOT merged, NOT installed
 Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additive only: new tables `brands`, `brand_sources`,
 `brand_product_pages`, `source_checks`; no existing table or column changes; no photo files stored; network limits unchanged
 (production 60 req / 120 MB / 150 s, test 48 req / 120 s, MAX_PAGES 4, 3 rounds). Milica, n8n, Canva, social, publishing untouched.
@@ -261,20 +261,20 @@ Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additi
 - Trust (otkriven / verovatan / potvrđen / odbijen), availability (pauses), success counters and rights (default nepoznato,
   owner only) are separate fields. Only the owner confirms/rejects sources, approves sellers, records rights, merges brands, writes the first fill.
 - Pauses: photo / page / section / domain; 404 → that page 30 days; 403/CAPTCHA → 7·2^(n−1) days (max 90), domain only after
-  3 pages in 2+ sections or the home page; 429 → Retry-After (max 7 days); robots.txt is checked live and can't be cleared by hand.
+  3 pages in 2+ sections or the home page; 429 → Retry-After in full (no cap; longer than ~100 years = no end date); robots.txt is checked live and can't be cleared by hand.
 - Photo test reads the library and writes only `mode='test'` rows (never pauses, never counters). `reset-content` keeps the library
   and deletes only test rows.
 - Tests: `api/tests/test_pr35_brand_library.py` (24); full suite 383 passed.
 
 ### Install (only after the owner's OK)
-1. Merge PR 35, owner publishes a release (vYYYY.MM.DD-N); the VPS installs it and runs migration 026 automatically.
+1. Merge PR 35, owner publishes a release (vYYYY.MM.DD-N); the VPS installs it and runs migrations 026 and 027 automatically.
 2. Preview the first fill (writes nothing, opens no address): Vizuali → Brendovi → "Početno punjenje" (pilot 10 brands),
    or on the server `docker compose ... exec -T api python -m app.brand_backfill`.
 3. Only with the owner's separate OK: "Upiši u biblioteku" (owner account) or `python -m app.brand_backfill --apply`.
 ### Rollback
 - Normal rollback: install the previous release v2026.12.18-2. The four new tables and the library's data STAY (nothing
   reads them); no data is deleted.
-- `db/rollback/026_brand_library_down.sql` is destructive and refuses to run without
+- `db/rollback/026_brand_library_down.sql` (removes 026 and 027) is destructive and refuses to run without
   `PGOPTIONS='-c cliche.potvrda_brisanja=BRISEM_BIBLIOTEKU'`: only after the owner's separate OK and a verified backup.
 
 ### Review fixes (owner's independent review, 2026-12-18)
@@ -294,3 +294,19 @@ Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additi
   owner's rejections and pauses are used (reported), and with no database the step fails instead of searching blind.
 - No token/signature in pause keys, notes, evidence or audit; staff edits are recorded with their role.
 - Tests stop before any TRUNCATE unless the database is the isolated `studio_test` (local socket + marker table).
+
+### Second review (owner, 2026-12-18, 6 points)
+- Tests: every run creates its OWN new database (`studio_test_<pid>_<random>`) with a secret token in a marker table;
+  an existing database is never dropped or reused; at the end only the database carrying the run's token is dropped.
+- Product pages: `id_key` (comparable identifiers: GTIN family as 14 digits, MPN); the same page, name and variant with
+  contradicting GTINs or MPNs are separate rows, never merged (also on brand merge). SKU is never compared.
+- Nina's network: the library gate (owner-rejected source, active page/section/domain pause) is checked before the first
+  request and before every redirect hop, so no request (not even robots.txt) reaches such a host. Not cached.
+- Secret path segments (after token/sig/key/session…, `name=value`, JWT, long hex/random strings): such addresses are
+  never stored; keys, sections and notes carry a one-way fingerprint (`…h<10 hex>`); bare JWT/Bearer/token= in notes masked.
+- Migration 027 (idempotent, additive, self-verifying): brings any earlier 026 draft to the final structure (the runner
+  skips 026 where it is already recorded). Read-only server check before installing:
+  `docker compose ... exec -T db psql -U studio studio -c "select version from schema_migrations where version like '02%'"`
+  and `\d brand_product_pages` (expected: no 026 on production until PR 35 is released).
+- Retry-After: honoured in full; `retry_after_s` bigint; ≥ 100 years or past a date's range → pause until 9999-12-31
+  (shown as "bez roka"); active pauses are read by `pause_until > now()` however old the row is.

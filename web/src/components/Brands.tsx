@@ -4,6 +4,10 @@ import { api, patch, post } from "../api";
 import { can, useUser } from "../auth";
 import { Card, Empty, ErrorBox, Loading, Modal, dt, useAsync } from "./ui";
 
+// review 18.12. (2nd round), point 6: a pause longer than a date can hold has no end; long pauses show the year
+const until = (s?: string | null) => !s ? "—" : new Date(s).getUTCFullYear() >= 9999 ? "bez roka (dok sajt ne dozvoli)"
+  : new Date(s).toLocaleString("sr-Latn-RS", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+
 // PR 35 (owner 2026-12-18): Vizuali → Brendovi. The library of brands, their sources, product pages and history.
 // Trust (is the source official?), availability (does it answer now?), success (did photos come from it?) and
 // rights (may we use them?) are four separate things and are shown separately.
@@ -165,7 +169,7 @@ function Profile({ id, onClose }: { id: string; onClose: () => void }) {
             <td className="p-2">{p.product_name}{p.variant && <span className="text-[var(--color-muted)]"> · {p.variant}</span>}{p.volume && !String(p.variant).includes(p.volume) && <span className="text-[var(--color-muted)]"> · {p.volume}</span>}
               {Object.keys(p.identifiers || {}).length > 0 && <div className="text-[var(--color-muted)]">{Object.entries(p.identifiers).map(([k, v]) => `${k}: ${v}`).join(" · ")}</div>}</td>
             <td className="p-2"><a className="underline break-all" href={p.url} target="_blank" rel="noreferrer noopener">{host(p.url)}{new URL(p.url).pathname.slice(0, 50)}</a>
-              {p.pause && <div className="text-[var(--color-warn)]">pauza do {dt(p.pause.until)}: {OUTCOME[p.pause.reason] || p.pause.reason}</div>}</td>
+              {p.pause && <div className="text-[var(--color-warn)]">pauza do {until(p.pause.until)}: {OUTCOME[p.pause.reason] || p.pause.reason}</div>}</td>
             <td className="p-2"><span className={`badge ${p.status === "uspesna" ? "badge-ok" : ""}`}>{p.status === "uspesna" ? "uspešna" : p.status === "bez_rezultata" ? "bez rezultata" : "kandidat"}</span></td>
             <td className="p-2">{p.success_count} / {p.fail_count} · {p.relevant_last}</td><td className="p-2">{p.max_width ? `${p.max_width}×${p.max_height}` : "—"}</td>
             <td className="p-2">{p.used_photos} / {p.approved_photos}</td><td className="p-2">{dt(p.last_success_at)}</td></tr>)}</tbody></table></div>}
@@ -178,7 +182,7 @@ function Profile({ id, onClose }: { id: string; onClose: () => void }) {
           <span className={`badge ${h.outcome === "uspeh" ? "badge-ok" : ["odbijeno", "zastita", "robots"].includes(h.outcome) ? "badge-err" : ""}`}>{OUTCOME[h.outcome] || h.outcome}</span>
           <span>{LEVEL[h.level] || h.level}</span>
           <span className="break-all">{host(h.url)}{(() => { try { return new URL(h.url).pathname.slice(0, 60); } catch { return ""; } })()}</span>
-          {h.pause_until && <span className="text-[var(--color-warn)]">pauza ({LEVEL[h.pause_level]}) do {dt(h.pause_until)}</span>}
+          {h.pause_until && <span className="text-[var(--color-warn)]">pauza ({LEVEL[h.pause_level]}) do {until(h.pause_until)}</span>}
           {h.by_name && <span className="text-[var(--color-muted)]">· {h.by_name}</span>}{h.note && <span className="text-[var(--color-muted)]">· {h.note}</span>}</li>)}</ul></details>
       <p className="text-xs text-[var(--color-muted)]">{data.rights_note}</p>
       <ErrorBox error={x.error} />
@@ -204,7 +208,7 @@ function SourceRow({ s, owner, edit, onRights }: { s: any; owner: boolean; edit:
       {" · "}poslednji uspeh {dt(s.last_success_at)} · poslednja provera {dt(s.last_checked_at)} · pronađen preko: {s.from_labels.join(", ")}
       {s.trust_method && <> · potvrda: {s.trust_method === "vlasnica" ? "vlasnica" : s.trust_method}</>}
       {s.trust_evidence?.pravilo && <> ({s.trust_evidence.pravilo})</>}</div>
-    {s.pause && <div className="text-[var(--color-warn)] mt-1">Privremeno nedostupan ({LEVEL[s.pause.level]}) do {dt(s.pause.until)}: {OUTCOME[s.pause.outcome] || s.pause.reason}</div>}
+    {s.pause && <div className="text-[var(--color-warn)] mt-1">Privremeno nedostupan ({LEVEL[s.pause.level]}) do {until(s.pause.until)}: {OUTCOME[s.pause.outcome] || s.pause.reason}</div>}
     {s.paused_pages > 0 && <div className="text-[var(--color-muted)]">Pauzirane pojedinačne stranice: {s.paused_pages} (ostatak sajta se i dalje koristi)</div>}
     {s.paused_sections?.length > 0 && <div className="text-[var(--color-muted)]">Pauzirane sekcije: {s.paused_sections.map((k: string) => k.slice(k.indexOf("/"))).join(", ")} (ostale sekcije se koriste)</div>}
     {s.rights_limits?.length > 0 && <div className={`mt-1 ${s.rights_state === "isteklo" ? "text-[var(--color-err)]" : ""}`}>

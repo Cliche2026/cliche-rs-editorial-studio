@@ -86,6 +86,33 @@ def ids_of(product: dict) -> dict:
     return {k: v for k in pm.ID_KEYS if (v := pm.norm_id(k, product.get(k)))}
 
 
+# Review 18.12. (second round, point 2): only identifiers that are reliably comparable between sites are compared —
+# the GTIN family (EAN-8/13, UPC-12, GTIN-14 normalised by product_match to 14 digits, so an EAN and a GTIN-13 of the
+# same product are equal) and the manufacturer's part number (MPN). A shop's own SKU is never compared: two shops give
+# the same product different SKUs.
+GTIN_KEYS = ("ean", "gtin", "gtin8", "gtin12", "gtin13", "gtin14")
+
+
+def comparable_ids(identifiers: dict) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for k, v in (identifiers or {}).items():
+        group = "gtin" if k in GTIN_KEYS else "mpn" if k == "mpn" else None
+        if group and (n := pm.norm_id(k, v)):
+            out.setdefault(group, set()).add(n)
+    return out
+
+
+def ids_conflict(a: dict[str, set[str]], b: dict[str, set[str]]) -> str:
+    """The kind of identifier on which two records contradict each other ("" = none): both declare it, no value shared."""
+    return next((k for k in ("gtin", "mpn") if a.get(k) and b.get(k) and not (a[k] & b[k])), "")
+
+
+def id_key(identifiers: dict) -> str:
+    """The identity a library row was made for ("gtin:00012345678905|mpn:ab12"); "" without comparable identifiers."""
+    c = comparable_ids(identifiers)
+    return "|".join(f"{k}:{','.join(sorted(c[k]))}" for k in ("gtin", "mpn") if c.get(k))
+
+
 def page_fits(page: dict, product: dict, brand_name: str = "") -> tuple[bool, str]:
     """Whether a remembered product page may be tried again for THIS product: the same product name (S25 is not
     S25+), no known identifier, volume or variant that contradicts it. A fit page is only a place to look: the photo
@@ -94,11 +121,9 @@ def page_fits(page: dict, product: dict, brand_name: str = "") -> tuple[bool, st
              product_norm(product.get("brand") or "", product.get("name") or "")}
     if page.get("product_norm") not in names:
         return False, "drugi proizvod"
-    mine = ids_of(product)
-    theirs = {k: pm.norm_id(k, v) for k, v in (page.get("identifiers") or {}).items() if k in pm.ID_KEYS}
-    for k, v in mine.items():
-        if theirs.get(k) and theirs[k] != v:
-            return False, f"drugi identifikator ({k})"
+    clash = ids_conflict(comparable_ids(product), comparable_ids(page.get("identifiers") or {}))
+    if clash:
+        return False, f"drugi identifikator ({clash.upper()})"
     _label, key, vol = variant_of(product)
     pkey = page.get("variant_key") or ""
     pvol = page.get("volume") or ""
@@ -122,11 +147,48 @@ def pilot_name(n: str) -> str | None:
 
 
 # ------------------------------------------------------------------ addresses
+SECRET_AFTER = {"token", "tokens", "sig", "signature", "signed", "auth", "key", "apikey", "api-key", "access", "access_token",
+                "session", "sessions", "jwt", "hmac", "secret", "credential", "credentials", "otp", "magic", "reset", "verify"}
+HEXLIKE = re.compile(r"^[0-9a-f]{32,}$", re.I)
+TOKENLIKE = re.compile(r"^[A-Za-z0-9_+=~.-]{24,}$")
+
+
+def _secret_segment(seg: str, prev: str) -> bool:
+    """A path segment that may be a secret (review 18.12., second round, point 4): the value after a word like token/
+    sig/key/session, a key=value pair, a JWT, or a long random string. Product slugs (words joined by hyphens) are not."""
+    s = seg.lower()
+    if prev.lower() in SECRET_AFTER or "=" in seg or s.startswith("eyj") or HEXLIKE.match(seg):
+        return True
+    if TOKENLIKE.match(seg) and any(ch.isdigit() for ch in seg) and any(ch.isalpha() for ch in seg):
+        words = [w for w in re.split(r"[-_.]", seg) if w]
+        return len(words) < 3 or max(len(w) for w in words) >= 20   # "advanced-genifique-serum-30ml" stays
+    return False
+
+
+def secret_in_path(url: str) -> bool:
+    segs = (urlsplit(url or "").path or "").split("/")
+    return any(_secret_segment(seg, segs[i - 1] if i else "") for i, seg in enumerate(segs) if seg)
+
+
+def mask_path(path: str) -> str:
+    """The path with every secret-looking segment replaced by a short one-way fingerprint ("…h3f9a0c21b7"): keys stay
+    distinct per address, the secret itself is never stored."""
+    import hashlib
+    segs = (path or "").split("/")
+    out = []
+    for i, seg in enumerate(segs):
+        if seg and _secret_segment(seg, segs[i - 1] if i else ""):
+            out.append("…h" + hashlib.sha256(seg.encode()).hexdigest()[:10])
+        else:
+            out.append(seg)
+    return "/".join(out)
+
+
 def clean_url(url: str) -> str:
     """An address safe to keep: no user name or password, no tracking parameters, no #fragment, secrets masked (photo_checks.safe_url);
-    a signed address (it expires, it may grant access) is never kept: ""."""
+    a signed address (it expires, it may grant access) or one with a secret-looking path segment is never kept: ""."""
     url = (url or "").strip()
-    if not url.startswith(("http://", "https://")) or photo_checks.signed(url):
+    if not url.startswith(("http://", "https://")) or photo_checks.signed(url) or secret_in_path(url):
         return ""
     u = urlsplit(url)
     q = "&".join(p for p in u.query.split("&") if p and not p.lower().startswith(("utm_", "fbclid", "gclid", "mc_", "_ga")))
@@ -168,9 +230,10 @@ def section_of(url: str) -> str:
     segs = [s for s in (urlsplit(url).path or "").split("/") if s]
     for i, s in enumerate(segs):
         if not LOCALE.match(s):
+            # a secret-looking segment is never part of a stored section key (review 18.12., 2nd round, point 4)
             if i + 1 < len(segs):
-                return "/" + "/".join(segs[:i + 1])
-            return "/" + "/".join(segs[:i]) if i else "/"
+                return mask_path("/" + "/".join(segs[:i + 1]))
+            return mask_path("/" + "/".join(segs[:i])) if i else "/"
     return ""
 
 
@@ -180,18 +243,29 @@ def safe_key(url: str) -> str:
     c = clean_url(url)
     if c:
         return c
-    u = urlsplit((url or "").strip())
+    try:
+        u = urlsplit((url or "").strip())
+        host = (u.hostname or "").lower() + (f":{u.port}" if u.port else "")
+    except ValueError:
+        return ""
     if not u.hostname:
         return ""
-    return urlunsplit((u.scheme or "https", (u.hostname or "").lower() + (f":{u.port}" if u.port else ""), u.path or "/", "", ""))
+    path = photo_checks.SECRET_PATH.sub("/…", u.path or "/")
+    return urlunsplit((u.scheme or "https", host, mask_path(path), "", ""))
 
 
 URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>)]+")
 
 
 def scrub(text: str) -> str:
-    """A note that may be stored: every address in it made safe (no token, signature or password)."""
-    return URL_IN_TEXT.sub(lambda m: safe_key(m.group(0)) or "[adresa]", text or "")
+    """A note that may be stored: every address in it made safe (no token, signature or password), and a bare JWT,
+    bearer token or key=value secret outside an address masked too."""
+    out = URL_IN_TEXT.sub(lambda m: safe_key(m.group(0)) or "[adresa]", text or "")
+    return BARE_SECRET.sub("[skriveno]", out)
+
+
+BARE_SECRET = re.compile(r"\beyJ[\w-]{8,}\.[\w-]+(?:\.[\w-]*)?|(?i:bearer)\s+[\w.~+/=-]{12,}"
+                         r"|(?i:\b(?:token|signature|sig|api_?key|access_token|password|secret)=)[^\s&\"']+")
 
 
 def press_prefix(url: str) -> str:
@@ -288,9 +362,10 @@ def harvest(v: dict, writer_outputs: list[dict] | None = None, assets: list[dict
             return
         label, vkey, vol = variant_of(p)
         pn = product_norm(p.get("brand") or "", p.get("name") or "")
-        key = (bn, u, pn, vkey)   # one page may hold several products and variants: one row each (review 18.12.)
+        ik = id_key(p)
+        key = (bn, u, pn, vkey, ik)   # one page may hold several products, variants and identities: one row each
         g = pages.setdefault(key, {"brand": bn, "url": u, "host": host_of(u), "product_name": p.get("name") or "",
-                                   "product_norm": pn, "variant": label, "variant_key": vkey, "volume": vol,
+                                   "product_norm": pn, "variant": label, "variant_key": vkey, "volume": vol, "id_key": ik,
                                    "identifiers": {k: p[k] for k in pm.ID_KEYS if p.get(k)}, "found_via": origin,
                                    "success": False, "chosen": False, "approved": False, "when": None, "w": None, "h": None})
         if success:
@@ -395,7 +470,7 @@ def outcome_of(text: str) -> tuple[str, int | None, int | None]:
     code = int(m.group(1)) if m else None
     ra = re.search(r"Retry-After: (\d+)", t)
     retry = int(ra.group(1)) if ra else None
-    if t.startswith(("preskočeno", ps.LEASE_STOP)) or "ograničenje" in t[:80]:
+    if t.startswith(("preskočeno", ps.LEASE_STOP)) or "ograničenje" in t[:80] or ps.GATE_STOP in t:
         return "ogranicenje", code, retry
     if "zaštitnu stranicu" in t or "CAPTCHA" in t:
         return "zastita", code, retry
@@ -414,22 +489,24 @@ def outcome_of(text: str) -> tuple[str, int | None, int | None]:
     return "bez_rezultata", code, retry
 
 
-RETRY_AFTER_MAX = 365 * DAY
+# Review 18.12. (second round, point 6): the site's Retry-After is honoured in FULL, however long. A wait beyond what a
+# date can hold (FOREVER) becomes a pause without an end date ("dok sajt ne dozvoli"), never an earlier try.
+FOREVER = 100 * 365 * DAY
 
 
 def pause_for(level: str, outcome: str, *, streak: int = 1, retry_after: int | None = None,
               robots_unreadable: bool = False) -> int | None:
     """Seconds of pause one failed check earns at its level, or None. Never permanent.
     404/410 concern the address only; a refusal pauses the page first, a section or the domain only on more evidence
-    (escalate()); 429 honours the site's Retry-After in full, even past seven days (owner 18.12.: never try before the
-    time the server asked; a year at most, so it still ends); a robots.txt rule is checked live every time (no pause
-    needed), an unreadable robots.txt pauses the domain for a day."""
+    (escalate()); 429 honours the site's Retry-After in full, however long (owner 18.12.: never try before the time the
+    server asked); a robots.txt rule is checked live every time (no pause needed), an unreadable robots.txt pauses
+    the domain for a day."""
     if outcome == "nije_pronadjeno":
         return 30 * DAY if level in ("fotografija", "stranica") else None
     if outcome in ("odbijeno", "zastita"):
         return min(90, 7 * 2 ** (streak - 1)) * DAY
     if outcome == "previse_zahteva":
-        return max(60, min(retry_after or DAY, RETRY_AFTER_MAX))
+        return max(60, retry_after if retry_after is not None else DAY)
     if outcome in ("greska_servera", "mreza"):
         return min(7, (1, 3, 7)[min(streak, 3) - 1]) * DAY
     if outcome == "robots" and robots_unreadable:

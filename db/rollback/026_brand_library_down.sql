@@ -1,4 +1,4 @@
--- DESTRUCTIVE: deletes the Cliché brand library (migration 026, PR 35) with everything the owner confirmed in it.
+-- DESTRUCTIVE: deletes the Cliché brand library (migrations 026 and 027, PR 35) with everything the owner confirmed in it.
 --
 -- NOT part of a normal rollback. To go back to the release before PR 35, just install v2026.12.18-2: its code never
 -- reads these tables and the library's data stays for later. Run this script ONLY after the owner's separate written OK
@@ -22,5 +22,5 @@ drop table if exists brand_sources;
 drop trigger if exists brands_unique_names on brands;
 drop table if exists brands;
 drop function if exists brands_unique_names();
-delete from schema_migrations where version = '026_brand_library';
+delete from schema_migrations where version in ('026_brand_library', '027_brand_library_upgrade');
 commit;

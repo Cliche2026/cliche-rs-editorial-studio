@@ -49,7 +49,7 @@ def _active_pauses() -> dict[str, dict]:
     out = {}
     for r in db.all("""select distinct on (pause_key) pause_key, pause_level, pause_until, outcome, note, retry_after_s, created_at
                          from source_checks where mode = 'produkcija' and pause_key is not null
-                          and created_at > now() - interval '400 days' order by pause_key, created_at desc"""):
+                        order by pause_key, created_at desc"""):
         if r["pause_until"] and r["pause_until"] > datetime.now(timezone.utc):
             out[r["pause_key"]] = r
     return out
@@ -313,8 +313,9 @@ def _merge_plan(src: dict, dst: dict) -> dict:
         if x["owner_edited"] and y["owner_edited"] and x["kind"] != y["kind"]:
             conflicts.append(f"{where}: ručno postavljena različita vrsta izvora ({bl.KIND_LABEL[x['kind']]} / {bl.KIND_LABEL[y['kind']]})")
     pa = db.all("select * from brand_product_pages where brand_id = %s", [src["id"]])
-    pb = {(g["url"], g["product_norm"], g["variant_key"]) for g in db.all("select url, product_norm, variant_key from brand_product_pages where brand_id = %s", [dst["id"]])}
-    shared_pages = [g for g in pa if (g["url"], g["product_norm"], g["variant_key"]) in pb]
+    pb = {(g["url"], g["product_norm"], g["variant_key"], g["id_key"])
+          for g in db.all("select url, product_norm, variant_key, id_key from brand_product_pages where brand_id = %s", [dst["id"]])}
+    shared_pages = [g for g in pa if (g["url"], g["product_norm"], g["variant_key"], g["id_key"]) in pb]
     return {"from": src["name"], "into": dst["name"], "sources_moved": len(set(a) - set(b)), "sources_shared": len(set(a) & set(b)),
             "pages_moved": len(pa) - len(shared_pages), "pages_shared": len(shared_pages),
             "checks": db.val("select count(*) from source_checks where brand_id = %s", [src["id"]]) or 0,
@@ -412,8 +413,10 @@ def merge(brand_id: str, body: MergeIn, user: dict = Depends(require("sources"))
             db.exec("delete from brand_sources where id = %s", [s["id"]], c)
         # product pages both brands have (same page, product and variant): counters joined, the duplicate kept in the log
         for g in db.all("select * from brand_product_pages where brand_id = %s", [src["id"]], c):
-            same = db.one("select id from brand_product_pages where brand_id = %s and url = %s and product_norm = %s and variant_key = %s",
-                          [dst["id"], g["url"], g["product_norm"], g["variant_key"]], c)
+            # the same identity only (review 18.12., 2nd round, point 2): contradicting identifiers stay separate rows
+            same = db.one("""select id from brand_product_pages where brand_id = %s and url = %s and product_norm = %s
+                                and variant_key = %s and id_key = %s""",
+                          [dst["id"], g["url"], g["product_norm"], g["variant_key"], g["id_key"]], c)
             if not same:
                 db.exec("update brand_product_pages set brand_id = %s where id = %s", [dst["id"], g["id"]], c)
                 continue

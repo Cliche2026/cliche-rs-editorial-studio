@@ -119,16 +119,30 @@ def upsert_source(brand_id, host: str, prefix: str, *, kind: str, trust: str, co
 def upsert_page(brand_id, source_id, g: dict, *, article_id: str | None, success: bool = False, failed: bool = False,
                 relevant: int = 0, when=None, w: int | None = None, h: int | None = None, count: bool = True, conn=None) -> dict:
     """A product page: created as a candidate, marked successful when it gave a relevant usable photo. count=False
-    (the first fill) never adds to the counters twice when it runs again."""
+    (the first fill) never adds to the counters twice when it runs again.
+    Review 18.12. (2nd round), point 2: the same address, name and variant with CONTRADICTING identifiers (two GTINs or
+    two MPNs that share no value) is never merged into one row: a compatible existing row is updated, otherwise a new
+    row is made with its own id_key. Only identifiers of the same kind are compared (GTIN family with each other, MPN
+    with MPN); SKU is a shop's own code and is never compared."""
+    ids = g.get("identifiers") or {}
+    mine = bl.comparable_ids(ids)
+    ik = bl.id_key(ids)
+    for r in db.all("""select id_key, identifiers from brand_product_pages
+                        where brand_id = %s and url = %s and product_norm = %s and variant_key = %s
+                        order by (id_key = '') desc, created_at""",
+                    [brand_id, g["url"], g.get("product_norm") or "", g.get("variant_key") or ""], conn):
+        if not bl.ids_conflict(mine, bl.comparable_ids(r["identifiers"])):
+            ik = r["id_key"]
+            break
     return db.one("""
         insert into brand_product_pages(brand_id, brand_source_id, url, host, product_name, product_norm, variant, variant_key,
-                                        volume, identifiers, found_via, status, success_count, fail_count, relevant_last,
+                                        volume, id_key, identifiers, found_via, status, success_count, fail_count, relevant_last,
                                         max_width, max_height, first_article_id, last_checked_at, last_success_at)
-        values (%(b)s, %(s)s, %(u)s, %(h)s, %(n)s, %(pn)s, %(v)s, %(vk)s, %(vol)s, %(ids)s, %(fv)s,
+        values (%(b)s, %(s)s, %(u)s, %(h)s, %(n)s, %(pn)s, %(v)s, %(vk)s, %(vol)s, %(ik)s, %(ids)s, %(fv)s,
                 case when %(ok)s then 'uspesna' when %(bad)s then 'bez_rezultata' else 'kandidat' end,
                 case when %(ok)s then 1 else 0 end, case when %(bad)s then 1 else 0 end, %(rel)s, %(w)s, %(hh)s, %(a)s,
                 case when %(ok)s or %(bad)s then coalesce(%(when)s, now()) end, case when %(ok)s then coalesce(%(when)s, now()) end)
-        on conflict (brand_id, url, product_norm, variant_key) do update set
+        on conflict (brand_id, url, product_norm, variant_key, id_key) do update set
           brand_source_id = coalesce(brand_product_pages.brand_source_id, excluded.brand_source_id),
           product_name = case when brand_product_pages.product_name = '' then excluded.product_name else brand_product_pages.product_name end,
           variant = case when brand_product_pages.variant = '' then excluded.variant else brand_product_pages.variant end,
@@ -148,7 +162,7 @@ def upsert_page(brand_id, source_id, g: dict, *, article_id: str | None, success
           updated_at = now()
         returning *""", {"b": brand_id, "s": source_id, "u": g["url"], "h": g["host"], "n": g.get("product_name") or "",
                          "pn": g.get("product_norm") or "", "v": g.get("variant") or "", "vk": g.get("variant_key") or "",
-                         "vol": g.get("volume") or "", "ids": Jsonb(g.get("identifiers") or {}),
+                         "vol": g.get("volume") or "", "ik": ik, "ids": Jsonb(ids),
                          "fv": g.get("found_via") or "", "ok": success, "bad": failed and not success, "rel": relevant,
                          "w": w, "hh": h, "a": article_id, "when": when, "cnt": count}, conn)
 
@@ -170,7 +184,7 @@ def _active_pauses() -> dict:
     out = {}
     for r in db.all("""select distinct on (pause_key) pause_key, pause_level, pause_until, outcome, note
                          from source_checks
-                        where mode = 'produkcija' and pause_key is not null and created_at > now() - interval '400 days'
+                        where mode = 'produkcija' and pause_key is not null
                         order by pause_key, created_at desc"""):
         if r["pause_until"] and r["pause_until"] > datetime.now(timezone.utc):
             out[r["pause_key"]] = {"until": r["pause_until"], "level": r["pause_level"], "outcome": r["outcome"], "note": r["note"]}
@@ -229,16 +243,33 @@ def _streak(key: str, conn) -> int:
                         [key, key], conn) or 0)
 
 
+NO_END = datetime(9999, 12, 31, tzinfo=timezone.utc)
+
+
+def pause_until(pause_s: int | None):
+    """When a pause ends. Review 18.12. (2nd round), point 6: a Retry-After longer than a date can hold (or longer than
+    bl.FOREVER) is a pause without an end ("dok sajt ne dozvoli", 9999-12-31), never a cap that would try earlier."""
+    if not pause_s:
+        return None
+    if pause_s >= bl.FOREVER:
+        return NO_END
+    try:
+        return datetime.now(timezone.utc) + timedelta(seconds=pause_s)
+    except OverflowError:
+        return NO_END
+
+
 def _check_row(conn, memory: bl.SearchMemory, brand_id, source_id, page_id, url: str, level: str, outcome: str, *,
                code=None, retry=None, relevant=0, usable=0, w=None, h=None, note="", pause_level=None, pause_key=None,
                pause_s=None) -> None:
-    until = datetime.now(timezone.utc) + timedelta(seconds=pause_s) if pause_s else None
+    until = pause_until(pause_s)
     db.exec("""insert into source_checks(mode, brand_id, brand_source_id, product_page_id, article_id, url, host, level, outcome,
                                          http_status, retry_after_s, relevant, usable, max_width, max_height, note, pause_level,
                                          pause_key, pause_until)
                values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             [memory.mode, brand_id, source_id, page_id, memory.article_id, bl.clean_url(url) or "", bl.host_of(url), level, outcome,
-             code, retry, relevant, usable, w, h, bl.scrub(note)[:300], pause_level if until or outcome in ("uspeh", "rucno") else None,
+             # any Retry-After at or past FOREVER is kept as FOREVER: the same meaning ("bez roka"), and it always fits the column
+             code, min(retry, bl.FOREVER) if retry is not None else None, relevant, usable, w, h, bl.scrub(note)[:300], pause_level if until or outcome in ("uspeh", "rucno") else None,
              pause_key if until or outcome in ("uspeh", "rucno") else None, until], conn)
 
 
@@ -476,7 +507,7 @@ def gather(pilot_only: bool = True) -> dict:
             cn = canon(g["brand"])
             if cn not in merged["brands"]:
                 continue
-            key = (cn, g["url"], g["product_norm"], g["variant_key"])
+            key = (cn, g["url"], g["product_norm"], g["variant_key"], g.get("id_key", ""))
             m = merged["pages"].setdefault(key, {**g, "brand": cn, "article": str(a["article_id"])})
             for k in ("success", "chosen", "approved"):
                 m[k] = m[k] or g[k]
@@ -536,7 +567,7 @@ def apply(pilot_only: bool = True, user: dict | None = None) -> dict:
                                     origins=sorted(s["from"]), article_id=art, like=s["url"], conn=c)
             src_ids[(n, host)] = src_ids.get((n, host)) or row["id"]
             out["sources"] += 1
-        for (n, _url, _pn, _vk), g in m["pages"].items():
+        for (n, _url, _pn, _vk, _ik), g in m["pages"].items():
             upsert_page(ids[n], src_ids.get((n, g["host"])), g, article_id=g.get("article"), success=g["success"],
                         when=g.get("when"), w=g.get("w"), h=g.get("h"), count=False, conn=c)
             out["pages"] += 1

@@ -89,7 +89,7 @@ def test_serum_30_and_50_ml_on_one_address():
     fits = [bl.page_fits(g, p30)[0] for g in mem.pages]
     assert fits.count(True) == 1
     assert bl.page_fits({**mem.pages[0], "identifiers": {"ean": "3614272623545"}},
-                        {**p30, "ean": "3614272623552"}) == (False, "drugi identifikator (ean)")
+                        {**p30, "ean": "3614272623552"}) == (False, "drugi identifikator (GTIN)")
     # a volume written only in the name is read too
     assert bl.variant_of({"name": "Serum 30 ml"})[2] == "30ml"
 
@@ -411,7 +411,26 @@ def test_refill_after_a_new_text_version_keeps_counts_and_owner_data():
 
 
 # ------------------------------------------------------------------ 9. tests never touch another database
-def test_the_suite_runs_only_on_the_isolated_test_database():
-    assert db.val("select current_database()") == "studio_test"
-    assert db.val("select to_regclass('public.pytest_isolated_marker') is not null")
-    assert_isolated_test_db()               # passes here; on any other database it stops the run before any TRUNCATE
+def test_the_suite_runs_only_on_its_own_new_database():
+    import psycopg
+    from tests import conftest
+    name = db.val("select current_database()")
+    assert name == conftest.TEST_DB and name.startswith("studio_test_") and name != "studio_test"
+    assert_isolated_test_db()               # passes here; anywhere else it stops the run before any TRUNCATE
+    # any other database — even one called like a test database, on the same local server — is refused
+    with psycopg.connect(conftest.ADMIN_URL) as other:
+        assert conftest.isolation_problem(other)
+    fake = f"studio_test_{conftest.secrets.token_hex(4)}"
+    with psycopg.connect(conftest.ADMIN_URL, autocommit=True) as a:
+        a.execute(f'create database "{fake}"')                  # someone else's database, no token
+    try:
+        with psycopg.connect(conftest.ADMIN_URL.replace("/postgres?", f"/{fake}?")) as c2:
+            assert "oznaku" in conftest.isolation_problem(c2) or "nije baza" in conftest.isolation_problem(c2)
+        assert conftest.drop_run_db(conftest.ADMIN_URL, fake) is False   # never dropped without this run's token
+        with pytest.raises(RuntimeError):
+            conftest.create_run_db(conftest.ADMIN_URL, fake)          # an existing name is never reused or dropped
+        with psycopg.connect(conftest.ADMIN_URL) as a:
+            assert a.execute("select 1 from pg_database where datname = %s", [fake]).fetchone()
+    finally:
+        with psycopg.connect(conftest.ADMIN_URL, autocommit=True) as a:
+            a.execute(f'drop database if exists "{fake}"')          # this test's own throw-away database

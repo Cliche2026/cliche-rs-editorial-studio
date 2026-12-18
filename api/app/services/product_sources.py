@@ -86,6 +86,7 @@ KIND_LABEL = {"brend": "pretpostavljeni zvanični sajt brenda", "press": "pretpo
               "prodavac": "prodavnica", "medij": "medijski sajt (blokiran)",
               "drugi_brend": "sajt drugog brenda iz teksta", "nepoznat": "nepoznat, nepotvrđen izvor"}
 USABLE_KINDS = {"brend", "press", "prodavac"}
+GATE_STOP = "nije traženo: "   # PR 35: the brand library refused the address before any request (never cached)
 PROTECTION = re.compile(r"(?i)captcha|checking your browser|just a moment\.\.\.|access denied|attention required|"
                         r"verify you are human|cf-challenge|px-captcha")   # only these give photos; "nepoznat" never automatically
 UA_TOKEN = "ClicheEditorialStudio"
@@ -211,7 +212,8 @@ class Budget:
             self._cached_bytes += len(value[1])
         self._cache[key] = value
 
-    def get(self, url: str, accept: str, limit: int, *, robots: bool = True, lease: Lease | None = None) -> tuple[bytes, str, str]:
+    def get(self, url: str, accept: str, limit: int, *, robots: bool = True, lease: Lease | None = None,
+            gate=None) -> tuple[bytes, str, str]:
         key = self._key(url, accept)
         while True:
             with self._l:
@@ -237,9 +239,10 @@ class Budget:
                                                    "dok je čekao isti zahtev drugog proizvoda")
                     continue
         try:
-            body, ctype, final = self._fetch(url, accept, limit, robots, lease)
+            body, ctype, final = self._fetch(url, accept, limit, robots, lease, gate)
         except (images.ImageRejected, UnsafeUrl) as e:
-            if not str(e).startswith(("preskočeno", LEASE_STOP)) and "prevelika" not in str(e):
+            if not str(e).startswith(("preskočeno", LEASE_STOP, GATE_STOP)) and "prevelika" not in str(e) \
+                    and GATE_STOP not in str(e):
                 with self._l:
                     self._remember(key, ("err", type(e), str(e)))   # a refusal or a missing page: never asked again
             raise
@@ -256,7 +259,12 @@ class Budget:
             if ev:
                 ev.set()
 
-    def _fetch(self, url: str, accept: str, limit: int, robots: bool, lease: Lease | None) -> tuple[bytes, str, str]:
+    def _fetch(self, url: str, accept: str, limit: int, robots: bool, lease: Lease | None, gate=None) -> tuple[bytes, str, str]:
+        # PR 35 review (second round, point 3): the brand library's gate (a source the owner rejected, a paused page,
+        # section or domain) is asked BEFORE the first request and before every redirect, so no request is ever sent
+        # to such an address; the refusal is not cached (another product may be allowed there)
+        if gate and (why := gate(url)):
+            raise images.ImageRejected(why)
         if robots and (why := self.refused(url, lease)):
             raise images.ImageRejected(why)
         with self._l:
@@ -273,8 +281,8 @@ class Budget:
         timeout = max(1.0, min(self.per_request, until - time.monotonic()))
         stats: dict = {}
 
-        def hop(target: str) -> str | None:   # each redirect: one more request, and the target's robots.txt
-            return self._slot(lease) or (self.refused(target, lease) if robots else None)
+        def hop(target: str) -> str | None:   # each redirect: the library's gate, one more request, the target's robots.txt
+            return (gate(target) if gate else None) or self._slot(lease) or (self.refused(target, lease) if robots else None)
         try:
             return images._get(url, accept, reserve, timeout=timeout, check_redirect=hop, stats=stats)
         except images.ImageRejected as e:
@@ -338,9 +346,10 @@ class BudgetView:
 
     def __init__(self, budget: Budget, lease: Lease | None) -> None:
         self.budget, self.lease = budget, lease
+        self.gate = None        # PR 35: the product's brand-library gate (set by ProductSearch.run_round)
 
     def get(self, url: str, accept: str, limit: int, *, robots: bool = True) -> tuple[bytes, str, str]:
-        return self.budget.get(url, accept, limit, robots=robots, lease=self.lease)
+        return self.budget.get(url, accept, limit, robots=robots, lease=self.lease, gate=self.gate)
 
     def left(self) -> str | None:
         return self.budget.left(self.lease)
@@ -930,6 +939,8 @@ class ProductSearch:
     # ------------------------------------------------------------ one round
     def run_round(self, n: int, net: BudgetView) -> None:
         self.net = net
+        if self.memory is not None:
+            net.gate = self._gate
         before = dict(self.stats)
         start_usable = len(self.usable)
         # round 3: more photos of the pages already opened up to MAX_USABLE; new pages only while not done()
@@ -1055,6 +1066,19 @@ class ProductSearch:
         return False
 
     # ------------------------------------------------------------ the library (PR 35)
+    def _gate(self, url: str) -> str | None:
+        """Why no request may go to this address for this product (checked before the request and before every
+        redirect): a source the owner rejected for this brand, or an active pause of the address, its section or domain.
+        A photo address is checked against its own photo pause too."""
+        if self.memory is None:
+            return None
+        if self.memory.kind_override(url, self.brand) == "odbijen":
+            return f"{GATE_STOP}{_host(url)} je izvor koji je vlasnica odbila"
+        p = self.memory.paused(url) or self.memory.paused(url, photo=True)
+        if p:
+            return f"{GATE_STOP}{_host(url)} je privremeno nedostupan do {p['until']:%d.%m.%Y.} (pauza nivoa: {p.get('level')})"
+        return None
+
     def _sites(self) -> list[tuple[str, str]]:
         """(base, why) of the brand sites whose sitemap may be read: the text's own brand sites, then (with the library)
         other owner-confirmed sites of the brand when a site of the text is paused, rejected or refused in this search.
