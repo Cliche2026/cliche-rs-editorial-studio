@@ -239,6 +239,7 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
             "body_parts": body_parts(v["body_md"] if v else "", assets),
             "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
             "current_hash": current_hash, "topic": topic, "origin": article_origin(a),
+            "unsafe_links": publishing.unsafe_links_of(v) if a["kind"] == "article" else [],
             "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None}
 
 
@@ -296,12 +297,13 @@ class ApproveBody(BaseModel):
     comment: str = ""
     scheduled_for: datetime | None = None
     publish_now: bool = False
+    confirm_unsafe_links: bool = False   # owner 2026-12-19: her explicit decision to publish with flagged links
 
 
 @router.post("/articles/{aid}/approve")
 def approve(aid: str, body: ApproveBody, user: dict = Depends(require("approve"))):
     when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
-    return _guard(publishing.approve_article, aid, user, body.comment, when)
+    return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_unsafe_links)
 
 
 class ScheduleBody(BaseModel):

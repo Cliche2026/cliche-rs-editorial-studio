@@ -23,8 +23,10 @@ to the text's own sources are not touched. Nothing here invents or rewrites a UR
 """
 from __future__ import annotations
 
+import ipaddress
 import re
-from urllib.parse import urlsplit, urlunsplit
+import time
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from ..config import get_settings
 from . import page_images, photo_checks, webget
@@ -33,6 +35,8 @@ from .rss import UnsafeUrl
 
 LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
 MAX_CHECKS = 30                 # distinct addresses opened per text (unchanged)
+TIME_BUDGET_S = 150             # all link checks of one text (owner review 2026-12-19, point 4): after it no new address
+                                # or redirect is opened; the rest is "nije provereno". Same 150 s as Nina's per-article budget
 LINK_LIMIT = 64_000             # bytes read from an ordinary link (unchanged)
 PRODUCT_PAGE_LIMIT = 768_000    # bytes read from a product's own page: its variant and GTIN are often further down
 MAX_PRODUCT_PAGES = 12          # product pages read with the larger limit per text; the rest as ordinary links
@@ -70,16 +74,21 @@ def mask(url: str) -> str:
     return photo_checks.safe_url(urlunsplit((p.scheme, netloc, p.path, p.query, "")))
 
 
-def open_link(url: str, limit: int = LINK_LIMIT, stats: dict | None = None) -> dict:
+def open_link(url: str, limit: int = LINK_LIMIT, stats: dict | None = None, deadline: float | None = None) -> dict:
     """Opens one link like a browser (services/webget, all its protections). Returns
     {"alive": True/False/None, "kind", "code", "final", "html"}; kind is ok, gone, unsafe, blocked, temporary or too_large.
     alive None = no proof either way (the site refused us, or the error was temporary)."""
     try:
-        page = webget.get(url, ACCEPT, limit, timeout=min(get_settings().http_timeout, 15), max_redirects=5, stats=stats)
+        page = webget.get(url, ACCEPT, limit, timeout=min(get_settings().http_timeout, 15), max_redirects=5, stats=stats,
+                          deadline=deadline,
+                          check_redirect=(lambda _u: "isteklo vreme za proveru linkova" if time.monotonic() >= deadline
+                                          else None) if deadline else None)
     except UnsafeUrl as e:
         why = str(e)
         return {"alive": False, "kind": "gone" if "ne postoji" in why else "unsafe", "code": why[:120], "final": url,
                 "html": None}
+    except webget.Refused as e:   # the text's time budget ran out between two redirects: not checked, not broken
+        return {"alive": None, "kind": "limit", "code": str(e)[:120], "final": url, "html": None}
     except webget.TooLarge:
         return {"alive": True, "kind": "too_large", "code": "200", "final": url, "html": None}
     except Exception as e:  # noqa: BLE001 - timeout, broken connection: temporary
@@ -207,10 +216,14 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
             if p.get(k) and (k == "url" or norm(p[k]) in body_n) and norm(p[k]) not in product_n:
                 product_n.append(norm(p[k]))
     big = set(product_n[:MAX_PRODUCT_PAGES])
+    # citations are opened too, also when they are sources of the text, so their check is real (never assumed)
+    cite_n = {norm(m.group(2)) for m in LINK.finditer(body_md or "") if DOMAIN_TEXT.match(m.group(1).strip())}
     opened: dict[str, dict] = {}
     verdict: dict[str, tuple[bool, str]] = {}
     notes: list[str] = []
-    net = {"opened": 0, "redirects": 0, "bytes": 0}
+    net = {"opened": 0, "redirects": 0, "bytes": 0, "out_of_time": 0}
+    started = time.monotonic()
+    deadline = started + TIME_BUDGET_S
 
     def is_media(url: str) -> bool:
         h = (urlsplit(url).hostname or "").lower().removeprefix("www.")
@@ -221,11 +234,14 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
         failed connection is tried once more with the second client, as webget always does)."""
         if net["opened"] >= MAX_CHECKS:
             r = {"alive": None, "kind": "limit", "code": "", "final": url, "html": None}
+        elif time.monotonic() >= deadline:
+            net["out_of_time"] += 1
+            r = {"alive": None, "kind": "limit", "code": "isteklo vreme", "final": url, "html": None}
         else:
             net["opened"] += 1
             limit = PRODUCT_PAGE_LIMIT if n in big else LINK_LIMIT
             stats: dict = {}
-            r = _as_result(checker(url) if checker else open_link(url, limit, stats), url)
+            r = _as_result(checker(url) if checker else open_link(url, limit, stats, deadline=deadline), url)
             net["redirects"] += int(stats.get("hops") or 0)
             net["bytes"] += int(stats.get("bytes") or 0)
         opened[n] = r
@@ -237,10 +253,10 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
             return verdict[n]
         host = (urlsplit(url).hostname or "").lower()
         own = host == "cliche.rs" or host.endswith(".cliche.rs")
-        if own or (n in keep_n and n not in product_n):
+        if own or (n in keep_n and n not in product_n and n not in cite_n):
             res = (True, "izvor")
         elif n in keep_n:
-            # a product page that is also a source of the text: read as a product page, never removed (it is a source)
+            # a product page or a citation that is also a source of the text: opened, never removed (it is a source)
             fetch(url, n)
             res = (True, "izvor")
         elif is_media(url):
@@ -248,7 +264,8 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
         else:
             r = fetch(url, n)
             if r["kind"] == "limit":
-                res = (n in found_n, "nađeno pretragom" if n in found_n else "previše linkova za proveru")
+                why = "isteklo vreme za proveru" if r.get("code") else "previše linkova za proveru"
+                res = (n in found_n, "nađeno pretragom" if n in found_n else why)
             elif r["alive"] is True:
                 res = (True, r["code"])
             elif r["alive"] is False:
@@ -263,9 +280,10 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
     def repl(m: re.Match) -> str:
         good, why = ok(m.group(2))
         if DOMAIN_TEXT.match(m.group(1).strip()):
-            if not good or why.startswith(("sajt ne", "privremena")):
+            r = opened.get(norm(m.group(2))) or {}
+            if r.get("kind") in ("gone", "unsafe", "blocked", "temporary"):
                 notes.append(f"Citat „{m.group(1)[:60]}“ ({mask(m.group(2))[:120]}) ostaje u tekstu, ali ne prolazi "
-                             f"proveru: {why}")
+                             f"proveru: {CITE_CHECK[r['kind']]} ({r.get('code', '')[:60]})")
             return m.group(0)       # a citation: never removed or changed (owner 2026-12-19)
         if not good:
             notes.append(f"Uklonjen link „{m.group(1)[:60]}“ ({mask(m.group(2))[:120]}): {why}")
@@ -293,7 +311,8 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
         if why.startswith("medijski"):
             return {**rec, "status": "nedostupan_link", "note": why}
         if r is None or r["kind"] == "limit":
-            return {**rec, "status": "nije_provereno", "note": "previše linkova za proveru u jednom tekstu"}
+            return {**rec, "status": "nije_provereno", "note": ("isteklo vreme za proveru linkova ovog teksta"
+                                                                if (r or {}).get("code") else "previše linkova za proveru u jednom tekstu")}
         rec["code"] = r["code"][:60]
         if r["kind"] in ("gone", "unsafe"):
             return {**rec, "status": "nedostupan_link", "note": why}
@@ -343,7 +362,7 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
     if report is not None:
         report["links"] = {n: {"kind": r["kind"], "code": r["code"][:60], "note": verdict.get(n, (None, ""))[1]}
                            for n, r in opened.items()}
-        report["network"] = net
+        report["network"] = {**net, "seconds": round(time.monotonic() - started, 1)}
     return body, out, kept, notes
 
 
@@ -385,7 +404,8 @@ def _sentence(par: str, start: int, end: int) -> str:
 
 CITE_CHECK = {"ok": "stranica se otvara", "too_large": "stranica se otvara", "gone": "stranica ne postoji",
               "unsafe": "adresa nije bezbedna (nije otvarana)", "blocked": "sajt ne dozvoljava proveru",
-              "temporary": "privremena greška", "limit": "nije otvarana (limit provera)"}
+              "temporary": "privremena greška", "limit": "nije provereno (limit provera)",
+              "not_checked": "nije provereno"}
 
 
 def citations(body_md: str, checked: dict | None = None) -> list[dict]:
@@ -407,10 +427,10 @@ def citations(body_md: str, checked: dict | None = None) -> list[dict]:
                             "openai": "utm_source=openai" in url, "paragraph": i,
                             "sentence": _sentence(par, m.start(), m.end()),
                             "maybe_redundant": n in seen})
-                info = (checked or {}).get(n)
-                if info:   # what the page answered when the text was checked; the citation itself stays as it is
-                    out[-1]["check"] = {"kind": info["kind"], "code": info["code"], "note": CITE_CHECK.get(info["kind"], info["kind"]),
-                                        "warning": info["kind"] in ("gone", "unsafe", "blocked", "temporary")}
+                # what the page answered when the text was checked; never opened = "nije provereno", never "ok"
+                info = (checked or {}).get(n) or {"kind": "not_checked", "code": ""}
+                out[-1]["check"] = {"kind": info["kind"], "code": info["code"], "note": CITE_CHECK.get(info["kind"], info["kind"]),
+                                    "warning": info["kind"] in ("gone", "unsafe", "blocked", "temporary")}
             seen.append(n)
     return out
 
@@ -424,3 +444,58 @@ def summary(prods: list[dict], cites: list[dict]) -> dict:
     return {"by_status": counts, "warnings": warn, "citations": len(cites),
             "maybe_redundant": sum(1 for c in cites if c["maybe_redundant"]),
             "citation_warnings": sum(1 for c in cites if (c.get("check") or {}).get("warning"))}
+
+
+# ------------------------------------------------------------------ links that must not reach the portal unnoticed
+SECRET_KEYS = {"token", "access_token", "id_token", "auth", "authorization", "sig", "signature", "apikey", "api_key", "key",
+               "password", "passwd", "pass", "pwd", "secret", "session", "sid", "jwt", "hmac", "x-amz-signature",
+               "x-amz-credential", "x-goog-signature", "x-goog-credential"}
+LOCAL_SUFFIX = (".local", ".internal", ".lan", ".localhost", ".intranet", ".corp", ".home.arpa")
+
+
+def unsafe_links(*texts: str, checked: dict | None = None) -> list[dict]:
+    """Visible links that must not go to the public portal without the owner's explicit decision (owner 2026-12-19):
+    a user name or password in the address, a secret parameter (token, signature, key, session), a private, local or
+    loopback address, or an address Studio refused as unsafe when it checked the text (checked: norm -> {"kind"}).
+    Nothing is removed: the list is shown to the owner and approval asks for her confirmation."""
+    out, seen = [], set()
+    for text in texts:
+        for m in LINK.finditer(text or ""):
+            url = m.group(2)
+            n = norm(url)
+            if n in seen:
+                continue
+            reasons = []
+            try:
+                u = urlsplit(url)
+                host = (u.hostname or "").lower()
+                if u.username or u.password:
+                    reasons.append("korisničko ime ili lozinka u adresi")
+            except ValueError:
+                u, host = None, ""
+                reasons.append("neispravna adresa")
+            if u is not None:
+                if any(k.lower() in SECRET_KEYS for k, _ in parse_qsl(u.query, keep_blank_values=True)):
+                    reasons.append("poverljiv parametar u adresi (token, potpis, ključ ili sesija)")
+                try:
+                    ip = ipaddress.ip_address(host.strip("[]"))
+                    if not ip.is_global:
+                        reasons.append("privatna ili lokalna IP adresa")
+                except ValueError:
+                    if host == "localhost" or host.endswith(LOCAL_SUFFIX) or "." not in host:
+                        reasons.append("lokalna adresa, nije javni sajt")
+            if ((checked or {}).get(n) or {}).get("kind") == "unsafe":
+                reasons.append("Studio je adresu odbio kao nebezbednu pri proveri")
+            if reasons:
+                seen.add(n)
+                out.append({"text": m.group(1)[:80], "url": mask(url), "reasons": reasons})
+    return out
+
+
+def checked_from_extra(extra: dict) -> dict:
+    """What the last check said about each address, rebuilt from a version's extra (citations and product links)."""
+    out: dict = {}
+    for c in (extra or {}).get("citations") or []:
+        if isinstance(c, dict) and c.get("check"):
+            out[norm(c.get("url") or "")] = c["check"]
+    return out

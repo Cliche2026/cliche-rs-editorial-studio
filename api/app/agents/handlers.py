@@ -558,6 +558,7 @@ def link_review(prods: list, qc_items: list, reviewed_at: str = "") -> list[dict
     def row(label: str, rec: dict | None, studio: str, it: dict | None) -> dict:
         dusan = it.get("status") if it and it.get("status") in products.LINK_STATUSES else ""
         return {"product": label, "role": (rec or {}).get("role", ""), "url": (rec or {}).get("url", ""), "studio": studio,
+                "title": str((rec or {}).get("title") or "")[:160],
                 "dusan": dusan, "dusan_note": str((it or {}).get("note") or "")[:300], "reviewed_at": reviewed_at,
                 "shown": products.lower(studio, dusan) if dusan else studio}
 
@@ -589,19 +590,47 @@ def link_review(prods: list, qc_items: list, reviewed_at: str = "") -> list[dict
     return rows
 
 
+# The only words a purely technical link problem needs (folded: no accents). Owner 2026-12-19, second review: a "link"
+# issue becomes a warning instead of a paid revision ONLY when every word of it is one of these, a word of the product's
+# name, of the page title Studio read, or of the link's address. Any other word ("izaziva osip", "kaže da leči") means
+# Studio cannot be sure it is only a technical link problem, and Dušan's recommendation stays.
+TECH_WORDS = set("""
+link linka linku linkom linkovi linkova linkove url urla adresa adresu adrese adresi stranica stranicu stranice stranici
+strana stranu vodi vode vodio odvodi na ka za je su se ne nije nisu i ili a da u o sa s od do iz po pre posle kod uz
+ovaj ova ovo ovu ovog ovom taj ta to tu tog tom koji koja koje koju kojoj kao bez samo umesto vec jos tek
+drugu drugi druga drugo drugom drugog drugoj drugacij drugaciju drugaciji drugacija drugacije pogresan pogresnu pogresna
+pogresno pogresnog pogresnom pogresne proizvod proizvoda proizvodu proizvodom proizvode varijanta varijantu varijante
+varijanti nijansa nijansu nijanse nijansi velicina velicinu zapremina zapreminu pakovanje verzija verziju verzije model
+modela modelu prodavnica prodavnicu prodavnice prodavnici zvanicna zvanicnu zvanicni zvanicnoj zvanican brend brenda
+naslovnu naslovna naslovnoj pocetnu pocetna kategoriju kategorija kategoriji preusmerava preusmeren preusmerena
+preusmerenje otvara otvori otvoriti otvaraju radi rade postoji postoje nedostupan nedostupna nedostupno nedostupnu
+nepotvrdjena nepotvrdjen nepotvrdjeno potvrdjena potvrdjen potvrdjeno potvrditi potvrdi potvrdjuje proveren provereno
+proveriti proveri proverava proverena zameni zameniti zamenite zamenu ukloni ukloniti uklonite dodaj dodati dodajte
+staviti stavi ispravan ispravnu ispravna ispravno tacan tacnu tacna tacno odgovarajuci odgovarajucu direktan direktnu
+direktno greska greske gresku http https www html prikazuje prikazana pokazuje navodi naveden navedena navedenu
+srbiju srbija srbiji globalnu globalna regionalnu regionalna mora treba trebalo moze bi bio bila nadjen nadjena pronadjen
+pronadjena nema ima imaju error not found ok status ga njega njim njemu stranicom zvanicnom prodavnicom adresom
+naslovnom kategorijom varijantom nijansom isti ista isto istu istom iste neki neka neku nekom novi nova novu novom
+ispravnim ispravnom tacnim tacnom direktnim direktnom linkom vise manje sada sad
+""".split())
+
+
 def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]:
-    """("link_only", []) when EVERY medium/high issue is a product link problem; ("keep", reasons) otherwise.
-    A link problem must: be typed "link", name a product whose link Studio checked and that is not confirmed, speak of
-    the link (address, page, 404, variant...), and say nothing about a claim in the text (health, price, availability,
-    authorised shop, composition, quotes...). Anything else, or any doubt, keeps Dušan's recommendation (owner
-    2026-12-19); the reasons are shown to the owner."""
+    """("link_only", []) when EVERY medium/high issue is surely a technical product link problem; ("keep", reasons)
+    otherwise. Conservative (owner 2026-12-19): a "link" issue counts only if it names a product whose link Studio did
+    not confirm (or its address), speaks of the link, names no claim (CLAIM_WORDS), AND uses no word outside TECH_WORDS,
+    the product's name, the page title Studio read and the link's address. Anything else keeps Dušan's recommendation,
+    with the reason shown to the owner. A keyword list alone could miss a claim written in other words."""
     serious = [i for i in issues if isinstance(i, dict) and i.get("severity") in ("medium", "high")]
     if not serious:
         return "keep", []
-    bad = {product_match.fold(r["product"]) for r in rows if r.get("role") and r.get("shown") != "potvrdjen"}
-    bad |= {product_match.fold(r["product"]) for r in rows if not r.get("role") and r.get("shown") == "bez_linka"}
-    bad = {n for n in bad if len(n) >= 3}
-    hosts = {(r.get("url") or "").split("/")[2].removeprefix("www.") for r in rows if (r.get("url") or "").count("/") >= 2}
+    open_rows = [r for r in rows if (r.get("role") and r.get("shown") != "potvrdjen")
+                 or (not r.get("role") and r.get("shown") == "bez_linka" and not r.get("unmatched"))]
+    bad = {n for n in (product_match.fold(r["product"]) for r in open_rows) if len(n) >= 3}
+    hosts = {(r.get("url") or "").split("/")[2].removeprefix("www.") for r in open_rows if (r.get("url") or "").count("/") >= 2}
+    known = set(TECH_WORDS)
+    for r in open_rows:
+        known |= set(product_match.fold(f"{r['product']} {r.get('title') or ''} {r.get('url') or ''}").split())
     doubts: list[str] = []
     for i in serious:
         raw = " ".join(str(i.get(k) or "") for k in ("location", "problem", "suggestion"))
@@ -609,12 +638,16 @@ def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]
         if product_match.fold(str(i.get("type") or "")) not in LINK_ISSUE_TYPES:
             return "keep", []          # an ordinary serious problem: the existing control decides, as before
         claim = [w.strip() for w in CLAIM_WORDS if re.search(r"(?<![a-z0-9])" + re.escape(w), about)] + (["%"] if "%" in raw else [])
+        words = set(product_match.fold(re.sub(r"https?://\S+", " ", raw)).split())
+        other = sorted(w for w in words if w not in known and not w.isdigit() and len(w) > 1)
         if claim:
             doubts.append(f"„{raw[:120]}“ je označeno kao link, ali pominje tvrdnju u tekstu ({', '.join(claim[:3])})")
         elif not (any(n in about for n in bad) or any(h and h in raw.lower() for h in hosts)):
             doubts.append(f"„{raw[:120]}“ je označeno kao link, ali ne imenuje proizvod čiji link nije potvrđen")
         elif not any(re.search(r"(?<![a-z0-9])" + re.escape(w), about) for w in LINK_WORDS):
             doubts.append(f"„{raw[:120]}“ je označeno kao link, ali ne opisuje problem linka")
+        elif other:
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali sadrži opis koji nije samo tehnički ({', '.join(other[:4])})")
     return ("keep", doubts) if doubts else ("link_only", [])
 
 

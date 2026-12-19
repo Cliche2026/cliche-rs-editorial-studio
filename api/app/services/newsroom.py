@@ -540,6 +540,11 @@ def presentation(meeting_id: str) -> dict:
                     if meta.get(k)]
         if (links := link_warning(a["id"], meta)):
             warnings.append({"kind": "product_links", "text": links})
+        from . import publishing as pub   # local: publishing is imported here lazily elsewhere too
+        if (risky := pub.unsafe_links_of(db.one("""select subtitle, intro, body_md, extra from article_versions
+                                                  where id = (select current_version_id from articles where id = %s)""", [a["id"]]))):
+            warnings.append({"kind": "unsafe_links", "text": "Linkovi koje treba proveriti pre objave: " + "; ".join(
+                f"„{u['text']}“ ({', '.join(u['reasons'])})" for u in risky[:3]) + ". Odobrenje traži tvoju potvrdu."})
         articles.append({"id": str(a["id"]), "state": a["state"], "is_test": a["is_test"], "category": a["category"],
                          "warnings": warnings,
                          "version": v, "topic": t, "qc": q, "web_assets": web, "social": social,

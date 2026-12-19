@@ -94,6 +94,7 @@ export function Citations({ art, v }: { art: any; v: any }) {
   if (!citations.length) return <>—</>;
   return <ul className="space-y-2">{citations.map((c: any, i: number) => <li key={i}>
     <span className="badge mr-1">pasus {c.paragraph}</span><a href={c.url} target="_blank" rel="noreferrer noopener" className="underline">{c.domain}</a>
+    {c.check && !c.check.warning && !["ok", "too_large"].includes(c.check.kind) && <span className="badge ml-1">{c.check.note}</span>}
     {c.check?.warning && <span className="badge badge-err ml-1" title="Citat ostaje u tekstu; odluka je tvoja.">{c.check.note}{c.check.code ? ` (${c.check.code})` : ""}</span>}
     {c.maybe_redundant && <span className="badge badge-gold ml-1" title="Ista stranica je već linkovana u ovom pasusu. Samo predlog: tekst se ne menja sam.">moguće suvišan</span>}
     <div className="text-xs text-[var(--color-muted)]">„{c.sentence}“</div></li>)}

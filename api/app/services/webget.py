@@ -11,6 +11,7 @@ checked (pinned, as for RSS), every redirect is checked again, and the body has 
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -47,7 +48,8 @@ class Page:
     url: str          # final URL after redirects
 
 
-def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats: dict) -> tuple[int, str, str, bytes]:
+def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats: dict,
+               deadline: float | None = None) -> tuple[int, str, str, bytes]:
     """(status, content-type, location, body). The host is pinned to ip with CURLOPT_RESOLVE (TLS still checks the name)."""
     u = urlsplit(url)
     port = u.port or (443 if u.scheme == "https" else 80)
@@ -66,6 +68,8 @@ def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats
                 stats["bytes"] = stats.get("bytes", 0) + len(chunk)   # counted as read, also when the transfer fails later
                 if len(buf) > limit:
                     raise TooLarge("datoteka je prevelika")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("isteklo vreme za čitanje")   # a page sent byte by byte: stopped at the caller's deadline
             return r.status_code, r.headers.get("content-type", ""), loc, bytes(buf)
         finally:
             r.close()
@@ -73,7 +77,8 @@ def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats
         s.close()
 
 
-def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats: dict) -> tuple[int, str, str, bytes]:
+def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats: dict,
+                deadline: float | None = None) -> tuple[int, str, str, bytes]:
     target, host_header, ext = _pinned(url, ip)
     with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as c:
         with c.stream("GET", target, extensions=ext, headers={"User-Agent": FALLBACK_UA, "Accept": accept,
@@ -87,15 +92,18 @@ def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float, stat
                 stats["bytes"] = stats.get("bytes", 0) + len(chunk)
                 if len(buf) > limit:
                     raise TooLarge("datoteka je prevelika")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("isteklo vreme za čitanje")   # a page sent byte by byte: stopped at the caller's deadline
             return r.status_code, r.headers.get("content-type", ""), loc, bytes(buf)
 
 
 def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_redirects: int = 6,
-        check_redirect=None, stats: dict | None = None) -> Page:
+        check_redirect=None, stats: dict | None = None, deadline: float | None = None) -> Page:
     """GET a public URL like a browser. Redirects are followed by hand (each target checked; check_redirect(url) may
     refuse one with a reason, raising Refused). A status >= 400 is returned with an empty body, not raised;
     UnsafeUrl / TooLarge / connection errors are raised. stats["bytes"] counts every byte read, failed attempts
-    included; stats["hops"] the redirects followed."""
+    included; stats["hops"] the redirects followed. deadline (time.monotonic()), when given, also stops a page that
+    keeps sending slowly (read timeouts alone never end it); without it nothing changes for other callers."""
     timeout = timeout or get_settings().http_timeout / 2
     stats = stats if stats is not None else {}
     for hop in range(max_redirects + 1):
@@ -106,13 +114,15 @@ def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_
         body = b""
         if curl_requests is not None:
             try:
-                status, ctype, loc, body = _curl_once(url, ip, accept, limit, timeout, stats)
+                status, ctype, loc, body = _curl_once(url, ip, accept, limit, timeout, stats, deadline)
             except TooLarge:
                 raise
             except Exception:  # noqa: BLE001 - curl could not connect: one more try with httpx below
                 status = None
         if status is None:
-            status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout, stats)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("isteklo vreme za proveru")   # no second client after the caller's deadline
+            status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout, stats, deadline)
         if 300 <= status < 400 and loc:
             url = urljoin(url, loc)
             stats["hops"] = stats.get("hops", 0) + 1

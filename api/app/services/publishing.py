@@ -11,7 +11,7 @@ from ..adapters import notify
 from ..adapters import tiktok as tiktok_ad
 from ..adapters import wordpress as wp_ad
 from ..adapters.base import DefiniteFailure, EndpointNotAllowed, UnknownOutcome, is_live
-from . import checks
+from . import checks, products
 
 
 class ApprovalError(Exception):
@@ -41,7 +41,17 @@ def _mode(channel: str) -> str:
     return "live" if is_live(_integration(channel)) else "simulated"
 
 
-def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None) -> dict:
+def unsafe_links_of(version: dict | None) -> list[dict]:
+    """Visible links of a version that must not reach the portal unnoticed (credentials, secret parameters, private or
+    local addresses, addresses refused as unsafe when checked). Owner 2026-12-19: shown, never removed by Studio."""
+    if not version:
+        return []
+    return products.unsafe_links(version.get("subtitle") or "", version.get("intro") or "", version.get("body_md") or "",
+                                 checked=products.checked_from_extra(version.get("extra") or {}))
+
+
+def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None,
+                    confirm_unsafe_links: bool = False) -> dict:
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
@@ -49,13 +59,21 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
             raise NotFound("Tekst ne postoji.")
         if a["state"] != "awaiting_approval":
             raise ApprovalError(f"Tekst nije u stanju za odobrenje (trenutno: {a['state']}).")
+        v = c.execute("select subtitle, intro, body_md, extra from article_versions where id = %s",
+                      [a["current_version_id"]]).fetchone()
+        unsafe = unsafe_links_of(v)
+        if unsafe and not confirm_unsafe_links:
+            raise ApprovalError("Tekst ima vidljive linkove koje treba proveriti pre objave: "
+                                + "; ".join(f"„{u['text']}“ ({', '.join(u['reasons'])})" for u in unsafe[:3])
+                                + ". Ukloni ih kroz „Izmeni tekst“ ili potvrdi da tekst ide na portal sa njima.")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision,
                           comment, approver_id, scheduled_for) values ('article', %s, %s, 'website', %s, 'approved', %s, %s, %s)
                           returning *""", [article_id, a["current_version_id"], h, comment, user["id"], scheduled_for]).fetchone()
         c.execute("update articles set state = 'approved' where id = %s", [article_id])
         db.audit("user", str(user["id"]), "article.approved", "article", article_id,
-                 {"version_id": str(a["current_version_id"]), "hash": h}, c)
+                 {"version_id": str(a["current_version_id"]), "hash": h,
+                  **({"confirmed_unsafe_links": unsafe} if unsafe else {})}, c)
     out = {"approval_id": str(ap["id"]), "content_hash": h}
     if scheduled_for:
         out["job"] = schedule_article(article_id, user, scheduled_for)

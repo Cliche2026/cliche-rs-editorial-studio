@@ -5,6 +5,7 @@ pages come from a local server."""
 import http.server
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -191,6 +192,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         _Handler.hits.append(self.path)
         path = self.path.split("?")[0]
+        if path == "/kap":       # a page that sends one byte every half second (20 s in all)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "40")
+            self.end_headers()
+            try:
+                for _ in range(40):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    time.sleep(0.5)
+            except OSError:
+                pass
+            return
         status, body = (301, "/" + path[3:] + "-cilj") if path.startswith("/r/") else \
             PAGES.get(path, (200, "<html><head><title>Stranica</title></head></html>"))
         self.send_response(status)
@@ -295,7 +309,7 @@ def test_product_pages_read_up_to_768_kb_and_only_twelve(site, monkeypatch):
     assert out[1]["links"][0]["status"] == "potvrdjen"                               # 300 KB page read in full
     limits = []
     real = products.open_link
-    monkeypatch.setattr(products, "open_link", lambda url, limit=products.LINK_LIMIT, stats=None: (limits.append(limit), real(url, limit, stats))[1])
+    monkeypatch.setattr(products, "open_link", lambda url, limit=products.LINK_LIMIT, stats=None, **kw: (limits.append(limit), real(url, limit, stats, **kw))[1])
     prods = [{"brand": "B", "name": f"Proizvod {i}", "url": f"{brand}/x{i}"} for i in range(14)]
     _verify(" ".join(f"[P{i}]({brand}/x{i})" for i in range(14)) + f" [ostalo]({brand}/ostalo)", prods)
     assert limits.count(products.PRODUCT_PAGE_LIMIT) == 12 and limits.count(products.LINK_LIMIT) == 3
@@ -355,7 +369,7 @@ def _qc_article(body=BODY, extra=None):
     a = db.one("insert into articles(kind, title, category_id, state) values ('article', 'Serumi', %s, 'qc_review') returning id", [cat])
     extra = {"products": [{"brand": "Vichy", "name": "Minéral 89", "url": "https://www.vichy.rs/m89", "status": "pogresan_proizvod",
                            "links": [{"role": "glavni", "url": "https://www.vichy.rs/m89", "status": "pogresan_proizvod",
-                                      "note": "stranica je o drugom proizvodu"}]},
+                                      "note": "stranica je o drugom proizvodu", "title": "Vichy Minéral 89 Eyes krema za oči"}]},
                           {"brand": "La Roche-Posay", "name": "Hyalu B5", "status": "bez_linka", "unreported": True}],
              "citations": [{"domain": "vichy.rs", "url": "https://www.vichy.rs/x?utm_source=openai", "sentence": "s", "paragraph": 1,
                             "maybe_redundant": False}]} if extra is None else extra
@@ -586,3 +600,142 @@ def test_recheck_refreshes_meta_only_and_keeps_dusans_earlier_rating(site, monke
     assert after == before                                  # same version, same text, Dušan's rating untouched
     assert res["checked_at"] > before["pr"]["reviewed_at"] and res["citations"][0]["check"]["kind"] == "gone"
     assert db.val("select count(*) from audit_logs where action = 'article.link_check' and entity_id = %s", [aid]) == 1
+
+
+# ================================================================== owner's second review of 476cf96 (2026-12-19)
+def _rows2():
+    return [{"product": "Vichy Minéral 89", "role": "glavni", "url": "https://www.vichy.rs/m89", "studio": "pogresan_proizvod",
+             "dusan": "pogresan_proizvod", "shown": "pogresan_proizvod", "title": "Vichy Minéral 89 Eyes krema za oči"}]
+
+
+@pytest.mark.parametrize("text", [
+    "Link za Vichy Minéral 89 vodi na stranicu koja kaže da serum izaziva osip",
+    "Link za Vichy Minéral 89 vodi na stranicu, a tekst obećava vidljive rezultate za sedam dana",
+    "Link za Vichy Minéral 89 vodi na stranicu; serum nije pogodan za trudnice",
+    "Link za Vichy Minéral 89: proizvod je u tekstu opisan kao najbolji na svetu",
+])
+def test_claim_in_other_words_keeps_the_recommendation(text):
+    decision, doubts = h.link_issue_decision([{"severity": "medium", "type": "link", "location": "Vichy Minéral 89",
+                                               "problem": text}], _rows2())
+    assert decision == "keep" and "nije samo tehnički" in doubts[0] or "tvrdnju" in doubts[0]
+
+
+@pytest.mark.parametrize("text", [
+    "Link vodi na Minéral 89 Eyes.",
+    "Link za Vichy Minéral 89 je nedostupan (404), zameni ga zvaničnom stranicom.",
+    "Link za Vichy Minéral 89 vodi na drugu nijansu proizvoda.",
+    "Link https://www.vichy.rs/m89 preusmerava na naslovnu stranu.",
+])
+def test_purely_technical_link_problem_is_a_warning(text):
+    assert h.link_issue_decision([{"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": text}],
+                                 _rows2())[0] == "link_only"
+
+
+def test_osip_example_starts_the_revision(monkeypatch):
+    aid = _qc_article()
+    bad = {"severity": "medium", "type": "link", "location": "Vichy Minéral 89",
+           "problem": "Link za Vichy Minéral 89 vodi na stranicu koja kaže da serum izaziva osip"}
+    r, tasks, _ = _run_qc(monkeypatch, aid, {"recommendation": "revise", "issues": [bad], "product_review": REVIEW})
+    assert r["recommendation"] == "revise" and tasks == 1
+    assert "osip" in db.val("select meta->>'qc_link_note' from articles where id = %s", [aid])
+
+
+@pytest.mark.parametrize("path,kind,warn", [("/mineral-89-serum", "ok", False), ("/nema", "gone", True),
+                                            ("/zabranjeno", "blocked", True), ("/pada", "temporary", True)])
+def test_citation_that_is_a_source_is_really_checked(site, path, kind, warn):
+    brand, _ = site
+    url = f"{brand}{path}?utm_source=openai"
+    body = f"Serum je lagan ([vichy.test]({url})). Kraj."
+    report: dict = {}
+    out, _, _, notes = products.verify(body, [], keep={url}, found=set(), media=set(), report=report)
+    c = products.citations(out, report["links"])[0]
+    assert out == body and c["check"]["kind"] == kind and c["check"]["warning"] is warn
+    assert c["sentence"].startswith("Serum je lagan") and c["paragraph"] == 1
+    assert bool(notes) is warn
+
+
+def test_citation_never_opened_is_not_shown_as_checked(site):
+    body = "Serum ([vogue.com](https://www.vogue.com/a)) i ([cliche.rs](https://cliche.rs/x))."
+    report: dict = {}
+    out, _, _, _ = products.verify(body, [], keep=set(), found=set(), media={"vogue.com"}, report=report)
+    cites = products.citations(out, report["links"])
+    assert out == body and [c["check"]["kind"] for c in cites] == ["not_checked", "not_checked"]
+    assert all(c["check"]["note"] == "nije provereno" for c in cites)
+    assert products.citations(body)[0]["check"]["kind"] == "not_checked"
+
+
+def test_unsafe_visible_links_are_found_never_removed():
+    body = ("Prema ([izvor.rs](https://user:tajna@izvor.rs/a)) i ([cdn.rs](https://cdn.rs/f?token=abc&x=1)), "
+            "pa ([10.0.0.5](http://10.0.0.5/admin)), ([intranet](http://wiki.internal/p)) i [Dior](https://www.dior.com/x).")
+    found = products.unsafe_links(body)
+    assert [f["text"] for f in found] == ["izvor.rs", "cdn.rs", "10.0.0.5", "intranet"]
+    assert all("tajna" not in f["url"] and "abc" not in f["url"] for f in found)
+    checked = {products.norm("https://dns-privatno.rs/x"): {"kind": "unsafe"}}
+    assert products.unsafe_links("[dns-privatno.rs](https://dns-privatno.rs/x)", checked=checked)[0]["reasons"] == \
+        ["Studio je adresu odbio kao nebezbednu pri proveri"]
+
+
+def test_approval_waits_for_the_owner_on_unsafe_links(owner):
+    from app.services import publishing
+    aid = _qc_article(body=BODY + "\n\nPrema ([cdn.rs](https://cdn.rs/f?token=abc)).")
+    db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+    with pytest.raises(publishing.ApprovalError, match="potvrdi"):
+        publishing.approve_article(aid, owner)
+    assert db.val("select state::text from articles where id = %s", [aid]) == "awaiting_approval"
+    publishing.approve_article(aid, owner, confirm_unsafe_links=True)
+    assert db.val("select state::text from articles where id = %s", [aid]) == "approved"
+    body = db.val("select body_md from article_versions where article_id = %s", [aid])
+    assert "token=abc" in body                                                    # the text itself is never changed
+    det = db.val("select details from audit_logs where action = 'article.approved' and entity_id = %s", [aid])
+    assert det["confirmed_unsafe_links"][0]["text"] == "cdn.rs" and "abc" not in str(det)
+    clean = _qc_article()
+    db.exec("update articles set state = 'awaiting_approval' where id = %s", [clean])
+    publishing.approve_article(clean, owner)                                     # nothing to confirm: as before
+    assert db.val("select state::text from articles where id = %s", [clean]) == "approved"
+
+
+def test_unsafe_link_is_a_low_check_only():
+    v = {"body_md": "## H\n\n" + "reč " * 450 + " ([cdn.rs](https://cdn.rs/f?token=abc))", "sources": [{"url": "https://a.rs/1"}],
+         "headline": "x", "slug": "x-unik-2", "extra": {}}
+    c = next(x for x in checks.run(v, "article") if x["check"] == "unsafe_links")
+    assert not c["ok"] and c["severity"] == "low" and "abc" not in c["message"]
+
+
+# --- review 2026-12-19, round 2, point 4: one time budget for all link checks of a text (no limit raised)
+
+def test_time_budget_stops_new_addresses_and_keeps_citations(site, monkeypatch):
+    brand, _ = site
+    monkeypatch.setattr(products, "TIME_BUDGET_S", 0)
+    report: dict = {}
+    body = f"[Vichy Minéral 89 serum]({brand}/mineral-89-serum) ([vichy.test]({brand}/clanak))"
+    out, prods, _, _ = products.verify(body, [{**SERUM, "url": f"{brand}/mineral-89-serum"}], keep=set(),
+                                       found={f"{brand}/mineral-89-serum"}, media=set(), report=report)
+    assert not _Handler.hits and report["network"]["opened"] == 0 and report["network"]["out_of_time"] == 2
+    link = prods[0]["links"][0]
+    assert link["status"] == "nije_provereno" and "isteklo vreme" in link["note"]
+    assert "([vichy.test](" in out and f"[Vichy Minéral 89 serum]({brand}/mineral-89-serum)" in out   # found by search: kept
+    c = products.citations(out, report["links"])[0]
+    assert c["check"]["kind"] == "limit"
+
+
+def test_time_budget_stops_between_redirects(site):
+    brand, _ = site
+    r = products.open_link(f"{brand}/r/x", deadline=1.0)       # long past: the first answer is read, no redirect followed
+    assert r["kind"] == "limit" and r["alive"] is None and _Handler.hits == ["/r/x"]
+
+
+def test_network_report_has_elapsed_seconds(site):
+    brand, _ = site
+    report: dict = {}
+    products.verify(f"[a]({brand}/mineral-89-serum)", [], keep=set(), found=set(), media=set(), report=report)
+    assert report["network"]["seconds"] >= 0 and report["network"]["out_of_time"] == 0
+
+
+def test_slow_page_is_stopped_at_the_deadline_without_a_second_client(site):
+    brand, _ = site
+    t0 = time.monotonic()
+    r = products.open_link(f"{brand}/kap", deadline=time.monotonic() + 1.5)
+    took = time.monotonic() - t0
+    assert r["kind"] == "temporary" and r["alive"] is None and took < 5
+    if webget.curl_requests is not None:
+        assert _Handler.hits == ["/kap"]          # after the deadline httpx is not tried
