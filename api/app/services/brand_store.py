@@ -307,7 +307,13 @@ def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
     last = ""
     # read BEFORE the transaction (it uses its own connection): inside, the save holds exactly one pool connection
     # (fifth review, point 2: a save that needs a second connection while holding one can exhaust a small pool)
-    media = ps.media_hosts_for(v)
+    # sixth review: if even this read fails, NO transaction was started — "not saved" is then certain, and it is
+    # reported as a result (record() never raises into Nina's step or the photo test)
+    try:
+        media = ps.media_hosts_for(v)
+    except Exception as e:  # noqa: BLE001
+        return _settle(memory.run_id, f"biblioteka brendova nije dostupna ({type(e).__name__}: {bl.scrub(str(e))[:160]}); "
+                                      "upis nije ni započet")
     for _attempt in (1, 2):
         done = {"checks": 0, "pages": 0, "sources": 0}
         try:
@@ -315,7 +321,7 @@ def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
                 claimed = db.val("""insert into brand_library_runs(run_id, mode, article_id) values (%s, %s, %s)
                                     on conflict (run_id) do nothing returning true""",
                                  [memory.run_id, memory.mode, memory.article_id], c)
-                if not claimed:
+                if not claimed:   # already saved by another call: certain, whatever happens to the read below
                     return _already(memory.run_id, c)   # same connection: one pool connection per save, never two
                 _record(c, memory, searches, v, done, media=media)
                 db.exec("update brand_library_runs set checks = %s, pages = %s, sources = %s where run_id = %s",
@@ -335,8 +341,19 @@ def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
         except Exception as e:  # noqa: BLE001
             last = f"{type(e).__name__}: {bl.scrub(str(e))[:160]}"
             break
-    return {"checks": 0, "pages": 0, "sources": 0, "saved": False,
-            "error": f"biblioteka brendova nije sačuvala ovu pretragu ({last}); ništa iz nje nije upisano"}
+    return _settle(memory.run_id, f"biblioteka brendova nije sačuvala ovu pretragu ({last})")
+
+
+def _settle(run_id: str, why: str) -> dict:
+    """The honest answer after a failed attempt (sixth review): the run row exists only after a commit, so the database
+    decides — saved (by this or an earlier call), certainly not saved, or unknown when it can't be asked."""
+    known = _was_saved(run_id)
+    if known is True:
+        return _already(run_id)
+    if known is False:
+        return {"checks": 0, "pages": 0, "sources": 0, "saved": False, "error": f"{why}; ništa iz nje nije upisano"}
+    return {"checks": 0, "pages": 0, "sources": 0, "saved": None,
+            "error": f"{why}; ishod upisa nije poznat (baza trenutno ne odgovara), ponovni upis iste pretrage je bezbedan"}
 
 
 def _was_saved(run_id: str) -> bool | None:
@@ -348,7 +365,13 @@ def _was_saved(run_id: str) -> bool | None:
 
 
 def _already(run_id: str, conn=None) -> dict:
-    r = db.one("select checks, pages, sources from brand_library_runs where run_id = %s", [run_id], conn) or {}
+    """The search IS saved (its run row exists). Its counts are read if possible; if that read fails the answer is
+    still "saved", with unknown counts (None) — never "nothing written" (sixth review)."""
+    try:
+        r = db.one("select checks, pages, sources from brand_library_runs where run_id = %s", [run_id], conn) or {}
+    except Exception as e:  # noqa: BLE001
+        return {"checks": None, "pages": None, "sources": None, "saved": True, "already_saved": True,
+                "error": f"pretraga je sačuvana, ali broj zapisa trenutno nije moguće pročitati ({type(e).__name__})"}
     return {"checks": r.get("checks", 0), "pages": r.get("pages", 0), "sources": r.get("sources", 0),
             "saved": True, "already_saved": True}
 

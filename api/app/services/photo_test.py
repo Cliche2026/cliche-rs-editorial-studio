@@ -319,7 +319,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
                    "without": sum(1 for r in results if not r["candidates"]), "confirmed_in_test": 0,
                    "package_originals": package["originals"], "package_ai": package["ai"],
                    "package_empty": package["empty_product_slots"]}
-        report = {"article_id": str(article_id), "library": {"used": memory is not None, "test_rows": library_written.get("checks", 0),
+        report = {"article_id": str(article_id), "library": {"used": memory is not None, "test_rows": library_written.get("checks", 0),   # None = saved, count unknown
                                                              # third review, point 3: a rolled-back save says so (0 rows)
                                                              # fifth review: three states, never squashed to yes/no —
                                                              # "sacuvano", "nije_sacuvano" (certain), "nepoznato"

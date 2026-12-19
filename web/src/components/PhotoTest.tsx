@@ -147,7 +147,7 @@ export function PhotoTestReport({ r }: { r: any }) {
         {" · "}osnovnu pretragu dobili su {s.basic_search_all ? <b className="text-[var(--color-ok)]">svi proizvodi</b> : <b className="text-[var(--color-err)]">ne svi proizvodi</b>}
         {s.interrupted ? <> · prekinuto ograničenjem: <b className="text-[var(--color-err)]">{s.interrupted}</b></> : null}
         {r.stopped_by_limit ? <div className="text-[var(--color-err)]">{r.stopped_by_limit}</div> : null}</div>}
-      {r.library?.used && <p className="text-xs text-[var(--color-muted)]">{r.library.note} Probnih zapisa: {r.library.test_rows}.</p>}
+      {r.library?.used && <p className="text-xs text-[var(--color-muted)]">{r.library.note} Probnih zapisa: {r.library.test_rows ?? "nepoznato"}.</p>}
       {r.library?.used && <LibrarySave lib={r.library} />}
       <div>
         <div className="kicker mb-2">Probni nalaz</div>
