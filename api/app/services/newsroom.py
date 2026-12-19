@@ -583,5 +583,7 @@ def link_warning(article_id, meta: dict) -> str:
                     where a.id = %s""", [article_id]) or {}
     rc = meta.get("link_recheck") or {}
     s = rc.get("summary") if rc.get("version_id") == str(row.get("id")) else row.get("s")
-    n = int((s or {}).get("warnings") or 0)
-    return f"{n} {'proizvod ima' if n == 1 else 'proizvoda imaju'} link za proveru (pogledaj „Brendovi i proizvodi u tekstu“)." if n else ""
+    n, cw = int((s or {}).get("warnings") or 0), int((s or {}).get("citation_warnings") or 0)
+    parts = ([f"{n} {'proizvod ima' if n == 1 else 'proizvoda imaju'} link za proveru (pogledaj „Brendovi i proizvodi u tekstu“)"]
+             if n else []) + ([f"{cw} citat(a) ne prolazi proveru, a ostaje u tekstu (pogledaj „SEO i izvori“)"] if cw else [])
+    return "; ".join(parts) + "." if parts else ""

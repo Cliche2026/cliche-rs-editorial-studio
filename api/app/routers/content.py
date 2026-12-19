@@ -398,16 +398,18 @@ def link_check(aid: str, user: dict = Depends(require("edit_content"))):
     if not _link_check_busy.acquire(blocking=False):
         raise HTTPException(409, "Provera linkova je već u toku. Pokušaj ponovo za minut.")
     try:
-        _, checked, _, notes = products.verify(v["body_md"], live, keep=keep, found=found, media=images.media_hosts())
+        report: dict = {}
+        _, checked, _, notes = products.verify(v["body_md"], live, keep=keep, found=found, media=images.media_hosts(),
+                                               report=report)
     finally:
         _link_check_busy.release()
     by_key = {(p.get("brand"), p.get("name")): p for p in checked}
     out = []
     for p in prods:   # a link removed when the text was written is not in the text: its earlier status stays
         out.append(by_key.get((p.get("brand"), p.get("name")), p) if p.get("url") else p)
-    cites = products.citations(v["body_md"])
+    cites = products.citations(v["body_md"], report.get("links"))
     res = {"version_id": str(v["id"]), "checked_at": datetime.now(timezone.utc).isoformat(), "products": out,
-           "citations": cites, "summary": products.summary(out, cites),
+           "citations": cites, "summary": products.summary(out, cites), "network": report.get("network"),
            "notes": [n.replace("Uklonjen link", "Link ne prolazi proveru", 1) for n in notes]}
     db.exec("update articles set meta = meta || %s where id = %s", [Jsonb({"link_recheck": res}), aid])
     db.audit("user", str(user["id"]), "article.link_check", "article", aid, res["summary"])

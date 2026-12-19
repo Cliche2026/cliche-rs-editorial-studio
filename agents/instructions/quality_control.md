@@ -15,7 +15,7 @@ Proveri:
 9. Brendovi i proizvodi (pravilo vlasnika, 2026-12-15): tekst sadrži stvarne brendove i proizvode, uklopljene u priču, a ne prepričanu vest. Proveri da brendovi i proizvodi imaju tačan naziv; linkove proizvoda proveravaj po tački 11. Ton ostaje magazinski, bez reklamnih fraza, izmišljenih cena i popusta i bez tvrdnji o zdravstvenim efektima. Ako tekst deluje kao plaćena saradnja ili sponzorisan sadržaj, a to nije jasno označeno, prijavi to kao problem srednje ozbiljnosti da vlasnik odluči o oznaci. Generičan tekst bez ijednog konkretnog proizvoda ili brenda = problem srednje ozbiljnosti.
 11. Linkovi proizvoda (vlasnik, 2026-12-18). Dobijaš product_checks: za svaki proizvod iz teksta naziv, vrstu i varijantu koje je Milica navela, linkove (zvanični i, ako postoji, link prodavnice), da li su u tekstu, i šta je Studio našao na svakoj stranici (odgovor stranice, naslov, identifikatori, ocena proizvoda i varijante i status). Dobijaš i citations: izvore koje je pretraga ubacila u tekst, sa rečenicom i pasusom.
    - Ni otvaranje stranice ni poklapanje naslova sami po sebi nisu dokaz tačne varijante. Varijanta je potvrđena samo kada stranica imenuje istu varijantu (nijansa, zapremina, verzija) ili kada se GTIN/EAN poklapa. Pouzdan identifikator koji protivreči (drugi GTIN/EAN) pobeđuje poklapanje naziva. Nepotvrđeno nije isto što i pogrešno.
-   - Za svaki link u product_review upiši jedan status:
+   - Za svaki link posebno (zvanični i drugi link prodavnice) upiši u product_review jedan red: product, link (adresa baš tog linka, prepisana iz product_checks), status i note. Proizvod bez linka dobija jedan red bez adrese. Jedan status:
      potvrdjen = stranica imenuje isti proizvod i, ako je navedena, istu varijantu;
      nepotvrdjena_varijanta = proizvod je tačan, a varijanta se na stranici ne vidi ili se ne može potvrditi;
      pogresan_proizvod = stranica je drugi proizvod ili dokazano druga varijanta (druga nijansa, krema umesto seruma, XC40 umesto XC90, drugi GTIN);
@@ -23,7 +23,7 @@ Proveri:
      nije_provereno = sajt ne dozvoljava čitanje ili je greška privremena, pa nema dokaza ni za ni protiv;
      bez_linka = proizvod nema link.
      Nikad ne piši potvrdjen bez dokaza i uz status kratko navedi šta se poklapa ili ne poklapa.
-   - Problemi sa linkovima proizvoda idu samo u product_review, ne u issues, i ne utiču na preporuku pass, revise ili reject. Ako ipak upišeš problem sa linkom u issues, stavi mu type „link“.
+   - Problemi sa linkovima proizvoda idu samo u product_review, ne u issues, i ne utiču na preporuku pass, revise ili reject. Ako ipak upišeš problem sa linkom u issues, stavi mu type „link“, navedi proizvod i opiši šta nije u redu sa linkom; sve ostalo (zdravlje, cena, dostupnost, sastav, citati) nikad ne označavaj kao „link“.
    - Ako tekst prodavnicu naziva ovlašćenom, zvaničnom ili partnerom brenda, ili tvrdi dostupnost ili cenu, a podaci to ne potkrepljuju, to je netačna tvrdnja u tekstu: upiši je u issues kao problem srednje ozbiljnosti (type „tacnost“), ne kao problem linka.
    - Domen ili adresa u zagradi u vidljivom tekstu je niska napomena. Citate i izvore nikad ne predlaži za brisanje iz sources ni dokaza iz pretrage; o suvišnom citatu u tekstu odlučuje vlasnik.
 

@@ -327,16 +327,17 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     found = set((o.get("_web") or {}).get("sources") or [])
     found_n = {products.norm(u) for u in found}
     keep = {s.get("url") for s in external if isinstance(s, dict) and s.get("url")} | {x["url"] for x in links}
+    report: dict = {}
     if res.simulated:   # test mode never opens outside pages
         body, prods, kept, link_notes = o["body_md"], products.offline(o.get("products") or []), [], []
     else:
         body, prods, kept, link_notes = products.verify(o["body_md"], o.get("products") or [], keep=keep, found=found,
-                                                        media=images.media_hosts())
-    # owner 2026-12-18: the search's citations stay in the text; their source and context are kept beside it
-    cites = products.citations(body)
+                                                        media=images.media_hosts(), report=report)
+    # owner 2026-12-18/19: the search's citations stay in the text; their source, context and check are kept beside it
+    cites = products.citations(body, report.get("links"))
     extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
              "web_searches": (o.get("_web") or {}).get("searches", 0), "citations": cites,
-             "link_summary": products.summary(prods, cites)}
+             "link_summary": products.summary(prods, cites), "link_network": report.get("network")}
     with db.tx() as c:
         if not article:
             article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
@@ -526,44 +527,99 @@ def produce_horoscope(period: str, day: date, *, task_id: str | None = None, tri
 
 # ======================================================================== 05 QC
 LINK_ISSUE_TYPES = {"link", "linkovi", "link proizvoda", "linkovi proizvoda", "product_link", "product link"}
+# words of a link problem: the page, its address, what it answers, which product or variant it shows
+LINK_WORDS = ("link", "url", "adres", "stranic", "404", "410", "403", "429", "preusmer", "ne otvara", "ne radi",
+              "nedostup", "varijant", "nijans", "prodavnic", "naslovn", "kategorij", "vodi na", "otvara")
+# words that make a "link" issue look like a factual, health, price or legal claim in the TEXT (owner 2026-12-19:
+# in doubt the recommendation stays as Dušan gave it; it is never softened quietly)
+CLAIM_WORDS = ("zdrav", "leci", "lecenj", "lek ", "lekov", "terap", "bolest", "ekcem", "akn", "dermat", "klinick",
+               "istrazivanj", "studij", "netacn", "tvrdnj", "tvrdi", "cena", "cene", "cenu", "popust", "akcij", "dostupn",
+               "ovlasc", "distribut", "partner", "sastav", "sadrz", "procen", "citat", "izjav", "garant", "kleveta",
+               "sponzor", "placen", "health", "cure", "claim", "price", "discount")
 
 
-def link_review(prods: list, qc_items: list) -> list[dict]:
-    """One row per product: Studio's status, Dušan's status and note, and the status shown, always the lower of the two
-    (owner 2026-12-18: Dušan's "potvrdjen" never hides what Studio could not confirm, and the other way round)."""
-    by_name: dict[str, dict] = {}
-    for it in qc_items:
-        if isinstance(it, dict) and it.get("product"):
-            by_name.setdefault(product_match.fold(it["product"]), it)
-    out = []
+def _row_key(it: dict) -> str:
+    return products.norm(products.mask(str(it.get("link") or ""))) if it.get("link") else ""
+
+
+def link_review(prods: list, qc_items: list, reviewed_at: str = "") -> list[dict]:
+    """One row per LINK (official page, shop) and one per product without a link: Studio's status, Dušan's status and
+    note, and the status shown, always the lower of the two (owner 2026-12-18/19). Dušan's rating is tied to a link by
+    its address; a rating without an address is used only when the product has exactly one link and one rating.
+    A rating that fits no link is kept as its own row and never shows better than "nije_provereno"."""
+    items = [it for it in qc_items if isinstance(it, dict) and it.get("product")]
+    used: set[int] = set()
+    rows: list[dict] = []
+
+    def named(it: dict, keys: set[str]) -> bool:
+        k = product_match.fold(it["product"])
+        return bool(k) and (k in keys or any(x and (x in k or k in x) for x in keys))
+
+    def row(label: str, rec: dict | None, studio: str, it: dict | None) -> dict:
+        dusan = it.get("status") if it and it.get("status") in products.LINK_STATUSES else ""
+        return {"product": label, "role": (rec or {}).get("role", ""), "url": (rec or {}).get("url", ""), "studio": studio,
+                "dusan": dusan, "dusan_note": str((it or {}).get("note") or "")[:300], "reviewed_at": reviewed_at,
+                "shown": products.lower(studio, dusan) if dusan else studio}
+
     for p in prods:
         if not isinstance(p, dict):
             continue
         label = f"{p.get('brand') or ''} {p.get('name') or ''}".strip()
         keys = {product_match.fold(label), product_match.fold(p.get("name") or "")}
-        qc = next((it for k, it in by_name.items() if k and (k in keys or any(x and (x in k or k in x) for x in keys))), None)
-        studio = p.get("status") or "bez_linka"
-        dusan = (qc or {}).get("status") if (qc or {}).get("status") in products.LINK_STATUSES else ""
-        out.append({"product": label, "studio": studio, "dusan": dusan, "dusan_note": str((qc or {}).get("note") or "")[:300],
-                    "shown": products.lower(studio, dusan) if dusan else studio})
-    return out
+        mine = [i for i, it in enumerate(items) if i not in used and named(it, keys)]
+        recs = [r for r in p.get("links") or [] if isinstance(r, dict)]
+        if not recs:
+            i = mine[0] if mine else None
+            if i is not None:
+                used.add(i)
+            rows.append(row(label, None, p.get("status") or "bez_linka", items[i] if i is not None else None))
+            continue
+        for rec in recs:
+            key = products.norm(rec.get("url") or "")
+            i = next((i for i in mine if i not in used and _row_key(items[i]) == key), None)
+            if i is None and len(recs) == 1:
+                i = next((i for i in mine if i not in used and not items[i].get("link")), None)
+            if i is not None:
+                used.add(i)
+            rows.append(row(label, rec, rec.get("status") or "nije_provereno", items[i] if i is not None else None))
+    for i, it in enumerate(items):
+        if i not in used and it.get("status") in products.LINK_STATUSES:
+            rows.append({**row(str(it["product"])[:120], {"url": products.mask(str(it.get("link") or ""))}, "", it),
+                         "unmatched": True, "shown": products.lower("nije_provereno", it["status"])})
+    return rows
+
+
+def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]:
+    """("link_only", []) when EVERY medium/high issue is a product link problem; ("keep", reasons) otherwise.
+    A link problem must: be typed "link", name a product whose link Studio checked and that is not confirmed, speak of
+    the link (address, page, 404, variant...), and say nothing about a claim in the text (health, price, availability,
+    authorised shop, composition, quotes...). Anything else, or any doubt, keeps Dušan's recommendation (owner
+    2026-12-19); the reasons are shown to the owner."""
+    serious = [i for i in issues if isinstance(i, dict) and i.get("severity") in ("medium", "high")]
+    if not serious:
+        return "keep", []
+    bad = {product_match.fold(r["product"]) for r in rows if r.get("role") and r.get("shown") != "potvrdjen"}
+    bad |= {product_match.fold(r["product"]) for r in rows if not r.get("role") and r.get("shown") == "bez_linka"}
+    bad = {n for n in bad if len(n) >= 3}
+    hosts = {(r.get("url") or "").split("/")[2].removeprefix("www.") for r in rows if (r.get("url") or "").count("/") >= 2}
+    doubts: list[str] = []
+    for i in serious:
+        raw = " ".join(str(i.get(k) or "") for k in ("location", "problem", "suggestion"))
+        about = " " + product_match.fold(raw) + " "
+        if product_match.fold(str(i.get("type") or "")) not in LINK_ISSUE_TYPES:
+            return "keep", []          # an ordinary serious problem: the existing control decides, as before
+        claim = [w.strip() for w in CLAIM_WORDS if re.search(r"(?<![a-z0-9])" + re.escape(w), about)] + (["%"] if "%" in raw else [])
+        if claim:
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali pominje tvrdnju u tekstu ({', '.join(claim[:3])})")
+        elif not (any(n in about for n in bad) or any(h and h in raw.lower() for h in hosts)):
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali ne imenuje proizvod čiji link nije potvrđen")
+        elif not any(re.search(r"(?<![a-z0-9])" + re.escape(w), about) for w in LINK_WORDS):
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali ne opisuje problem linka")
+    return ("keep", doubts) if doubts else ("link_only", [])
 
 
 def only_link_issues(issues: list, review_items: list) -> bool:
-    """True when EVERY medium/high issue is a product link problem: type "link" AND about a product Studio checked.
-    A factual mistake written under a "link" label (no product named) is not hidden: it still counts as serious."""
-    serious = [i for i in issues if isinstance(i, dict) and i.get("severity") in ("medium", "high")]
-    if not serious:
-        return False
-    names = [n for n in (product_match.fold(r["product"]) for r in review_items) if len(n) >= 3]
-
-    def is_link(i: dict) -> bool:
-        if product_match.fold(str(i.get("type") or "")) not in LINK_ISSUE_TYPES:
-            return False
-        about = product_match.fold(" ".join(str(i.get(k) or "") for k in ("location", "problem", "suggestion")))
-        return any(n in about for n in names)
-    return all(is_link(i) for i in serious)
-
+    return link_issue_decision(issues, review_items)[0] == "link_only"
 
 def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, deterministic_only: bool = False,
            execution_id: str | None = None) -> dict:
@@ -617,14 +673,20 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         rec = "revise"
     link_meta = {}
     if a["kind"] == "article":
-        review_items = link_review((v["extra"] or {}).get("products") or [], o.get("product_review") or [])
-        link_meta["product_review"] = {"version_id": str(v["id"]), "items": review_items}
+        now = datetime.now(timezone.utc).isoformat()
+        review_items = link_review((v["extra"] or {}).get("products") or [], o.get("product_review") or [], now)
+        link_meta["product_review"] = {"version_id": str(v["id"]), "reviewed_at": now, "items": review_items}
         # owner 2026-12-19: a problem with a product link alone never starts a paid revision; any other medium or high
-        # problem (facts, health claims, invented quotes, legal, unlabelled paid content, language) still does
-        if rec == "revise" and not checks.blocking(det) and only_link_issues(o.get("issues") or [], review_items):
-            rec = "pass"
-            link_meta["qc_link_note"] = ("Kontrola kvaliteta je tražila doradu samo zbog linkova proizvoda; dorada nije "
-                                         "pokrenuta (pravilo vlasnika). Pogledaj „Brendovi i proizvodi u tekstu“.")
+        # problem (facts, health claims, invented quotes, legal, unlabelled paid content, language) still does, and in
+        # doubt Dušan's recommendation stays as he gave it, with the reason shown to the owner
+        if rec == "revise" and not checks.blocking(det):
+            decision, doubts = link_issue_decision(o.get("issues") or [], review_items)
+            if decision == "link_only":
+                rec = "pass"
+                link_meta["qc_link_note"] = ("Kontrola kvaliteta je tražila doradu samo zbog linkova proizvoda; dorada nije "
+                                             "pokrenuta (pravilo vlasnika). Pogledaj „Brendovi i proizvodi u tekstu“.")
+            elif doubts:
+                link_meta["qc_link_note"] = ("Preporuka kontrole je zadržana: " + "; ".join(doubts[:3]) + ".")
     max_rev = int(db.setting("qc_max_revisions", 2))
     with db.tx() as c:
         c.execute("""insert into quality_reviews(article_version_id, run_id, scores, issues, deterministic_checks, risk_level,
