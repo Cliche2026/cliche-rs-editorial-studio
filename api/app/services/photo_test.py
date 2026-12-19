@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from PIL import Image
 
 from .. import db
-from . import images, page_images, photo_checks, product_match, product_sources, storage
+from . import brand_library, brand_store, images, page_images, photo_checks, product_match, product_sources, storage
 
 MAX_PRODUCTS = 8
 PER_PRODUCT = 5          # photos taken from one product page, as in production (product_candidates limit)
@@ -119,12 +119,13 @@ def _measure_and_preview(data: bytes) -> tuple[int, int, str]:
 
 
 def _scrub(x):
-    """Every address in the report with its secret query parameters masked (photo_checks.safe_url)."""
+    """The report as it may be stored and shown: every address (values AND keys) with its secret parts masked — query
+    parameters, path tokens, user/password — and bare tokens in messages (PR 35, third review, point 5)."""
     if isinstance(x, dict):
-        return {k: _scrub(v) for k, v in x.items() if k != "preview"} | ({"preview": x["preview"]} if "preview" in x else {})
-    if isinstance(x, list):
+        return {(_scrub(k) if isinstance(k, str) else k): (v if k == "preview" else _scrub(v)) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
         return [_scrub(v) for v in x]
-    if isinstance(x, str) and "://" in x and not x.startswith("data:"):
+    if isinstance(x, str) and not x.startswith("data:"):
         return photo_checks.scrub_text(x)
     return x
 
@@ -173,6 +174,8 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                       "cache_hits": use["cache_hits"], "avoided": use["avoided"], "basic_search": use["basic_search"],
                       "status": use["status"], "status_code": use["status_code"], "rounds": [{k: r[k] for k in ("label", "requests", "cache_hits", "new_usable", "stop")}
                                                           for r in use["rounds"]]}
+    if use.get("library"):
+        out["library"] = _library_view(use["library"], attempts)
     out["limited"] = [_limited(r) for r in bad if r.get("limited")][:MAX_LIMITED]
     plain = [r for r in bad if not r.get("limited")]
     out["rejected"] = [{k: r.get(k) for k in ("image_url", "page_url", "reason", "stage", "match", "found_via", "image_host",
@@ -218,6 +221,19 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
         else:
             out["reason"] = f"na otvorenim stranicama nema fotografije od najmanje {images.MIN_WIDTH} px"
     return out
+
+
+def _library_view(lib: dict, attempts: list[dict]) -> dict:
+    """PR 35 (owner, point 10): where each tried page came from and why in this order."""
+    order = lib.get("order") or []
+    return {"order": order,
+            "from_library": sum(1 for o in order if o.get("library_source") or o.get("origin_key") == "biblioteka_uspesna"),
+            "from_milica": sum(1 for o in order if o.get("origin_key") == "milicina_pretraga"),
+            "previously_successful": sum(1 for o in order if o.get("origin_key") == "biblioteka_uspesna"),
+            "paused": [o for o in order if o.get("skipped")] + [
+                {"url": a.get("url"), "role": a.get("role"), "skipped": a.get("result")} for a in attempts
+                if a.get("library_skip") and str(a.get("result", "")).startswith("nije otvarano")],
+            "deferred": lib.get("deferred") or [], "alternates": lib.get("alternates") or []}
 
 
 # ------------------------------------------------------------------ the package as it is now
@@ -273,8 +289,14 @@ def run(article_id: str, user: dict | None = None) -> dict:
         # PR 34: every product gets its basic search first, then the ones without a good candidate, then more photos;
         # products in parallel (WORKERS), shared pages read once
         fields = [product_match.product_fields(p) for p in products]
+        # PR 35: the test reads the brand library like production, but writes only its own rows (mode "test"): it never
+        # pauses a source, never changes a counter and never changes what production decides
+        # review 18.12., point 7: never without the owner's rejections (load() falls back to them, else the test stops)
+        memory = brand_store.load(v, "test")
         searches = product_sources.search_many(fields, v, media, budget, _prepare, workers=WORKERS,
-                                               on_page_for=lambda i: _rights_hook(rights[i]), keep_limited_preview=True)
+                                               on_page_for=lambda i: _rights_hook(rights[i]), keep_limited_preview=True,
+                                               memory=memory)
+        library_written = brand_store.record(memory, searches, v) if memory is not None else {}
         results = []
         for i, p in enumerate(products):
             label = f"{p.get('brand', '')} {p.get('name', '')}".strip()
@@ -297,7 +319,17 @@ def run(article_id: str, user: dict | None = None) -> dict:
                    "without": sum(1 for r in results if not r["candidates"]), "confirmed_in_test": 0,
                    "package_originals": package["originals"], "package_ai": package["ai"],
                    "package_empty": package["empty_product_slots"]}
-        report = {"article_id": str(article_id), "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests,
+        report = {"article_id": str(article_id), "library": {"used": memory is not None, "test_rows": library_written.get("checks", 0),   # None = saved, count unknown
+                                                             # third review, point 3: a rolled-back save says so (0 rows)
+                                                             # fifth review: three states, never squashed to yes/no —
+                                                             # "sacuvano", "nije_sacuvano" (certain), "nepoznato"
+                                                             "saved": library_written.get("saved"),
+                                                             "save_state": {True: "sacuvano", False: "nije_sacuvano"}.get(
+                                                                 library_written.get("saved"), "nepoznato" if memory is not None else ""),
+                                                             "error": library_written.get("error", ""),
+                                                             "degraded": memory.degraded if memory is not None else "",
+                                                             "note": "Probni test čita biblioteku brendova, a upisuje samo "
+                                                                     "probne zapise: ne pauzira izvore i ne menja produkciju."}, "downloaded_mb": round(budget.bytes / 1_000_000, 1), "requests": budget.requests,
                   "cache_hits": budget.cache_hits, "cache_mb_saved": round(budget.cache_bytes_saved / 1_000_000, 1),
                   "limits": {"requests": MAX_REQUESTS, "mb": MAX_TEST_BYTES // 1_000_000, "seconds": DEADLINE},
                   "stopped_by_limit": budget.left() or "", "headline": v["headline"], "version_no": v["version_no"],

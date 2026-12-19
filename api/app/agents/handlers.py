@@ -9,7 +9,8 @@ from .. import db
 from ..adapters import canva as canva_ad
 from ..adapters import notify
 from ..adapters.base import is_live
-from ..services import budget, checks, dedupe, ephemeris, images, photo_checks, product_match, product_sources, products, renderer, rss, storage
+from ..services import (brand_store, budget, checks, dedupe, ephemeris, images, photo_checks, product_match, product_sources,
+                       products, renderer, rss, storage)
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
@@ -826,8 +827,24 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
     # PR 34: all products of the text are searched together: each gets its basic search first, then those without a
     # good candidate, then more photos, in parallel, within the article's one budget (shared pages read once)
     prod_slots = [s for s in slots if s["source"] == "product"]
-    searches = dict(zip((s["slot"] for s in prod_slots), product_sources.search_many(
-        [s.get("product") or {} for s in prod_slots], v, media, net, product_sources.production_prepare, workers=PRODUCT_WORKERS)))
+    # PR 35: the brand library (pages that worked, Milica's already-paid search results, pauses, confirmed sites); it
+    # never stops the search: without it Nina searches exactly as before
+    # Review 18.12., point 7: if the library can't be read in full, only the owner's rejections and pauses are used (and
+    # that is reported); if even those can't be read, this step fails and is retried later — never a search that could
+    # open a source the owner rejected.
+    memory = None
+    if prod_slots:
+        memory = brand_store.load(v, "produkcija")
+        if memory.degraded:
+            problems.append(memory.degraded)
+    found_all = product_sources.search_many(
+        [s.get("product") or {} for s in prod_slots], v, media, net, product_sources.production_prepare, workers=PRODUCT_WORKERS,
+        memory=memory)
+    if memory is not None:
+        saved = brand_store.record(memory, found_all, v)   # what this search learned (checks, pauses, pages that worked)
+        if not saved.get("saved"):   # third review, point 3: a failed save is reported, never shown as saved
+            problems.append(saved.get("error") or "biblioteka brendova nije sačuvala ovu pretragu")
+    searches = dict(zip((s["slot"] for s in prod_slots), found_all))
     for s in slots:
         ids: list[str] = []
         if s["source"] == "instagram":
