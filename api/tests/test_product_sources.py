@@ -60,9 +60,11 @@ class _H(http.server.BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").split(":")[0].removeprefix("www.")
         SEEN.append(host + self.path)
         site = SITES.get(host, {})
-        status, ctype, body = site.get(self.path) or (
+        status, ctype, body, *more = site.get(self.path) or (
             (200, "image/jpeg", _photo(self.path)) if self.path.endswith(".jpg") and host in SITES else (404, "text/html", b""))
         self.send_response(status)
+        for k, val in (more[0] if more else {}).items():   # optional response headers (PR 35: Retry-After)
+            self.send_header(k, val)
         if status in (301, 302):
             self.send_header("Location", body.decode())
             body = b""

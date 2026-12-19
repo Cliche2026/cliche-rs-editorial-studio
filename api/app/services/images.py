@@ -70,8 +70,32 @@ def _get(url: str, accept: str, limit: int, timeout: float | None = None, *, che
         raise ImageRejected(f"{urlsplit(url).hostname}: veza nije uspela ({type(e).__name__})") from e
     if page.status >= 400:
         why = " (sajt odbija automatsko preuzimanje)" if page.status in (401, 403, 429, 503) else ""
+        wait = retry_after_seconds((stats or {}).get("retry_after"))
+        if wait is not None:   # PR 35: the wait the site asked for, so the library pauses it exactly that long
+            why += f" Retry-After: {wait} s"
         raise ImageRejected(f"{urlsplit(page.url).hostname} je vratio {page.status}{why}")
     return page.body, page.content_type, page.url
+
+
+def retry_after_seconds(value, now=None) -> int | None:
+    """Retry-After as seconds from now: a number of seconds, or an HTTP date (RFC 9110). None when absent or unreadable;
+    a date in the past is 0."""
+    from datetime import datetime, timezone
+    from email.utils import parsedate_to_datetime
+    v = str(value or "").strip()
+    if not v:
+        return None
+    if v.isdigit():
+        return int(v)
+    try:
+        when = parsedate_to_datetime(v)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0, int((when - (now or datetime.now(timezone.utc))).total_seconds()))
 
 
 # ------------------------------------------------------------------ page parsing

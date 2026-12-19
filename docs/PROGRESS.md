@@ -250,3 +250,91 @@ Owner: "ugasni dnevni. Napravi sada jedan šaljivi horoskop".
   cancels pending daily tasks and queues one humorous weekly horoscope (for the coming Monday) that the next tick makes.
 - "Pokreni agenta" for Zora and her Redakcija action now make the weekly horoscope ("Napiši šaljivi nedeljni horoskop").
 - Tests: `test_daily_horoscope_off.py`; the two tests that exercise daily code switch it on for their run.
+
+## Brand & media library (PR 35, 2026-12-18, migrations 026 + 027) — NOT merged, NOT installed
+Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additive only: new tables `brands`, `brand_sources`,
+`brand_product_pages`, `source_checks`; no existing table or column changes; no photo files stored; network limits unchanged
+(production 60 req / 120 MB / 150 s, test 48 req / 120 s, MAX_PAGES 4, 3 rounds). Milica, n8n, Canva, social, publishing untouched.
+- Code: `services/brand_library.py` (pure logic: names, URL cleaning, source kinds, trust levels, pauses, ranking),
+  `services/brand_store.py` (DB: load, record, first fill), `routers/brands.py` (Vizuali → Brendovi API), `brand_backfill.py` (CLI),
+  hooks in `product_sources.py` (memory=None keeps old behaviour), `handlers._collect`, `photo_test.py`, `reset_content.py`.
+- Trust (otkriven / verovatan / potvrđen / odbijen), availability (pauses), success counters and rights (default nepoznato,
+  owner only) are separate fields. Only the owner confirms/rejects sources, approves sellers, records rights, merges brands, writes the first fill.
+- Pauses: photo / page / section / domain; 404 → that page 30 days; 403/CAPTCHA → 7·2^(n−1) days (max 90), domain only after
+  3 pages in 2+ sections or the home page; 429 → Retry-After in full (no cap; longer than ~100 years = no end date); robots.txt is checked live and can't be cleared by hand.
+- Photo test reads the library and writes only `mode='test'` rows (never pauses, never counters). `reset-content` keeps the library
+  and deletes only test rows.
+- Tests: `api/tests/test_pr35_brand_library.py` (24); full suite 383 passed.
+
+### Install (only after the owner's OK)
+1. Merge PR 35, owner publishes a release (vYYYY.MM.DD-N); the VPS installs it and runs migrations 026 and 027 automatically.
+2. Preview the first fill (writes nothing, opens no address): Vizuali → Brendovi → "Početno punjenje" (pilot 10 brands),
+   or on the server `docker compose ... exec -T api python -m app.brand_backfill`.
+3. Only with the owner's separate OK: "Upiši u biblioteku" (owner account) or `python -m app.brand_backfill --apply`.
+### Rollback
+- Normal rollback: install the previous release v2026.12.18-2. The four new tables and the library's data STAY (nothing
+  reads them); no data is deleted.
+- `db/rollback/026_brand_library_down.sql` (removes 026 and 027) is destructive and refuses to run without
+  `PGOPTIONS='-c cliche.potvrda_brisanja=BRISEM_BIBLIOTEKU'`: only after the owner's separate OK and a verified backup.
+
+### Review fixes (owner's independent review, 2026-12-18)
+- Product pages: one row per page + product + variant (`variant_key`, `volume`); S25+ ≠ S25 (norm reads "+" as "plus");
+  a remembered page is reused only when name, identifiers, volume and variant fit, and only as a place to look.
+- Merge: preview + confirmation; any conflict (confirmed vs rejected, different rights, different hand-set kinds) stops
+  the whole merge; shared sources and pages keep every decision, note and counter; joined rows are kept in the audit log.
+- Pauses: "" section only for the real home page (root pages are "/"); a section pause only from two pages of THAT
+  section; domain only for the home page or refusals in three sections; Retry-After read as seconds or HTTP date and
+  honoured in full; "Probaj ponovo" clears only the chosen source's own pauses, never robots or Retry-After.
+- Rights: `valid_until` validated; derived state nepoznato / u proveri / potvrđeno / uskoro ističe (30 days) / isteklo /
+  odbijeno; expired rights are red and earn no ranking points; confirmed rights need evidence, licence type, scope,
+  platform and use.
+- Every production search keeps useful addresses of Milica's already-paid research (local classification, nothing opened).
+- A confirmed other domain of the brand is read before a failing host spends the four pages (limits unchanged).
+- hreflang = "verovatan" with evidence; a rejected source stays closed on redirects; if the library can't be read only the
+  owner's rejections and pauses are used (reported), and with no database the step fails instead of searching blind.
+- No token/signature in pause keys, notes, evidence or audit; staff edits are recorded with their role.
+- Tests stop before any TRUNCATE unless the database is the isolated `studio_test` (local socket + marker table).
+
+### Second review (owner, 2026-12-18, 6 points)
+- Tests: every run creates its OWN new database (`studio_test_<pid>_<random>`) with a secret token in a marker table;
+  an existing database is never dropped or reused; at the end only the database carrying the run's token is dropped.
+- Product pages: `id_key` (comparable identifiers: GTIN family as 14 digits, MPN); the same page, name and variant with
+  contradicting GTINs or MPNs are separate rows, never merged (also on brand merge). SKU is never compared.
+- Nina's network: the library gate (owner-rejected source, active page/section/domain pause) is checked before the first
+  request and before every redirect hop, so no request (not even robots.txt) reaches such a host. Not cached.
+- Secret path segments (after token/sig/key/session…, `name=value`, JWT, long hex/random strings): such addresses are
+  never stored; keys, sections and notes carry a one-way fingerprint (`…h<10 hex>`); bare JWT/Bearer/token= in notes masked.
+- Migration 027 (idempotent, additive, self-verifying): brings any earlier 026 draft to the final structure (the runner
+  skips 026 where it is already recorded). Read-only server check before installing:
+  `docker compose ... exec -T db psql -U studio studio -c "select version from schema_migrations where version like '02%'"`
+  and `\d brand_product_pages` (expected: no 026 on production until PR 35 is released).
+- Retry-After: honoured in full; `retry_after_s` bigint; ≥ 100 years or past a date's range → pause until 9999-12-31
+  (shown as "bez roka"); active pauses are read by `pause_until > now()` however old the row is.
+
+### Third review (owner, 2026-12-18)
+- 503 with Retry-After: the whole answering host (the redirect target, if any) is paused at least as long as the
+  site asked (`pause_for` = max(own rule, Retry-After)); an unreadable robots.txt honours it too; a 429 on robots.txt
+  is a wait, not "no rules". Within one search a host that answered 429, or 503 + Retry-After, is not asked again.
+- Shared cache: the gate of the asking product is checked before the cache, on a cached result's final address and
+  every redirect on its way (webget records the chain); a refused product never gets or counts another's result.
+- `brand_store.record()` returns `saved` true/false; a rolled-back save reports 0 rows and the error (production adds
+  it to the image-research problems, the photo test shows it). One automatic retry for transient DB errors; every
+  check carries the search's `run_id` (027), so saving the same search twice writes nothing twice.
+- 027 changes only known earlier forms (unique (brand_id,url) or (brand_id,url,product_norm,variant_key)); an unknown
+  unique rule, unique index or column type stops it before any change, with the reason (tested through `migrate()`).
+- `photo_checks.safe_url` drops user/password and masks secret path segments; `scrub_text` masks bare tokens; the
+  photo test report is scrubbed in values and keys before it is stored or shown.
+- A GTIN-only and an MPN-only record of the same page/name/variant stay separate rows (only a shared identifier, or
+  none on either side, joins a row); such a page is offered without the "earlier success" bonus.
+
+### Fourth review (owner, 2026-12-19)
+- No environment I can reach has 027 recorded (local demo/test: 026 only); production unknown. 027 was never released,
+  so it is still the place for the new table: `brand_library_runs` (run_id primary key) makes a re-save atomic.
+- `record()`: saved true / false / None (unknown after a lost answer, never "nothing written"); parallel saves of one
+  search write once; a search with no check is claimed too.
+- A photo answering 429, or 503 + Retry-After (also after a redirect), pauses the answering domain for the asked time.
+- Active pauses: the longest running pause of a key wins; only a later success or "Probaj ponovo" ends one early, never
+  a Retry-After, robots.txt or 429 pause.
+- Fifth review: the photo test keeps `saved` true/false/None and `save_state` (sacuvano / nije_sacuvano / nepoznato),
+  shown as three different messages; a save holds exactly one pool connection (the "already saved" read uses the open
+  transaction; the media-host read happens before it).

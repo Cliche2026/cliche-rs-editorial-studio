@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import db
 from .config import get_settings
-from .routers import admin, agents, auth, content, newsroom
+from .routers import admin, agents, auth, brands, content, newsroom
 from .security import media_sig
 from .services import storage
 
@@ -25,7 +25,8 @@ app = FastAPI(title="Cliché Editorial Studio", version="1.0.0",
 if not s.is_production:
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
 
-for r in (auth.router, auth.users, agents.router, agents.runs_router, content.router, admin.router, admin.n8n, newsroom.router):
+for r in (auth.router, auth.users, agents.router, agents.runs_router, content.router, admin.router, admin.n8n, newsroom.router,
+          brands.router):
     app.include_router(r)
 
 

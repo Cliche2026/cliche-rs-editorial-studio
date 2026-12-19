@@ -86,6 +86,7 @@ KIND_LABEL = {"brend": "pretpostavljeni zvanični sajt brenda", "press": "pretpo
               "prodavac": "prodavnica", "medij": "medijski sajt (blokiran)",
               "drugi_brend": "sajt drugog brenda iz teksta", "nepoznat": "nepoznat, nepotvrđen izvor"}
 USABLE_KINDS = {"brend", "press", "prodavac"}
+GATE_STOP = "nije traženo: "   # PR 35: the brand library refused the address before any request (never cached)
 PROTECTION = re.compile(r"(?i)captcha|checking your browser|just a moment\.\.\.|access denied|attention required|"
                         r"verify you are human|cf-challenge|px-captcha")   # only these give photos; "nepoznat" never automatically
 UA_TOKEN = "ClicheEditorialStudio"
@@ -164,6 +165,8 @@ class Budget:
         self._cache: dict[tuple[str, str], tuple] = {}
         self._cached_bytes = 0
         self._inflight: dict[tuple[str, str], threading.Event] = {}
+        # PR 35, third review: a host that answered 429, or 503 with Retry-After, is not asked again in this run
+        self._host_wait: dict[str, str] = {}
 
     def left(self, lease: Lease | None = None) -> str | None:
         if time.monotonic() > self.until - 1:
@@ -201,8 +204,19 @@ class Budget:
             lease.add(hits=1)
         if hit[0] == "ok":
             self.cache_bytes_saved += len(hit[1])
-            return hit[1:]
+            return hit[1:4]
         raise hit[1](hit[2])
+
+    def _cached_gate(self, key: tuple[str, str], gate) -> str | None:
+        """PR 35, third review, point 2: a result another product put in the shared cache is checked against THIS
+        product's gate — the final address and every redirect on the way — before it is given or counted."""
+        hit = self._cache.get(key)
+        if not gate or hit is None or hit[0] != "ok":
+            return None
+        for u in [*(hit[4] if len(hit) > 4 else ()), hit[3]]:
+            if u and (why := gate(u)):
+                return why
+        return None
 
     def _remember(self, key: tuple[str, str], value: tuple) -> None:
         if value[0] == "ok":
@@ -211,8 +225,11 @@ class Budget:
             self._cached_bytes += len(value[1])
         self._cache[key] = value
 
-    def get(self, url: str, accept: str, limit: int, *, robots: bool = True, lease: Lease | None = None) -> tuple[bytes, str, str]:
+    def get(self, url: str, accept: str, limit: int, *, robots: bool = True, lease: Lease | None = None,
+            gate=None) -> tuple[bytes, str, str]:
         key = self._key(url, accept)
+        if gate and (why := gate(url)):     # before the cache, a request already running, or the network
+            raise images.ImageRejected(why)
         while True:
             with self._l:
                 cached = key in self._cache
@@ -221,6 +238,8 @@ class Budget:
                     self._inflight[key] = threading.Event()
             if cached:
                 with self._l:
+                    if (why := self._cached_gate(key, gate)):
+                        raise images.ImageRejected(why)
                     return self._from_cache(key, lease)
             if wait is None:
                 break
@@ -237,18 +256,19 @@ class Budget:
                                                    "dok je čekao isti zahtev drugog proizvoda")
                     continue
         try:
-            body, ctype, final = self._fetch(url, accept, limit, robots, lease)
+            body, ctype, final, chain = self._fetch(url, accept, limit, robots, lease, gate)
         except (images.ImageRejected, UnsafeUrl) as e:
-            if not str(e).startswith(("preskočeno", LEASE_STOP)) and "prevelika" not in str(e):
+            if not str(e).startswith(("preskočeno", LEASE_STOP, GATE_STOP)) and "prevelika" not in str(e) \
+                    and GATE_STOP not in str(e):
                 with self._l:
                     self._remember(key, ("err", type(e), str(e)))   # a refusal or a missing page: never asked again
             raise
         else:
             with self._l:
-                self._remember(key, ("ok", body, ctype, final))
+                self._remember(key, ("ok", body, ctype, final, tuple(chain)))
                 fkey = self._key(final or url, accept)
                 if fkey != key and fkey not in self._cache:
-                    self._remember(fkey, ("ok", body, ctype, final))   # the redirect's target, too
+                    self._remember(fkey, ("ok", body, ctype, final, ()))   # the redirect's target, too
             return body, ctype, final
         finally:
             with self._l:
@@ -256,7 +276,28 @@ class Budget:
             if ev:
                 ev.set()
 
-    def _fetch(self, url: str, accept: str, limit: int, robots: bool, lease: Lease | None) -> tuple[bytes, str, str]:
+    def _waiting(self, url: str) -> str | None:
+        with self._l:
+            return self._host_wait.get((urlsplit(url).hostname or "").lower())
+
+    def _note_wait(self, e: Exception) -> None:
+        """A 429, or a 503 that names its Retry-After: that host is not asked again in this run (the library pauses
+        it for the time the site asked; later runs keep to that pause)."""
+        m = re.search(r"(\S+) je vratio (429|503)\b", str(e))
+        if m and (m.group(2) == "429" or "Retry-After" in str(e)):
+            with self._l:
+                self._host_wait.setdefault(m.group(1).lower(), f"preskočeno: {m.group(1)} je tražio da sačekamo "
+                                                              f"({m.group(2)}), u ovoj pretrazi se ne pita ponovo")
+
+    def _fetch(self, url: str, accept: str, limit: int, robots: bool, lease: Lease | None,
+               gate=None) -> tuple[bytes, str, str, list]:
+        # PR 35 review (second round, point 3): the brand library's gate (a source the owner rejected, a paused page,
+        # section or domain) is asked BEFORE the first request and before every redirect, so no request is ever sent
+        # to such an address; the refusal is not cached (another product may be allowed there)
+        if gate and (why := gate(url)):
+            raise images.ImageRejected(why)
+        if (why := self._waiting(url)):
+            raise images.ImageRejected(why)
         if robots and (why := self.refused(url, lease)):
             raise images.ImageRejected(why)
         with self._l:
@@ -273,11 +314,14 @@ class Budget:
         timeout = max(1.0, min(self.per_request, until - time.monotonic()))
         stats: dict = {}
 
-        def hop(target: str) -> str | None:   # each redirect: one more request, and the target's robots.txt
-            return self._slot(lease) or (self.refused(target, lease) if robots else None)
+        def hop(target: str) -> str | None:   # each redirect: the library's gate, one more request, the target's robots.txt
+            return ((gate(target) if gate else None) or self._waiting(target) or self._slot(lease)
+                    or (self.refused(target, lease) if robots else None))
         try:
-            return images._get(url, accept, reserve, timeout=timeout, check_redirect=hop, stats=stats)
+            body, ctype, final = images._get(url, accept, reserve, timeout=timeout, check_redirect=hop, stats=stats)
+            return body, ctype, final, list(stats.get("chain") or [])
         except images.ImageRejected as e:
+            self._note_wait(e)
             if reserve < limit and "prevelika" in str(e):
                 if lease and lease.max_bytes - lease.bytes < self.max_bytes - self.bytes + reserve:
                     raise images.ImageRejected(f"{LEASE_STOP}podaci dodeljeni ovom proizvodu nisu dovoljni za ovu datoteku") from e
@@ -306,13 +350,14 @@ class Budget:
             raise
         except images.ImageRejected as e:
             m = re.search(r"vratio (\d{3})", str(e))
-            if m and 400 <= int(m.group(1)) < 500:
-                pass   # "unavailable" (404, 403...): no rules apply
+            if m and 400 <= int(m.group(1)) < 500 and m.group(1) != "429":
+                pass   # "unavailable" (404, 403...): no rules apply (a 429 is a request to wait, not "no rules")
             elif str(e).startswith(("preskočeno", LEASE_STOP)):
                 return None, "", str(e)   # out of budget: not remembered, another product may still read it
             else:
+                ra = re.search(r"Retry-After: \d+ s", str(e))
                 refusal = (f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); po pravilu RFC 9309 "
-                           "sajt se tada ne čita")
+                           "sajt se tada ne čita" + (f" {ra.group(0)}" if ra else ""))
         except Exception as e:  # noqa: BLE001
             refusal = f"robots.txt sajta {_host(base)} trenutno nije dostupan ({str(e)[:60]}); sajt se tada ne čita"
         with self._l:
@@ -338,9 +383,10 @@ class BudgetView:
 
     def __init__(self, budget: Budget, lease: Lease | None) -> None:
         self.budget, self.lease = budget, lease
+        self.gate = None        # PR 35: the product's brand-library gate (set by ProductSearch.run_round)
 
     def get(self, url: str, accept: str, limit: int, *, robots: bool = True) -> tuple[bytes, str, str]:
-        return self.budget.get(url, accept, limit, robots=robots, lease=self.lease)
+        return self.budget.get(url, accept, limit, robots=robots, lease=self.lease, gate=self.gate)
 
     def left(self) -> str | None:
         return self.budget.left(self.lease)
@@ -820,7 +866,7 @@ class ProductSearch:
     page is never opened twice."""
 
     def __init__(self, product: dict, v: dict, media: set[str], prepare, *, enough: int = ENOUGH, on_page=None,
-                 keep_limited_preview: bool = False) -> None:
+                 keep_limited_preview: bool = False, memory=None) -> None:
         product, old_note = with_old_link(product, v)
         if not product.get("context_type") and (ht := headline_types(v)):
             product = {**product, "context_type": ht}
@@ -842,7 +888,19 @@ class ProductSearch:
         self.tried_imgs: set[str] = set()
         self.seen_pages: set[str] = set()
         self.opened = 0
-        self.queue: list[tuple[str, str, bool]] = [(u, r, True) for u, r in candidate_pages(product, v)]
+        # PR 35: with the brand library (memory), the pages are ranked (pages that worked before, Milica's link and her
+        # already-paid search results, trust, past success, region, rights) and paused or rejected sources are left out
+        self.memory = memory
+        self.order_log: list[dict] = []
+        self.deferred: list[str] = []
+        self.host_opened: dict[str, int] = {}
+        self.alternates: list[str] = []
+        self.alt_early = False                  # a confirmed other domain was already tried before the limit (review 18.12.)
+        if memory is not None:
+            from . import brand_library
+            self.queue, self.order_log = brand_library.rank_queue(memory, product, v, candidate_pages(product, v))
+        else:
+            self.queue: list[tuple[str, str, bool]] = [(u, r, True) for u, r in candidate_pages(product, v)]
         self.sitemaps_read = False
         self.pending: list[dict] = []           # ranked, not downloaded yet: {"c", "fkind", "role", "page"}
         self.per_page: dict[str, dict] = {}     # page -> {"att", "downloaded", "weak", "usable", "ranked", "addresses"}
@@ -855,7 +913,7 @@ class ProductSearch:
         self._paused = ""                       # this round's share ran out before a request (it waits for the next)
         self.round = 1
         self.tried = False                      # a page, map or photo of this product was really asked for (or read from memory)
-        self.no_source = not self.queue and not (not self.ident.empty and brand_sites(product, v))
+        self.no_source = not self.queue and not (not self.ident.empty and self._sites())
         self._final: dict | None = None
 
     # ------------------------------------------------------------ state
@@ -899,7 +957,7 @@ class ProductSearch:
 
     def has_work(self) -> bool:
         """Search work left: photos waiting, pages to open or the brand's sitemap not yet read."""
-        return bool(self.pending or self.queue or (not self.sitemaps_read and not self.ident.empty and brand_sites(self.product, self.v)))
+        return bool(self.pending or self.queue or (not self.sitemaps_read and not self.ident.empty and self._sites()))
 
     def can_enlarge(self) -> bool:
         """A larger version of a kept photo is still waiting to be checked (round 3; owner 2026-12-18: this alone is
@@ -918,6 +976,8 @@ class ProductSearch:
     # ------------------------------------------------------------ one round
     def run_round(self, n: int, net: BudgetView) -> None:
         self.net = net
+        if self.memory is not None:
+            net.gate = self._gate
         before = dict(self.stats)
         start_usable = len(self.usable)
         # round 3: more photos of the pages already opened up to MAX_USABLE; new pages only while not done()
@@ -971,33 +1031,68 @@ class ProductSearch:
             return True
         return False
 
+    def _read_sitemap(self, base: str, alt_why: str) -> None:
+        """The pages of one brand site's sitemap that name this product, queued (alt_why: a confirmed other domain)."""
+        self.tried = True
+        if alt_why and base not in self.alternates:
+            self.alternates.append(base)
+            self.attempts.append({"url": base, "role": "zamenski domen brenda (biblioteka)", "ok": None, "kind": "",
+                                  "kind_label": "", "library_skip": True,
+                                  "result": f"isti proizvod se traži u mapi sajta drugog domena brenda: {alt_why}"})
+        try:
+            pages = _sitemap_pages(base, self.ident, self.attempts, self.net)
+        except UnsafeUrl as e:
+            self.attempts.append({"url": base, "role": "mapa sajta brenda", "ok": False, "result": str(e)[:120]})
+            return
+        role = (f"stranica modela sa zamenskog domena {_host(base)} ({alt_why})" if alt_why
+                else "stranica modela iz mape sajta brenda")
+        self.queue += [(u, role, True) for u in pages if u not in self.seen_pages]
+
+    def _alternate_before_limit(self) -> None:
+        """Review 18.12., point 6: when the next page is on a host that already failed twice (or refused access) and the
+        library knows another CONFIRMED domain of this brand, that domain's sitemap is read now, while pages of the four
+        are still left — not only after the failing host used them all. Once per product, within the same budget."""
+        if self.memory is None or self.alt_early or not self.queue or self.opened >= MAX_PAGES or self.ident.empty:
+            return
+        nxt = self.queue[self._pick()][0]
+        h = _host(nxt)
+        good = any(self.relevant(c) and _host(c["page_url"]) == h for c in self.usable)
+        if good or not (self.host_opened.get(h, 0) >= 2 or self._refused_here(nxt)):
+            return
+        have = [u for u, _r, _f in self.queue] + [a.get("final_url") or a.get("url") or "" for a in self.attempts]
+        alts = self.memory.alternate_sites(self.product, [x for x in have if x])
+        if not alts or self.net.left():
+            return
+        self.alt_early = True
+        before = len(self.queue)
+        self._read_sitemap(*alts[0])
+        if len(self.queue) > before:   # the other domain's pages come first, the failing host's pages wait
+            self.queue = self.queue[before:] + self.queue[:before]
+
     def _open_next(self, n: int) -> bool:
         """Open the next page: the product's own pages first, then (from round 2, or in round 1 when nothing else is
         left) the brand's sitemap."""
+        self._alternate_before_limit()
         while self.queue:
-            url, role, may_follow = self.queue.pop(0)
+            url, role, may_follow = self.queue.pop(self._pick())
             if url in self.seen_pages:
                 continue
             self._open(url, role, may_follow=may_follow)
             return True
         if not self.sitemaps_read and not self.ident.empty and (n >= 2 or not any(self.relevant(c) for c in self.usable)):
             self.sitemaps_read = True
-            sites = brand_sites(self.product, self.v)
+            sites = self._sites()
             if not sites and not self.usable:
                 self.attempts.append({"url": "", "role": "rezervna pretraga", "ok": False, "kind": "", "kind_label": "",
                                       "result": "Studio ne zna nijednu adresu sajta ovog brenda (ni u tekstu ni u sačuvanim linkovima), "
                                                 "pa nema gde da se traži dalje bez nove usluge pretrage"})
-            for base in sites:
+            for base, alt_why in sites:
                 if self.net.left():
                     self.sitemaps_read = False   # not read: a later round may still read it
                     break
-                self.tried = True
-                try:
-                    pages = _sitemap_pages(base, self.ident, self.attempts, self.net)
-                except UnsafeUrl as e:
-                    self.attempts.append({"url": base, "role": "mapa sajta brenda", "ok": False, "result": str(e)[:120]})
-                    continue
-                self.queue += [(u, "stranica modela iz mape sajta brenda", True) for u in pages if u not in self.seen_pages]
+                if alt_why and base in self.alternates:
+                    continue   # already read before the limit
+                self._read_sitemap(base, alt_why)
             paused = [a for a in self.attempts if a.get("role") == "mapa sajta brenda" and str(a.get("result", "")).startswith(LEASE_STOP)]
             if paused:   # this product's share ran out while reading the map: it is read again in a later round
                 for a in paused:
@@ -1006,6 +1101,59 @@ class ProductSearch:
                 self._paused = paused[0]["result"]
             return bool(self.queue) or bool(sites)
         return False
+
+    # ------------------------------------------------------------ the library (PR 35)
+    def _gate(self, url: str) -> str | None:
+        """Why no request may go to this address for this product (checked before the request and before every
+        redirect): a source the owner rejected for this brand, or an active pause of the address, its section or domain.
+        A photo address is checked against its own photo pause too."""
+        if self.memory is None:
+            return None
+        if self.memory.kind_override(url, self.brand) == "odbijen":
+            return f"{GATE_STOP}{_host(url)} je izvor koji je vlasnica odbila"
+        p = self.memory.paused(url) or self.memory.paused(url, photo=True)
+        if p:
+            return f"{GATE_STOP}{_host(url)} je privremeno nedostupan do {p['until']:%d.%m.%Y.} (pauza nivoa: {p.get('level')})"
+        return None
+
+    def _sites(self) -> list[tuple[str, str]]:
+        """(base, why) of the brand sites whose sitemap may be read: the text's own brand sites, then (with the library)
+        other owner-confirmed sites of the brand when a site of the text is paused, rejected or refused in this search.
+        Never more than two, as before; never an address nobody gave."""
+        base = brand_sites(self.product, self.v)
+        if self.memory is None:
+            return [(b, "") for b in base]
+        keep = [b for b in base if not self.memory.paused(b) and self.memory.kind_override(b, self.brand) != "odbijen"]
+        # one refused page does not close a site (owner): the site stays, and a confirmed alternative takes the free slot
+        keep.sort(key=lambda b: self._refused_here(b))
+        alts = [] if len(keep) >= 2 else self.memory.alternate_sites(self.product, base)
+        return ([(b, "") for b in keep] + alts)[:2]
+
+    def _refused_here(self, base: str) -> bool:
+        """This search was refused on that host (403, 429, a protection page): its sitemap comes after the others."""
+        h = _host(base)
+        return any(_host(a.get("final_url") or a.get("url") or "") == h and a.get("ok") is False
+                   and re.search(r"vratio (401|403|429)\b|zaštitnu stranicu", str(a.get("result") or "")) for a in self.attempts)
+
+    def _pick(self) -> int:
+        """Owner 2026-12-18 (PR 35): the four pages of a product are not all spent on one weak site. With the library, a
+        page on a host that already gave two opened pages without a relevant photo waits while a page on another host
+        is waiting; with no alternative it is opened (an adaptive rule, not a ban)."""
+        if self.memory is None or len(self.queue) < 2:
+            return 0
+        good = {_host(c["page_url"]) for c in self.usable if self.relevant(c)}
+
+        def weak(i: int) -> bool:
+            h = _host(self.queue[i][0])
+            return self.host_opened.get(h, 0) >= 2 and h not in good
+        for i in range(len(self.queue)):
+            if not weak(i):
+                for j in range(i):
+                    note = f"odložena stranica sa {_host(self.queue[j][0])}: već 2 otvorene stranice tog sajta bez relevantne fotografije"
+                    if note not in self.deferred:
+                        self.deferred.append(note)
+                return i
+        return 0
 
     # ------------------------------------------------------------ network steps
     def _reject(self, c: dict, reason: str, stage: str, **kw) -> None:
@@ -1039,6 +1187,10 @@ class ProductSearch:
         """Download and check one ranked photo; 1 when it became a usable candidate, None when this product's share of
         the round ran out before the photo was asked for (it waits for a later round)."""
         media, net = self.media, self.net
+        if self.memory is not None and (p := self.memory.paused(c["image_url"], photo=True)):
+            self._reject(c, f"nije preuzeto: adresa fotografije je privremeno pauzirana do {p['until']:%d.%m.%Y.} "
+                            f"({(p.get('note') or p.get('outcome') or '')[:80]})", "pauza")
+            return 0
         listed = [u for u in c["larger"] if not page_images.is_placeholder(u) and not images.is_media(u, media)]
         try:
             try:
@@ -1204,8 +1356,19 @@ class ProductSearch:
         brand, media, net = self.brand, self.media, self.net
         self.seen_pages.add(url)
         kind = classify(url, brand, media, other_brands=self.others)
+        override = self.memory.kind_override(url, brand) if self.memory is not None else None
+        if override and override != "odbijen" and kind not in ("medij", "drugi_brend"):
+            kind = override
         att = {"url": url, "role": role, "kind": kind, "kind_label": KIND_LABEL[kind]}
         self.attempts.append(att)
+        if override == "odbijen":
+            att.update(ok=False, library_skip=True, result="nije otvarano: vlasnica je odbila ovaj izvor u biblioteci brendova")
+            return
+        if self.memory is not None and kind not in ("medij", "drugi_brend") and (p := self.memory.paused(url)):
+            att.update(ok=False, library_skip=True,
+                       result=f"nije otvarano: izvor je privremeno nedostupan do {p['until']:%d.%m.%Y.} "
+                              f"({(p.get('note') or p.get('outcome') or '')[:100]}); pauza nivoa: {p.get('level')}")
+            return
         if kind == "medij":
             att.update(ok=False, result="nije otvarano: medijski sajt, odatle se slike ne preuzimaju")
             return
@@ -1224,6 +1387,7 @@ class ProductSearch:
                 return
             body, ctype, final = net.get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
             self.opened += 1
+            self.host_opened[_host(url)] = self.host_opened.get(_host(url), 0) + 1
         except (images.ImageRejected, UnsafeUrl) as e:
             if str(e).startswith(LEASE_STOP):
                 # this product's share of the round is used up: the page waits for a later round
@@ -1234,6 +1398,7 @@ class ProductSearch:
                 return
             if not str(e).startswith("preskočeno"):
                 self.opened += 1     # the page was asked for (and refused or missing)
+                self.host_opened[_host(url)] = self.host_opened.get(_host(url), 0) + 1
             att.update(ok=False, result=str(e)[:160])
             return
         except Exception as e:  # noqa: BLE001
@@ -1248,6 +1413,17 @@ class ProductSearch:
         html = body.decode("utf-8", "replace")
         # where the page really is, after redirects: the photos count only when that is still an allowed source
         fkind = classify(final, brand, media, other_brands=self.others, page=html)
+        if self.memory is not None and fkind not in ("medij", "drugi_brend"):
+            fo = self.memory.kind_override(final, brand)
+            if fo == "odbijen":   # a redirect never brings back a source the owner rejected (review 18.12., point 7)
+                att.update(ok=False, result=f"preusmereno na {_host(final)}: vlasnica je odbila ovaj izvor, stranica se ne obrađuje")
+                return
+            if final != url and (p := self.memory.paused(final)):
+                att.update(ok=False, result=f"preusmereno na {_host(final)}: izvor je privremeno nedostupan do "
+                                            f"{p['until']:%d.%m.%Y.} (pauza nivoa: {p.get('level')})")
+                return
+            fkind = fo or fkind
+            self.memory.observe_page(final, html, brand)
         moved = images._site(_host(final)) != images._site(_host(url))
         if moved or fkind != kind:
             att.update(kind=fkind, kind_label=KIND_LABEL[fkind])
@@ -1360,11 +1536,13 @@ class ProductSearch:
                 "basic_search": self.reached(), "status_code": final["status"],
                 "status": STATUS_LABEL[final["status"]] + (f": {final['why']}" if final["why"] else ""),
                 "rounds": self.rounds, "relevant": kinds.count("relevantan"), "potential": kinds.count("potencijalni"),
-                "technical": kinds.count("tehnicki"), "usable": len(self.usable)}
+                "technical": kinds.count("tehnicki"), "usable": len(self.usable),
+                "library": {"order": self.order_log, "deferred": self.deferred, "alternates": self.alternates}
+                if self.memory is not None else None}
 
 
 def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, enough: int = ENOUGH,
-           on_page=None, keep_limited_preview: bool = False) -> tuple[list[dict], list[dict], list[dict]]:
+           on_page=None, keep_limited_preview: bool = False, memory=None) -> tuple[list[dict], list[dict], list[dict]]:
     """Usable photos of ONE product: from the primary link, then the fallbacks (the three rounds of ProductSearch, with
     the whole budget). Several products of one text go through search_many, which shares the budget fairly.
 
@@ -1373,7 +1551,8 @@ def search(product: dict, v: dict, media: set[str], budget: Budget, prepare, *, 
     ranked) lets the caller look at an opened page. Returns (usable candidates, attempts, rejected photos); each
     candidate carries source_kind, source_role, its own page, how it was found and its text match. Relevant photos
     smaller than MIN_WIDTH are returned among the rejected with limited=True (a lead, never used in production)."""
-    s = ProductSearch(product, v, media, prepare, enough=enough, on_page=on_page, keep_limited_preview=keep_limited_preview)
+    s = ProductSearch(product, v, media, prepare, enough=enough, on_page=on_page, keep_limited_preview=keep_limited_preview,
+                      memory=memory)
     lease = Lease(requests=budget.max_requests, max_bytes=budget.max_bytes, seconds=budget.seconds, stats=s.stats, label="ceo budžet")
     for n in (1, 2, 3):
         s.run_round(n, budget.view(lease))
@@ -1386,7 +1565,7 @@ ROUND_TIME = {1: 0.55, 2: 0.65, 3: 1.0}   # share of the time still left that a 
 
 
 def search_many(products: list[dict], v: dict, media: set[str], budget: Budget, prepare, *, workers: int = 2,
-                on_page_for=None, keep_limited_preview: bool = False) -> list[ProductSearch]:
+                on_page_for=None, keep_limited_preview: bool = False, memory=None) -> list[ProductSearch]:
     """The photos of all products of one text, with the run's budget shared fairly (owner 2026-12-18, PR 34):
 
     1. every product gets its basic search first, with an equal share of what is left reserved for each product not yet
@@ -1400,7 +1579,7 @@ def search_many(products: list[dict], v: dict, media: set[str], budget: Budget, 
     Products are searched in parallel (workers); pages, robots.txt, sitemaps and photos they share are read once
     (Budget cache). The run's total limits are not changed. on_page_for(i) gives product i's on_page callback."""
     searches = [ProductSearch(p, v, media, prepare, on_page=on_page_for(i) if on_page_for else None,
-                              keep_limited_preview=keep_limited_preview) for i, p in enumerate(products)]
+                              keep_limited_preview=keep_limited_preview, memory=memory) for i, p in enumerate(products)]
     if not searches:
         return []
     workers = max(1, min(workers, len(searches)))

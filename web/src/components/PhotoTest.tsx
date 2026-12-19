@@ -1,7 +1,9 @@
 import { useState } from "react";
+import { librarySaveText } from "../librarySave";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, post } from "../api";
 import { ErrorBox, Modal, dt, useAsync } from "./ui";
+import { LibraryInTest } from "./Brands";
 
 // Owner 2026-12-17: Nina's photo search tested on one existing article. Changes nothing, no AI call, no publishing.
 
@@ -112,6 +114,7 @@ function Product({ p }: { p: any }) {
         {p.counts.limited ? <> · ograničene rezolucije: <b>{p.counts.limited}</b></> : null}
         {p.counts.avoided ? <> · izbegnuto bez preuzimanja (ikonice, navigacija, sličice): <b>{p.counts.avoided}</b></> : null}</div>}
       {p.network && <Network n={p.network} />}
+      <LibraryInTest lib={p.library} />
 
       {p.limited?.length > 0 && <div className="mt-3"><div className="label">Ograničena rezolucija (ispod {800} px, ne koriste se automatski)</div>
         <div className="grid sm:grid-cols-3 md:grid-cols-4 gap-2">{p.limited.map((c: any, i: number) => (
@@ -144,6 +147,8 @@ export function PhotoTestReport({ r }: { r: any }) {
         {" · "}osnovnu pretragu dobili su {s.basic_search_all ? <b className="text-[var(--color-ok)]">svi proizvodi</b> : <b className="text-[var(--color-err)]">ne svi proizvodi</b>}
         {s.interrupted ? <> · prekinuto ograničenjem: <b className="text-[var(--color-err)]">{s.interrupted}</b></> : null}
         {r.stopped_by_limit ? <div className="text-[var(--color-err)]">{r.stopped_by_limit}</div> : null}</div>}
+      {r.library?.used && <p className="text-xs text-[var(--color-muted)]">{r.library.note} Probnih zapisa: {r.library.test_rows ?? "nepoznato"}.</p>}
+      {r.library?.used && <LibrarySave lib={r.library} />}
       <div>
         <div className="kicker mb-2">Probni nalaz</div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -190,4 +195,11 @@ export function PhotoTestButton({ id }: { id: string }) {
       {has && <PhotoTestReport r={data} />}
     </Modal>
   </>);
+}
+
+
+function LibrarySave({ lib }: { lib: { save_state?: string; saved?: boolean | null; error?: string } }) {
+  const m = librarySaveText(lib);
+  const tone: Record<string, string> = { ok: "text-[var(--color-ok)]", err: "text-[var(--color-err)]", warn: "text-[var(--color-warn)]" };
+  return <p className={`text-xs ${tone[m.tone]}`}>{m.text}</p>;
 }

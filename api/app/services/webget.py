@@ -60,6 +60,8 @@ def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats
                   headers={"Accept": accept, "Accept-Language": ACCEPT_LANGUAGE})
         try:
             loc = r.headers.get("location") or ""
+            if r.status_code in (429, 503) and r.headers.get("retry-after"):
+                stats["retry_after"] = r.headers.get("retry-after")   # PR 35: the site's own wait is honoured
             if 300 <= r.status_code < 400 or r.status_code >= 400:
                 return r.status_code, r.headers.get("content-type", ""), loc, b""
             buf = bytearray()
@@ -84,6 +86,8 @@ def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float, stat
         with c.stream("GET", target, extensions=ext, headers={"User-Agent": FALLBACK_UA, "Accept": accept,
                                                                "Accept-Language": ACCEPT_LANGUAGE, **host_header}) as r:
             loc = r.headers.get("location") or ""
+            if r.status_code in (429, 503) and r.headers.get("retry-after"):
+                stats["retry_after"] = r.headers.get("retry-after")
             if r.is_redirect or r.status_code >= 400:
                 return r.status_code, r.headers.get("content-type", ""), loc, b""
             buf = bytearray()
@@ -126,6 +130,7 @@ def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_
         if 300 <= status < 400 and loc:
             url = urljoin(url, loc)
             stats["hops"] = stats.get("hops", 0) + 1
+            stats.setdefault("chain", []).append(url)   # PR 35: every redirect target, for a later gate check of a cached result
             continue
         return Page(status, ctype or "", body, url)
     raise UnsafeUrl("previše preusmeravanja")
