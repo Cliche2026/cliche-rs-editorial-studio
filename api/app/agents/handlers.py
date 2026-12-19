@@ -328,12 +328,15 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     found_n = {products.norm(u) for u in found}
     keep = {s.get("url") for s in external if isinstance(s, dict) and s.get("url")} | {x["url"] for x in links}
     if res.simulated:   # test mode never opens outside pages
-        body, prods, kept, link_notes = o["body_md"], o.get("products") or [], [], []
+        body, prods, kept, link_notes = o["body_md"], products.offline(o.get("products") or []), [], []
     else:
         body, prods, kept, link_notes = products.verify(o["body_md"], o.get("products") or [], keep=keep, found=found,
                                                         media=images.media_hosts())
+    # owner 2026-12-18: the search's citations stay in the text; their source and context are kept beside it
+    cites = products.citations(body)
     extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
-             "web_searches": (o.get("_web") or {}).get("searches", 0)}
+             "web_searches": (o.get("_web") or {}).get("searches", 0), "citations": cites,
+             "link_summary": products.summary(prods, cites)}
     with db.tx() as c:
         if not article:
             article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
@@ -522,6 +525,46 @@ def produce_horoscope(period: str, day: date, *, task_id: str | None = None, tri
 
 
 # ======================================================================== 05 QC
+LINK_ISSUE_TYPES = {"link", "linkovi", "link proizvoda", "linkovi proizvoda", "product_link", "product link"}
+
+
+def link_review(prods: list, qc_items: list) -> list[dict]:
+    """One row per product: Studio's status, Dušan's status and note, and the status shown, always the lower of the two
+    (owner 2026-12-18: Dušan's "potvrdjen" never hides what Studio could not confirm, and the other way round)."""
+    by_name: dict[str, dict] = {}
+    for it in qc_items:
+        if isinstance(it, dict) and it.get("product"):
+            by_name.setdefault(product_match.fold(it["product"]), it)
+    out = []
+    for p in prods:
+        if not isinstance(p, dict):
+            continue
+        label = f"{p.get('brand') or ''} {p.get('name') or ''}".strip()
+        keys = {product_match.fold(label), product_match.fold(p.get("name") or "")}
+        qc = next((it for k, it in by_name.items() if k and (k in keys or any(x and (x in k or k in x) for x in keys))), None)
+        studio = p.get("status") or "bez_linka"
+        dusan = (qc or {}).get("status") if (qc or {}).get("status") in products.LINK_STATUSES else ""
+        out.append({"product": label, "studio": studio, "dusan": dusan, "dusan_note": str((qc or {}).get("note") or "")[:300],
+                    "shown": products.lower(studio, dusan) if dusan else studio})
+    return out
+
+
+def only_link_issues(issues: list, review_items: list) -> bool:
+    """True when EVERY medium/high issue is a product link problem: type "link" AND about a product Studio checked.
+    A factual mistake written under a "link" label (no product named) is not hidden: it still counts as serious."""
+    serious = [i for i in issues if isinstance(i, dict) and i.get("severity") in ("medium", "high")]
+    if not serious:
+        return False
+    names = [n for n in (product_match.fold(r["product"]) for r in review_items) if len(n) >= 3]
+
+    def is_link(i: dict) -> bool:
+        if product_match.fold(str(i.get("type") or "")) not in LINK_ISSUE_TYPES:
+            return False
+        about = product_match.fold(" ".join(str(i.get(k) or "") for k in ("location", "problem", "suggestion")))
+        return any(n in about for n in names)
+    return all(is_link(i) for i in serious)
+
+
 def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, deterministic_only: bool = False,
            execution_id: str | None = None) -> dict:
     a = db.one("select * from articles where id = %s", [article_id])
@@ -542,6 +585,14 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     qc_cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else None
     payload["internal_link_candidates"] = internal_link_candidates((topic or {}).get("headline") or v["headline"], qc_cat)
     payload["sources_with_excerpts"] = with_source_excerpts(v["sources"] or [])
+    if a["kind"] == "article":
+        # owner 2026-12-18: Dušan sees each product's links and what Studio found on their pages, and the citations
+        ex = v["extra"] or {}
+        payload["product_checks"] = [{k: p.get(k) for k in ("brand", "name", "product_type", "variant", "link_kind",
+                                                             "link_status", "no_link_reason", "status", "links") if p.get(k)}
+                                     for p in ex.get("products") or [] if isinstance(p, dict)]
+        payload["citations"] = [{k: c[k] for k in ("domain", "url", "sentence", "paragraph", "maybe_redundant")}
+                                for c in ex.get("citations") or []]
     note = ("Ocene daj na skali 0–100. Interni linkovi smeju biti samo iz internal_link_candidates; "
             "ako lista postoji a tekst nema link, predloži konkretan link iz nje.")
     if a["kind"] == "horoscope" and (v["extra"] or {}).get("period") == "weekly":
@@ -564,12 +615,24 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     rec = o["recommendation"]
     if checks.blocking(det) and rec == "pass":
         rec = "revise"
+    link_meta = {}
+    if a["kind"] == "article":
+        review_items = link_review((v["extra"] or {}).get("products") or [], o.get("product_review") or [])
+        link_meta["product_review"] = {"version_id": str(v["id"]), "items": review_items}
+        # owner 2026-12-19: a problem with a product link alone never starts a paid revision; any other medium or high
+        # problem (facts, health claims, invented quotes, legal, unlabelled paid content, language) still does
+        if rec == "revise" and not checks.blocking(det) and only_link_issues(o.get("issues") or [], review_items):
+            rec = "pass"
+            link_meta["qc_link_note"] = ("Kontrola kvaliteta je tražila doradu samo zbog linkova proizvoda; dorada nije "
+                                         "pokrenuta (pravilo vlasnika). Pogledaj „Brendovi i proizvodi u tekstu“.")
     max_rev = int(db.setting("qc_max_revisions", 2))
     with db.tx() as c:
         c.execute("""insert into quality_reviews(article_version_id, run_id, scores, issues, deterministic_checks, risk_level,
                      recommendation, blocking, summary) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                   [v["id"], res.run_id, _j(o.get("scores", {})), _j(o.get("issues", [])), _j(det), o["risk_level"], rec,
                    blocking, o.get("summary", "")])
+        if link_meta:
+            c.execute("update articles set meta = (meta - 'qc_link_note') || %s where id = %s", [_j(link_meta), article_id])
         if rec == "pass":
             c.execute("update articles set state = 'visuals' where id = %s", [article_id])
             nxt = "visuals"

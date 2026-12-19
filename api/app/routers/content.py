@@ -9,7 +9,7 @@ from .. import db
 from ..adapters import notify
 from ..agents import handlers as h
 from ..security import media_url, require
-from ..services import budget, photo_test, publishing, renderer, storage
+from ..services import budget, images, photo_test, products, publishing, renderer, storage
 
 router = APIRouter(prefix="/api", tags=["content"])
 
@@ -374,6 +374,44 @@ def run_photo_test(aid: str, user: dict = Depends(require("edit_content"))):
         return photo_test.run(aid, user)
     except photo_test.Busy:
         raise HTTPException(409, "Test fotografija je već u toku (jedan po jedan na serveru). Pokušaj ponovo za minut-dva.")
+
+
+_link_check_busy = __import__("threading").Lock()
+
+
+@router.post("/articles/{aid}/link-check")
+def link_check(aid: str, user: dict = Depends(require("edit_content"))):
+    """Owner 2026-12-18: "Proveri linkove ponovo". Opens the product links of the current version again, with the
+    same protections and limits as when the text was written. Free: no AI call. The text and its version never change
+    (versions are immutable); only the statuses are refreshed, kept in articles.meta.link_recheck."""
+    a = db.one("select id, kind, current_version_id from articles where id = %s", [aid]) if photo_test.valid_id(aid) else None
+    if not a or not a["current_version_id"]:
+        raise HTTPException(404, "article_not_found")
+    if a["kind"] != "article":
+        raise HTTPException(409, "only_articles")
+    v = db.one("select id, body_md, sources, extra, run_id from article_versions where id = %s", [a["current_version_id"]])
+    extra = v["extra"] or {}
+    found = set(db.val("select output#>'{_web,sources}' from agent_runs where id = %s", [v["run_id"]]) or []) if v["run_id"] else set()
+    keep = {s_.get("url") for s_ in v["sources"] or [] if isinstance(s_, dict) and s_.get("url")}
+    prods = [p for p in extra.get("products") or [] if isinstance(p, dict)]
+    live = [p for p in prods if p.get("url")]
+    if not _link_check_busy.acquire(blocking=False):
+        raise HTTPException(409, "Provera linkova je već u toku. Pokušaj ponovo za minut.")
+    try:
+        _, checked, _, notes = products.verify(v["body_md"], live, keep=keep, found=found, media=images.media_hosts())
+    finally:
+        _link_check_busy.release()
+    by_key = {(p.get("brand"), p.get("name")): p for p in checked}
+    out = []
+    for p in prods:   # a link removed when the text was written is not in the text: its earlier status stays
+        out.append(by_key.get((p.get("brand"), p.get("name")), p) if p.get("url") else p)
+    cites = products.citations(v["body_md"])
+    res = {"version_id": str(v["id"]), "checked_at": datetime.now(timezone.utc).isoformat(), "products": out,
+           "citations": cites, "summary": products.summary(out, cites),
+           "notes": [n.replace("Uklonjen link", "Link ne prolazi proveru", 1) for n in notes]}
+    db.exec("update articles set meta = meta || %s where id = %s", [Jsonb({"link_recheck": res}), aid])
+    db.audit("user", str(user["id"]), "article.link_check", "article", aid, res["summary"])
+    return res
 
 
 @router.get("/articles/{aid}/photo-test")

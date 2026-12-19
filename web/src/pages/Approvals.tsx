@@ -7,6 +7,7 @@ import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { PhotoTestButton } from "../components/PhotoTest";
+import { Citations, ProductLinks } from "../components/ProductLinks";
 import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
 
 export default function Approvals() {
@@ -72,15 +73,7 @@ export function ApprovalDetail() {
               md={(text, k) => <div key={k} className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />}
               onRemove={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
                 ? (assetId) => confirm("Ukloniti ovu sliku iz teksta?") && act(`/api/articles/${id}/assets/${assetId}/remove`) : undefined} /></div>
-            {art.kind === "article" && (extra.products?.length > 0 || extra.link_check?.length > 0) && <div className="mt-6 rounded-xl border border-[var(--color-line)] p-4 text-sm">
-              <div className="kicker mb-2">Brendovi i proizvodi u tekstu</div>
-              <ul className="space-y-1">{(extra.products || []).map((p: any, i: number) => <li key={i}>
-                <b>{p.brand}</b> {p.name}{p.price ? ` · ${p.price}` : ""}{p.shop ? ` · ${p.shop}` : ""} · {p.url
-                  ? <a href={p.url} target="_blank" rel="noreferrer" className="underline">link</a>
-                  : <span className="text-[var(--color-warn)]">bez linka</span>}</li>)}</ul>
-              {extra.link_check?.length > 0 && <div className="mt-3 text-xs text-[var(--color-muted)]">Studio je otvorio svaki link i uklonio one koji ne rade:
-                <ul className="list-disc ml-5 mt-1">{extra.link_check.map((n: string, i: number) => <li key={i}>{n}</li>)}</ul></div>}
-            </div>}
+            {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
@@ -97,6 +90,7 @@ export function ApprovalDetail() {
               <dt className="text-[var(--color-muted)]">Tagovi</dt><dd>{(v.tags || []).map((x: string) => <span key={x} className="badge mr-1">{x}</span>)}</dd>
               <dt className="text-[var(--color-muted)]">Izvori</dt><dd>{(v.sources || []).length === 0 ? "—" : <ul className="space-y-1">{v.sources.map((s: any, i: number) =>
                 <li key={i}><a href={s.url} target="_blank" rel="noreferrer noopener" className="underline">{s.title || s.url}</a> <span className="text-xs text-[var(--color-muted)]">{s.publication} {s.published_at?.slice(0, 10)}</span></li>)}</ul>}</dd>
+              {art.kind === "article" && <><dt className="text-[var(--color-muted)]">Citati iz pretrage</dt><dd><Citations art={art} v={v} /></dd></>}
               <dt className="text-[var(--color-muted)]">Interni linkovi</dt><dd>{(v.internal_links || []).map((l: any, i: number) => <div key={i}>{l.title}</div>)}{!v.internal_links?.length && "—"}</dd>
               <dt className="text-[var(--color-muted)]">Vizuelni brif</dt><dd>{v.visual_brief}</dd>
               <dt className="text-[var(--color-muted)]">Ugao za mreže</dt><dd>{v.social_angle}</dd>
@@ -107,6 +101,7 @@ export function ApprovalDetail() {
               {art.meta?.qc_warning && <><dt className="text-[var(--color-err)]">Upozorenje kontrole</dt><dd className="text-[var(--color-err)]">{art.meta.qc_warning}</dd></>}
               {art.meta?.visual_note && <><dt className="text-[var(--color-warn)]">Slike</dt><dd className="text-[var(--color-warn)]">{art.meta.visual_note}</dd></>}
               {art.meta?.qc_note && <><dt className="text-[var(--color-warn)]">Napomena kontrole</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_note}</dd></>}
+              {art.meta?.qc_link_note && <><dt className="text-[var(--color-warn)]">Linkovi proizvoda</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_link_note}</dd></>}
             </dl>
           </Card>}
           {tab === "qc" && <div className="space-y-4">{data.reviews.length === 0 ? <Empty /> : data.reviews.map((r: any) => (
