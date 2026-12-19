@@ -536,8 +536,20 @@ def presentation(meeting_id: str) -> dict:
                               "audience": AUDIENCE.get(a["category"] or "", "žene 20–45, Srbija"),
                               "budget": "10–20 € tokom 3 dana" if score >= 75 else "5–10 € tokom 2 dana"})
         meta = a["meta"] or {}
+        warnings = [{"kind": k, "text": meta[k]} for k in ("qc_warning", "stuck_reason", "qc_note", "visual_note", "qc_link_note")
+                    if meta.get(k)]
+        if (links := link_warning(a["id"], meta)):
+            warnings.append({"kind": "product_links", "text": links})
+        from . import publishing as pub   # local: publishing is imported here lazily elsewhere too
+        if (risky := pub.unsafe_links_of(db.one(f"""select {pub.PUBLISHED_FIELDS} from article_versions
+                                                  where id = (select current_version_id from articles where id = %s)""", [a["id"]]))):
+            danger = any(u["level"] == "opasno" for u in risky)
+            warnings.append({"kind": "unsafe_links", "text": ("Link sa tajnim podatkom ili privatnom adresom: " if danger else
+                                                              "Linkovi koje treba pogledati pre objave: ") + "; ".join(
+                f"„{u['text']}“ ({', '.join(u['reasons'])})" for u in risky[:3])
+                + (". Ne može se odobriti dok se ne ukloni ili zameni (Izmeni tekst)." if danger else ". Odobrenje traži tvoju potvrdu.")})
         articles.append({"id": str(a["id"]), "state": a["state"], "is_test": a["is_test"], "category": a["category"],
-                         "warnings": [{"kind": k, "text": meta[k]} for k in ("qc_warning", "stuck_reason", "qc_note", "visual_note") if meta.get(k)],
+                         "warnings": warnings,
                          "version": v, "topic": t, "qc": q, "web_assets": web, "social": social,
                          "body_parts": compose(v.get("body_md") or "", [x for x in web if x["format"] in ("web_inline", "web_embed")]),
                          "proposed_time": when.isoformat()})
@@ -571,3 +583,15 @@ def approve_all(meeting_id: str, plan: list[dict], user: dict) -> dict:
         except Exception as e:
             errors.append({"id": p["id"], "error": str(e)[:200]})
     return {"approved": len(done), "errors": errors}
+
+def link_warning(article_id, meta: dict) -> str:
+    """Owner 2026-12-18: the decision slide counts product links worth a look (wrong product, unavailable, unconfirmed
+    variant, unreported missing link). The latest free re-check of the current version wins over the writing-time one."""
+    row = db.one("""select v.id, v.extra->'link_summary' s from articles a join article_versions v on v.id = a.current_version_id
+                    where a.id = %s""", [article_id]) or {}
+    rc = meta.get("link_recheck") or {}
+    s = rc.get("summary") if rc.get("version_id") == str(row.get("id")) else row.get("s")
+    n, cw = int((s or {}).get("warnings") or 0), int((s or {}).get("citation_warnings") or 0)
+    parts = ([f"{n} {'proizvod ima' if n == 1 else 'proizvoda imaju'} link za proveru (pogledaj „Brendovi i proizvodi u tekstu“)"]
+             if n else []) + ([f"{cw} citat(a) ne prolazi proveru, a ostaje u tekstu (pogledaj „SEO i izvori“)"] if cw else [])
+    return "; ".join(parts) + "." if parts else ""

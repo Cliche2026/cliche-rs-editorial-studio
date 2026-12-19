@@ -62,7 +62,14 @@ ARTICLE = {
         "visual_brief": S, "social_angle": S, "revision_notes": S,
         # owner 2026-12-15: brands and products the text presents, each with the page where it can be bought
         "products": {"type": "array", "items": {"type": "object",
-                     "properties": {"brand": S, "name": S, "url": S, "price": S, "shop": S},
+                     "properties": {"brand": S, "name": S, "url": S, "price": S, "shop": S,
+                                    # owner 2026-12-18: link rules (link order, second shop link, honest "no link")
+                                    "product_type": S, "variant": S,
+                                    "link_kind": {"type": "string", "enum": ["zvanicna_srbija", "prodavnica_srbija",
+                                                                             "zvanicna_regionalna", "zvanicna_globalna"]},
+                                    "shop_url": S,
+                                    "link_status": {"type": "string", "enum": ["pronadjen", "nije_pronadjen"]},
+                                    "no_link_reason": S},
                      "required": ["brand", "name"]}},
     },
     "required": ["headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description",
@@ -118,6 +125,10 @@ HOROSCOPE_WEEKLY = {
     "required": ["period", "headline", "intro", "theme", "signs", "visual_style", "visuals", "disclaimer"],
 }
 
+# product link statuses, best first (Dušan and Studio); unverified is never the same as wrong
+LINK_STATUSES = ("potvrdjen", "nepotvrdjena_varijanta", "nije_provereno", "bez_linka", "nedostupan_link",
+                 "pogresan_proizvod")
+
 QC = {
     "type": "object",
     "properties": {
@@ -131,6 +142,10 @@ QC = {
         "recommendation": {"type": "string", "enum": ["pass", "revise", "reject"]},
         "summary": S,
         "seo_suggestions": {"type": "object", "properties": {"seo_title": S, "meta_description": S, "slug": S}},
+        # owner 2026-12-18: one status per product link; link problems live here and never change the recommendation
+        "product_review": {"type": "array", "items": {"type": "object", "properties": {
+            "product": S, "link": S, "status": {"type": "string", "enum": list(LINK_STATUSES)}, "note": S},
+            "required": ["product", "status"]}},
     },
     "required": ["scores", "issues", "risk_level", "recommendation", "summary"],
 }

@@ -35,10 +35,11 @@ function Md({ text }: { text: string }) {
   return <>{blocks}</>;
 }
 
-const WARN: Record<string, string> = { qc_warning: "Dušan ne preporučuje objavu", stuck_reason: "Korak je preskočen", qc_note: "Primedbe posle dorada", visual_note: "Slike" };
+const WARN: Record<string, string> = { qc_warning: "Dušan ne preporučuje objavu", stuck_reason: "Korak je preskočen", qc_note: "Primedbe posle dorada", visual_note: "Slike",
+  qc_link_note: "Linkovi proizvoda", product_links: "Linkovi proizvoda", unsafe_links: "Linkovi pre objave" };
 function Warnings({ w }: { w?: { kind: string; text: string }[] }) {
   if (!w?.length) return null;
-  return <div className="space-y-1.5 my-3">{w.map(x => <div key={x.kind} className={`rounded-lg border px-3 py-2 text-sm ${x.kind === "qc_note" ? "border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E]" : "border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328]"}`}>
+  return <div className="space-y-1.5 my-3">{w.map(x => <div key={x.kind} className={`rounded-lg border px-3 py-2 text-sm ${["qc_note", "qc_link_note", "product_links"].includes(x.kind) ? "border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E]" : "border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328]"}`}>
     <b>{WARN[x.kind] || x.kind}:</b> {x.text}</div>)}</div>;
 }
 

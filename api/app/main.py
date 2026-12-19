@@ -1,5 +1,6 @@
 """Cliché Editorial Studio API. Serves the dashboard build, the REST API and signed media."""
 import hmac
+import json
 import logging
 import threading
 import time
@@ -7,14 +8,14 @@ import uuid
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import db
 from .config import get_settings
 from .routers import admin, agents, auth, brands, content, newsroom
 from .security import media_sig
-from .services import storage
+from .services import products, storage
 
 log = logging.getLogger("studio")
 s = get_settings()
@@ -45,6 +46,29 @@ async def security_headers(request, call_next):
     if not request.url.path.startswith("/api/docs"):
         resp.headers["Content-Security-Policy"] = CSP
     return resp
+
+
+# owner 2026-12-19, round 4: content answers never show a dangerous address (secret, credentials, private address) in
+# full, to any role. The original stays untouched in the database (immutable version history); configuration answers
+# (integrations, settings, users, sign-in, n8n) are not touched, because they are edited and saved back.
+REDACT_PREFIXES = ("/api/articles", "/api/social", "/api/newsroom", "/api/runs", "/api/agents", "/api/activity",
+                   "/api/overview", "/api/calendar", "/api/publishing", "/api/notifications", "/api/audit", "/api/topics",
+                   "/api/visuals")
+
+
+@app.middleware("http")
+async def redact_secrets(request, call_next):
+    resp = await call_next(request)
+    if not request.url.path.startswith(REDACT_PREFIXES) or "json" not in (resp.headers.get("content-type") or ""):
+        return resp
+    body = b"".join([chunk async for chunk in resp.body_iterator])
+    if b"://" in body:
+        try:
+            body = json.dumps(products.redact(json.loads(body)), ensure_ascii=False).encode()
+        except ValueError:
+            pass
+    headers = {k: v for k, v in resp.headers.items() if k.lower() != "content-length"}
+    return Response(body, status_code=resp.status_code, headers=headers, media_type=resp.media_type)
 
 
 @app.exception_handler(Exception)

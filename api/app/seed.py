@@ -284,19 +284,67 @@ AGENT_UPGRADES = [
     ("quality_control", "Provera tekstova o proizvodima — 2026-12-15"),
     ("designer", "Tekstovi o proizvodima: fotografije proizvoda sa stranica brenda — 2026-12-15"),
     ("social_media", "Opis objave imenuje brend i proizvod — 2026-12-15"),
+    ("content_writer", "Linkovi proizvoda — 2026-12-18"),
+    ("quality_control", "Linkovi proizvoda — 2026-12-18"),
 ]
+# Only the LAST entry of an agent can create a version (its file is what the repository holds now). Earlier entries
+# that were never recorded (two releases deployed at once) are marked applied without a version, so an old note can
+# never label newer instructions again. Recorded notes live here, because agent_versions rows are immutable.
+UPGRADES_APPLIED = "agent_upgrades_applied"
 
 
-def _upgrade_agent(c, key: str, note: str, shared: str) -> None:
-    a = c.execute("select id, active_version_id from agents where key = %s", [key]).fetchone()
-    if not a or c.execute("select 1 from agent_versions where agent_id = %s and change_note = %s", [a["id"], note]).fetchone():
-        return
+def _applied(c) -> set[str]:
+    r = c.execute("select value from settings where key = %s", [UPGRADES_APPLIED]).fetchone()
+    return set(r["value"] if r and isinstance(r["value"], list) else [])
+
+
+def _mark_applied(c, key: str, note: str) -> None:
+    done = _applied(c) | {f"{key}|{note}"}
+    c.execute("""insert into settings(key, value) values (%s, %s)
+                 on conflict (key) do update set value = excluded.value, updated_at = now()""",
+              [UPGRADES_APPLIED, Jsonb(sorted(done))])
+
+
+def _owner_edited(c, agent_id, cur: dict) -> bool:
+    """True when the active instructions were written by a person (dashboard edit, accepted proposal), not by a
+    release. A person's restore of a release version keeps the release text, so that still counts as unedited."""
+    if cur["created_by"] is None:
+        return False
+    return c.execute("""select 1 from agent_versions where agent_id = %s and created_by is null and instructions = %s
+                        limit 1""", [agent_id, cur["instructions"]]).fetchone() is None
+
+
+def _upgrade_agent(c, key: str, note: str, shared: str, latest: bool = True) -> str:
+    """Applies one AGENT_UPGRADES entry. Returns what happened: skip, recorded, superseded, version, proposal."""
+    a = c.execute("select id, name_sr, active_version_id from agents where key = %s", [key]).fetchone()
+    if not a:
+        return "skip"
+    if f"{key}|{note}" in _applied(c) or \
+            c.execute("select 1 from agent_versions where agent_id = %s and change_note = %s", [a["id"], note]).fetchone():
+        return "skip"
+    if not latest:
+        _mark_applied(c, key, note)
+        return "superseded"
     cur = c.execute("select * from agent_versions where id = %s", [a["active_version_id"]]).fetchone()
     if cur is None:
-        return
+        return "skip"
     instr = (get_settings().instructions_dir / f"{key}.md").read_text().strip() + "\n\n" + shared
     if cur["instructions"] == instr and cur["output_schema"] == BY_AGENT[key]:
-        return  # fresh install: the initial version is already the current one
+        _mark_applied(c, key, note)  # fresh install: the active version already is the current one
+        return "recorded"
+    if _owner_edited(c, a["id"], cur):
+        # owner rule 2026-12-19: never overwrite her own edits with the repository text; she decides
+        c.execute("""insert into instruction_proposals(agent_id, base_version_id, proposed_instructions, rationale)
+                     values (%s,%s,%s,%s)""",
+                  [a["id"], cur["id"], instr,
+                   f"Nova verzija iz izdanja ({note}). Aktivne instrukcije su ručno menjane, pa nisu zamenjene; "
+                   "pregledaj predlog i prihvati ga ili prenesi izmene ručno."])
+        c.execute("insert into notifications(level, title, body, link) values ('warning', %s, %s, %s)",
+                  [f"{a['name_sr']}: nove instrukcije čekaju pregled",
+                   f"Izdanje donosi „{note}“, ali aktivne instrukcije su ručno menjane i nisu prepisane.",
+                   f"/agents/{key}"])
+        _mark_applied(c, key, note)
+        return "proposal"
     n = c.execute("select coalesce(max(version_no), 0) + 1 n from agent_versions where agent_id = %s", [a["id"]]).fetchone()["n"]
     v = c.execute("""insert into agent_versions(agent_id, version_no, instructions, provider, model, temperature,
                      max_output_tokens, output_schema, schedule, data_sources, change_note)
@@ -305,6 +353,8 @@ def _upgrade_agent(c, key: str, note: str, shared: str) -> None:
                    max(cur["max_output_tokens"] or 0, 3000), Jsonb(BY_AGENT[key]), Jsonb(cur["schedule"]),
                    Jsonb(cur["data_sources"]), note]).fetchone()
     c.execute("update agents set active_version_id = %s where id = %s", [v["id"], a["id"]])
+    _mark_applied(c, key, note)
+    return "version"
 
 
 def seed(owner_email: str | None = None, owner_password: str | None = None, owner_name: str = "Vlasnik") -> dict:
@@ -335,8 +385,9 @@ def seed(owner_email: str | None = None, owner_password: str | None = None, owne
                            Jsonb(["all_enabled_sources"] if key == "trend_intelligence" else [])]).fetchone()
             c.execute("update agents set active_version_id = %s where id = %s", [v["id"], a["id"]])
             out["agents_created"] += 1
+        last = {key: note for key, note in AGENT_UPGRADES}
         for key, note in AGENT_UPGRADES:
-            _upgrade_agent(c, key, note, shared)
+            _upgrade_agent(c, key, note, shared, latest=note == last[key])
         for key, name, pub, secrets, cfg in INTEGRATIONS:
             c.execute("""insert into integrations(key, name, is_publishing, secret_names, config, mode)
                          values (%s,%s,%s,%s,%s,'test') on conflict (key) do nothing""",
