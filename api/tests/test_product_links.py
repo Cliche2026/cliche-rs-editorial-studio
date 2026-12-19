@@ -411,9 +411,11 @@ def test_dusan_gets_products_and_citations(monkeypatch):
 def test_link_only_revise_does_not_start_a_paid_revision(monkeypatch):
     aid = _qc_article()
     r, tasks, _ = _run_qc(monkeypatch, aid, {"recommendation": "revise", "issues": [LINK_ISSUE], "product_review": REVIEW})
-    assert r["recommendation"] == "pass" and r["next"] == "visuals" and tasks == 0
+    assert r["recommendation"] == "revise" and r["next"] == "visuals" and tasks == 0      # Dušan's word stays
+    assert db.val("""select q.recommendation from quality_reviews q join article_versions v on v.id = q.article_version_id
+                     where v.article_id = %s""", [aid]) == "revise"
     meta = db.val("select meta from articles where id = %s", [aid])
-    assert "samo zbog linkova" in meta["qc_link_note"]
+    assert "preporuka ostaje" in meta["qc_link_note"] and "odluka je tvoja" in meta["qc_link_note"]
     item = meta["product_review"]["items"][0]
     assert item["studio"] == "pogresan_proizvod" and item["dusan"] == "pogresan_proizvod" and item["shown"] == "pogresan_proizvod"
 
@@ -428,7 +430,7 @@ def test_other_serious_problems_still_revise(monkeypatch, other):
     r, tasks, _ = _run_qc(monkeypatch, aid, {"recommendation": "revise", "issues": [LINK_ISSUE, other], "product_review": REVIEW})
     assert r["recommendation"] == "revise" and r["next"] == "revision" and tasks == 1
     note = (db.val("select meta from articles where id = %s", [aid]) or {}).get("qc_link_note", "")
-    assert "samo zbog linkova" not in note          # never softened; at most the reason why it was kept
+    assert "nije pokrenuta" not in note             # never softened; at most the reason why it was kept
 
 
 def test_reject_with_link_stays_reject(monkeypatch):
@@ -491,9 +493,9 @@ def test_mislabelled_claim_with_product_name_keeps_the_recommendation(issue):
 def test_link_issue_about_a_confirmed_link_is_doubtful():
     issue = {"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": "Link vodi na pogrešnu stranicu."}
     assert h.link_issue_decision([issue], _rows("potvrdjen"))[0] == "keep"
-    assert h.link_issue_decision([issue], _rows())[0] == "link_only"
+    assert h.link_issue_decision([issue], _rows())[0] == "hold"
     unavailable = {**issue, "problem": "Link je nedostupan (404)."}
-    assert h.link_issue_decision([unavailable], _rows("nedostupan_link"))[0] == "link_only"   # "nedostupan" is no claim
+    assert h.link_issue_decision([unavailable], _rows("nedostupan_link"))[0] == "hold"   # "nedostupan" is no claim
 
 
 def test_mislabelled_health_claim_goes_to_revision_with_reason(monkeypatch):
@@ -629,7 +631,7 @@ def test_claim_in_other_words_keeps_the_recommendation(text):
 ])
 def test_purely_technical_link_problem_is_a_warning(text):
     assert h.link_issue_decision([{"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": text}],
-                                 _rows2())[0] == "link_only"
+                                 _rows2())[0] == "hold"
 
 
 def test_osip_example_starts_the_revision(monkeypatch):
@@ -857,3 +859,119 @@ def test_disputed_page_title_keeps_dusans_revise_in_the_full_flow(monkeypatch):
            "problem": "Link vodi na Minéral 89 Eyes krema za oči."}
     r, tasks, _ = _run_qc(monkeypatch, aid, {"recommendation": "revise", "issues": [bad], "product_review": REVIEW})
     assert r["recommendation"] == "revise" and tasks == 1
+
+
+
+# ================================================================== owner's fourth review of 7a24fbc (2026-12-19)
+def test_dusans_words_alone_never_hold_the_revision():
+    """Studio did not find the link wrong itself (not checked / confirmed): however technical Dušan's words are, the
+    revision is not held."""
+    issue = {"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": "Link vodi na pogrešan proizvod."}
+    for studio in ("nije_provereno", "potvrdjen", "nepotvrdjena_varijanta", "bez_linka"):
+        rows = [{**_rows()[0], "studio": studio, "dusan": "pogresan_proizvod", "shown": "pogresan_proizvod"}]
+        decision, doubts = h.link_issue_decision([issue], rows)
+        assert decision == "keep" and "Studio sam utvrdio" in doubts[0]
+
+
+@pytest.mark.parametrize("issues", [
+    # mixed: one link issue Studio confirms, one about another product Studio found fine
+    [{"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": "Link vodi na pogrešan proizvod."},
+     {"severity": "medium", "type": "link", "location": "Hyalu B5", "problem": "Link vodi na pogrešan proizvod."}],
+    # mixed: a link issue and a serious style issue
+    [{"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": "Link vodi na pogrešan proizvod."},
+     {"severity": "medium", "type": "stil", "location": "uvod", "problem": "Uvod je predug."}],
+    # mislabelled the other way: a link problem typed as a health issue still goes the normal way
+    [{"severity": "high", "type": "zdravlje", "location": "Vichy Minéral 89", "problem": "Link vodi na pogrešan proizvod."}],
+    # mislabelled: a claim typed as a link
+    [{"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": "Link: serum smanjuje bore za 50%."}],
+])
+def test_mixed_and_mislabelled_issues_keep_the_paid_revision(monkeypatch, issues):
+    aid = _qc_article()
+    r, tasks, _ = _run_qc(monkeypatch, aid, {"recommendation": "revise", "issues": issues, "product_review": REVIEW})
+    assert r["recommendation"] == "revise" and r["next"] == "revision" and tasks == 1
+
+
+def test_low_issues_do_not_change_the_hold(monkeypatch):
+    aid = _qc_article()
+    low = {"severity": "low", "type": "stil", "location": "pasus 3", "problem": "Ponovljena reč."}
+    r, tasks, _ = _run_qc(monkeypatch, aid, {"recommendation": "revise", "issues": [LINK_ISSUE, low], "product_review": REVIEW})
+    assert r["recommendation"] == "revise" and r["next"] == "visuals" and tasks == 0
+
+
+@pytest.mark.parametrize("url,level", [
+    ("https://a.rs/x?to%6Ben=abc123", "opasno"),                       # encoded name
+    ("https://a.rs/x?to%256Ben=abc123", "opasno"),                     # encoded twice
+    ("https://a.rs/x?Access-Token=abc123", "opasno"),                  # other spelling
+    ("https://a.rs/x?a=1&amp;token=abc123", "opasno"),                 # HTML &amp;
+    ("https://a.rs/reset/abc123def456/novo", "opasno"),                # value after a secret word in the path
+    ("https://a.rs/p;jsessionid=abc123/x", "opasno"),                  # session in the path
+    ("https://a.rs/hmac=abc123/a.jpg", "opasno"),                      # key=value in the path
+    ("https://a.rs/v/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123xyz", "opasno"),   # JWT
+    ("https://cdn.shopify.com/s/files/1/0533/products/a3f9c2d1e8b74f6a9c0d.jpg", "provera"),   # long random: a look
+    ("https://www.notino.rs/vichy/mineral-89-serum/p-15901386/", ""),   # ordinary product pages stay clean
+    ("https://www.amazon.de/dp/B08XYZ1234", ""),
+])
+def test_secrets_in_path_and_encoded_names(url, level):
+    assert products.url_findings(url)[0] == level
+    if level == "opasno":
+        assert "abc123" not in products.mask(url) and "abc123" not in products.redact(f"vidi {url} kraj")
+
+
+def test_bare_and_html_addresses_and_every_published_field(owner):
+    from app.services import publishing
+    assert products.unsafe_links('Pogledaj https://a.rs/x?token=abc123 i <a href="http://10.0.0.5/x">ovde</a>.')[0]["level"] == "opasno"
+    aid = _awaiting("Kraj.")
+    vid = db.val("select current_version_id from articles where id = %s", [aid])
+    v = db.one("select * from article_versions where id = %s", [vid])
+    db.exec("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description,
+               sources, extra) values (%s, 0, 'agent', %s, %s, %s, %s, %s, %s, %s)""",
+            [aid, v["headline"], v["body_md"], v["slug"], v["seo_title"], "Više na https://a.rs/x?password=abc123 " + "m" * 100,
+             Jsonb(v["sources"]), Jsonb(v["extra"])])
+    db.exec("update articles set state = 'awaiting_approval' where id = %s and state <> 'awaiting_approval'", [aid])
+    with pytest.raises(publishing.ApprovalError, match="ne sme na portal"):
+        publishing.approve_article(aid, owner, confirm_link_review=True)
+
+
+def test_dangerous_photo_credit_blocks_approval(owner):
+    from app.services import publishing
+    aid = _awaiting("Kraj.")
+    db.exec("""insert into visual_assets(article_id, format, storage_path, origin, content_hash, credit, source_page_url, third_party,
+               width, height) values (%s, 'web_inline', 'x.jpg', 'source_image', 'h-cr', 'Foto: X', 'https://x.rs/a?token=abc123',
+               true, 1600, 1600)""", [aid])
+    db.exec("update articles set state = 'awaiting_approval' where id = %s and state <> 'awaiting_approval'", [aid])
+    with pytest.raises(publishing.ApprovalError, match="ne sme na portal"):
+        publishing.approve_article(aid, owner, confirm_link_review=True)
+
+
+def test_social_post_with_dangerous_link_is_never_approved(owner):
+    from app.services import publishing
+    aid = _qc_article()
+    sp = db.one("""insert into social_posts(article_id, channel, caption, state) values (%s, 'facebook',
+                   'Link: https://a.rs/x?token=abc123', 'awaiting_approval') returning id""", [aid])["id"]
+    with pytest.raises(publishing.ApprovalError, match="tajnim podatkom"):
+        publishing.approve_social(str(sp), owner)
+
+
+def _login(email, role):
+    from app.security import hash_password
+    db.exec("""insert into app_users(email, name, password_hash, role) values (%s, 'T', %s, %s) on conflict (email) do nothing""",
+            [email, hash_password("Lozinka-123"), role])
+    c = TestClient(app)
+    tok = c.post("/api/auth/login", json={"email": email, "password": "Lozinka-123"}).json()["token"]
+    return c, {"Authorization": f"Bearer {tok}"}
+
+
+def test_no_answer_shows_the_secret_to_any_role_and_the_original_is_kept(owner):
+    from app.services import publishing
+    aid = _awaiting("Prema ([cdn.rs](https://cdn.rs/f?token=abc123)) i https://a.rs/reset/abc123def456/x.")
+    with pytest.raises(publishing.ApprovalError):
+        publishing.approve_article(aid, owner)
+    vid = db.val("select current_version_id from articles where id = %s", [aid])
+    for email, role in (("owner-r4@test.rs", "owner"), ("editor@test.rs", "editor"), ("admin@test.rs", "admin")):
+        c, hdr = _login(email, role)
+        for path in (f"/api/articles/{aid}", f"/api/articles/{aid}/versions/{vid}", "/api/audit", "/api/notifications"):
+            r = c.get(path, headers=hdr)
+            assert r.status_code in (200, 403), (path, r.status_code)
+            assert "abc123" not in r.text, (role, path)
+        assert "cdn.rs/f?token=" in c.get(f"/api/articles/{aid}", headers=hdr).text    # still visible where it is, masked
+    assert "token=abc123" in db.val("select body_md from article_versions where id = %s", [vid])   # original untouched

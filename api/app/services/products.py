@@ -26,7 +26,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import time
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from ..config import get_settings
 from . import page_images, photo_checks, webget
@@ -72,9 +72,16 @@ def mask(url: str) -> str:
         return ""
     netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
     # also the names safe_url does not know (password, refresh_token, client_secret, otp …: round 3)
-    query = "&".join((part.split("=", 1)[0] + "=…") if part.split("=", 1)[0].lower() in SECRET_KEYS | MAYBE_SECRET_KEYS
-                     and "=" in part else part for part in p.query.split("&")) if p.query else ""
-    return photo_checks.safe_url(urlunsplit((p.scheme, netloc, p.path, query, "")))
+    query = "&".join((part.split("=", 1)[0] + "=…") if "=" in part and _key(part.split("=", 1)[0]) in _SECRET_N | _MAYBE_N
+                     else part for part in p.query.replace("&amp;", "&").split("&")) if p.query else ""
+    path = "/".join(seg.split(";", 1)[0] + (";…" if ";" in seg else "") for seg in p.path.split("/"))   # ;jsessionid=…
+    masked = photo_checks.safe_url(urlunsplit((p.scheme, netloc, path, query, "")))
+    q = urlsplit(masked)   # a value after a secret word in the path ("/token/abc123") or a JWT segment: fingerprinted too
+    from .brand_library import SECRET_AFTER
+    segs = q.path.split("/")
+    segs = [("…" if i and segs[i - 1].lower() in SECRET_AFTER and x and not x.startswith("…") or JWT.match(unquote(x)) else x)
+            for i, x in enumerate(segs)]
+    return urlunsplit((q.scheme, q.netloc, "/".join(segs), q.query, ""))
 
 
 def open_link(url: str, limit: int = LINK_LIMIT, stats: dict | None = None, deadline: float | None = None) -> dict:
@@ -450,69 +457,137 @@ def summary(prods: list[dict], cites: list[dict]) -> dict:
 
 
 # ------------------------------------------------------------------ links that must not reach the portal unnoticed
-# a value under these names is a secret: the link never goes to the portal as it is (owner 2026-12-19, round 3)
+# a value under these names is a secret: the link never goes to the portal as it is (owner 2026-12-19, rounds 3 and 4).
+# Names are compared after decoding and without separators, so "access-token", "Access_Token", "to%6Ben" match too.
 SECRET_KEYS = {"token", "access_token", "refresh_token", "id_token", "auth_token", "authorization", "signature",
                "apikey", "api_key", "password", "passwd", "pwd", "secret", "client_secret", "jwt", "hmac",
-               "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential"}
+               "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential",
+               "sessionid", "jsessionid", "phpsessid"}
 # these names are often harmless (?key=leto, ?session=jesen) but may hold a secret: a person looks before approval
-MAYBE_SECRET_KEYS = {"key", "auth", "pass", "sid", "session", "sessionid", "sig", "code", "otp", "ticket"}
+MAYBE_SECRET_KEYS = {"key", "auth", "pass", "sid", "session", "sig", "code", "otp", "ticket"}
 LOCAL_SUFFIX = (".local", ".internal", ".lan", ".localhost", ".intranet", ".corp", ".home.arpa")
 DANGEROUS, REVIEW = "opasno", "provera"
+ANY_URL = re.compile(r"https?://[^\s<>\"'\])]+", re.I)
+JWT = re.compile(r"^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$")
+
+
+def _key(name: str) -> str:
+    """A parameter name as it is meant: percent-decoded (also twice), lower case, without - _ . and spaces."""
+    for _ in range(3):
+        name = unquote(name)
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+_SECRET_N = {_key(k) for k in SECRET_KEYS}
+_MAYBE_N = {_key(k) for k in MAYBE_SECRET_KEYS}
+
+
+def _pairs(u) -> list[tuple[str, str]]:
+    """Every name=value of the query, the #fragment and ;matrix parts of the path (HTML &amp; read as &)."""
+    raw = "&".join(x for x in (u.query, u.fragment, ";".join(seg.split(";", 1)[1] for seg in u.path.split("/") if ";" in seg)) if x)
+    raw = raw.replace("&amp;", "&").replace(";", "&")
+    return [(k, v) for k, v in (part.split("=", 1) if "=" in part else (part, "") for part in raw.split("&")) if k]
+
+
+def url_findings(url: str, checked: dict | None = None) -> tuple[str, list[str]]:
+    """("opasno" | "provera" | "", reasons) for one address. opasno: credentials, a value under a secret name, a secret
+    in the path (the value after token/sig/key/session…, a key=value segment with a secret name, a JWT), a private,
+    local or loopback address, or one the check found leading into a private network. provera: a name that may hold a
+    secret, a long random path segment or a signed CDN path, an address refused for another reason, an unreadable one."""
+    from .brand_library import SECRET_AFTER, _secret_segment   # lazy: brand_library imports photo_checks
+    danger, review = [], []
+    try:
+        u = urlsplit(url)
+        host = (u.hostname or "").lower()
+        if u.username or u.password:
+            danger.append("korisničko ime ili lozinka u adresi")
+    except ValueError:
+        u, host = None, ""
+        review.append("neispravna adresa")
+    if u is not None:
+        pairs = _pairs(u)
+        if any(_key(k) in _SECRET_N and unquote(v).strip() for k, v in pairs):
+            danger.append("tajni podatak u adresi (token, potpis, lozinka ili ključ)")
+        elif any(_key(k) in _SECRET_N | _MAYBE_N for k, _ in pairs):
+            review.append("parametar koji može biti tajni podatak (ključ, sesija, kod)")
+        segs = [unquote(x.split(";", 1)[0]) for x in u.path.split("/")]
+        after = [i for i, x in enumerate(segs) if i and segs[i - 1].lower() in SECRET_AFTER and x
+                 and (any(ch.isdigit() for ch in x) or len(x) >= 16)]
+        kv = [x for x in segs if "=" in x and _key(x.split("=", 1)[0]) in _SECRET_N | {"sig", "hmac", "acl", "exp"}]
+        if after or kv or any(JWT.match(x) for x in segs):
+            danger.append("tajni podatak u putanji adrese")
+        elif any(x and _secret_segment(x, segs[i - 1] if i else "") for i, x in enumerate(segs)) or "/s--" in u.path:
+            review.append("putanja sadrži dug nasumičan niz ili potpis (može biti tajni podatak)")
+        try:
+            ip = ipaddress.ip_address(host.strip("[]"))
+            if not ip.is_global:
+                danger.append("privatna ili lokalna IP adresa")
+        except ValueError:
+            if host == "localhost" or host.endswith(LOCAL_SUFFIX) or (host and "." not in host):
+                danger.append("lokalna adresa, nije javni sajt")
+    chk = (checked or {}).get(norm(url)) or {}
+    if chk.get("kind") == "unsafe":
+        code = str(chk.get("code") or "")
+        (danger if "privatnu mrežu" in code else review).append(
+            "Studio je adresu odbio kao nebezbednu pri proveri" + (f" ({mask(code)[:80]})" if code else ""))
+    return (DANGEROUS if danger else REVIEW if review else ""), danger + review
 
 
 def unsafe_links(*texts: str, checked: dict | None = None) -> list[dict]:
-    """Visible links that must not reach the public portal as they are (owner 2026-12-19). Each finding has a level:
-    "opasno" = a user name or password in the address, a value under a secret name (token, signature, password, API
-    key), a private/local/loopback address, or an address Studio's check found leading into a private network: approval
-    is refused until the link is removed or replaced (the original stays in the immutable version history);
-    "provera" = a name that may hold a secret, an address Studio refused for another reason, or one it cannot read:
-    the owner confirms after looking. Nothing is removed by Studio; addresses are shown masked."""
+    """Every address in the texts (Markdown links, bare addresses, HTML href) that must not reach the public portal as
+    it is, with its level and reasons (url_findings). Nothing is removed by Studio; addresses are shown masked."""
     out, seen = [], set()
     for text in texts:
-        for m in LINK.finditer(text or ""):
-            url = m.group(2)
+        text = text or ""
+        named = [(m.group(1), m.group(2)) for m in LINK.finditer(text)]
+        bare = [(urlsplit(x).hostname or x[:40], x.rstrip(".,;:!?")) for x in ANY_URL.findall(LINK.sub(" ", text))]
+        for label, url in named + bare:
             n = norm(url)
             if n in seen:
                 continue
-            danger, review = [], []
-            try:
-                u = urlsplit(url)
-                host = (u.hostname or "").lower()
-                if u.username or u.password:
-                    danger.append("korisničko ime ili lozinka u adresi")
-            except ValueError:
-                u, host = None, ""
-                review.append("neispravna adresa")
-            if u is not None:
-                params = parse_qsl(u.query, keep_blank_values=True) + parse_qsl(u.fragment, keep_blank_values=True)
-                if any(k.lower() in SECRET_KEYS and v.strip() for k, v in params):
-                    danger.append("tajni podatak u adresi (token, potpis, lozinka ili ključ)")
-                elif any(k.lower() in SECRET_KEYS | MAYBE_SECRET_KEYS for k, _ in params):
-                    review.append("parametar koji može biti tajni podatak (ključ, sesija, kod)")
-                try:
-                    ip = ipaddress.ip_address(host.strip("[]"))
-                    if not ip.is_global:
-                        danger.append("privatna ili lokalna IP adresa")
-                except ValueError:
-                    if host == "localhost" or host.endswith(LOCAL_SUFFIX) or (host and "." not in host):
-                        danger.append("lokalna adresa, nije javni sajt")
-            chk = (checked or {}).get(n) or {}
-            if chk.get("kind") == "unsafe":
-                code = str(chk.get("code") or "")
-                (danger if "privatnu mrežu" in code else review).append(
-                    "Studio je adresu odbio kao nebezbednu pri proveri" + (f" ({code[:80]})" if code else ""))
-            if danger or review:
+            level, reasons = url_findings(url, checked)
+            if level:
                 seen.add(n)
-                out.append({"text": m.group(1)[:80], "url": mask(url), "level": DANGEROUS if danger else REVIEW,
-                            "reasons": danger + review})
+                out.append({"text": label[:80], "url": mask(url), "level": level, "reasons": reasons})
     return out
 
 
+def redact(obj):
+    """obj (dict, list or text) with every dangerous address masked, wherever it stands. For what Studio SHOWS (API
+    answers, reports): the stored original is never changed."""
+    if isinstance(obj, str):
+        if "://" not in obj:
+            return obj
+        return ANY_URL.sub(lambda m: mask(m.group(0)) if url_findings(m.group(0))[0] == DANGEROUS else m.group(0), obj)
+    if isinstance(obj, dict):
+        return {k: redact(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [redact(v) for v in obj]
+    return obj
+
+
 def mask_dangerous(text: str) -> str:
-    """The text with every dangerous link's address masked (for showing old versions to people other than the owner)."""
-    bad = {norm(m.group(2)) for m in LINK.finditer(text or "") if unsafe_links(m.group(0))
-           and unsafe_links(m.group(0))[0]["level"] == DANGEROUS}
-    return LINK.sub(lambda m: f"[{m.group(1)}]({mask(m.group(2))})" if norm(m.group(2)) in bad else m.group(0), text or "")
+    return redact(text or "")
+
+
+def dangerous_in(obj, skip: tuple = ("path", "idempotency_key", "hash")) -> list[dict]:
+    """Dangerous addresses anywhere in obj (e.g. a whole publication payload), masked, with the field they are in."""
+    out: list[dict] = []
+
+    def walk(x, where: str):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k not in skip:
+                    walk(v, f"{where}.{k}" if where else str(k))
+        elif isinstance(x, (list, tuple)):
+            for i, v in enumerate(x):
+                walk(v, f"{where}[{i}]")
+        elif isinstance(x, str) and "://" in x:
+            for f in unsafe_links(x):
+                if f["level"] == DANGEROUS:
+                    out.append({**f, "field": where})
+    walk(obj, "")
+    return out
 
 
 def checked_from_extra(extra: dict) -> dict:

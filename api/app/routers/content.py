@@ -272,11 +272,9 @@ def article_origin(a: dict) -> dict:
 
 @router.get("/articles/{aid}/versions/{vid}")
 def get_version(aid: str, vid: str, user: dict = Depends(require("read"))):
-    v = db.one("select * from article_versions where id = %s and article_id = %s", [vid, aid])
-    if v and user["role"] != "owner":
-        # round 3: the original with a secret stays in the immutable history, readable in full only by the owner
-        v = {**v, **{k: products.mask_dangerous(v[k] or "") for k in ("subtitle", "intro", "body_md")}}
-    return v
+    # round 4: the original stays in the immutable history; no answer shows a dangerous address in full, to any role
+    # (main.redact_secrets masks every content answer)
+    return db.one("select * from article_versions where id = %s and article_id = %s", [vid, aid])
 
 
 class ArticleEdit(BaseModel):

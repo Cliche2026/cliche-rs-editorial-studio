@@ -616,24 +616,26 @@ ispravnim ispravnom tacnim tacnom direktnim direktnom linkom vise manje sada sad
 """.split())
 
 
+STUDIO_BROKEN = ("nedostupan_link", "pogresan_proizvod")   # Studio's OWN check found the link technically wrong
+
+
 def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]:
-    """("link_only", []) when EVERY medium/high issue is surely a technical product link problem; ("keep", reasons)
-    otherwise. Conservative (owner 2026-12-19): a "link" issue counts only if it names a product whose link Studio did
-    not confirm (or its address), speaks of the link, names no claim (CLAIM_WORDS), AND uses no word outside TECH_WORDS,
-    the product's name and the site's name (text of the outside page never counts). Anything else keeps Dušan's recommendation,
-    with the reason shown to the owner. A keyword list alone could miss a claim written in other words."""
+    """("hold", []) or ("keep", reasons). Owner 2026-12-19, round 4: Dušan's recommendation is NEVER changed from his
+    words. "hold" only means the paid revision is not started by itself: Dušan's "revise" stays recorded and shown, and
+    the owner decides. It needs Studio's own evidence: EVERY medium/high issue is typed "link" AND points (by the
+    product's name from Milica's record or the site's name) to a link that Studio's own check found unavailable or
+    leading to another product. Words can only ADD doubt (a claim, a word that is not technical): never remove it.
+    Anything else ("keep"): the existing control decides, the paid revision runs as before."""
     serious = [i for i in issues if isinstance(i, dict) and i.get("severity") in ("medium", "high")]
     if not serious:
         return "keep", []
-    open_rows = [r for r in rows if (r.get("role") and r.get("shown") != "potvrdjen")
-                 or (not r.get("role") and r.get("shown") == "bez_linka" and not r.get("unmatched"))]
-    bad = {n for n in (product_match.fold(r["product"]) for r in open_rows) if len(n) >= 3}
-    hosts = {(r.get("url") or "").split("/")[2].removeprefix("www.") for r in open_rows if (r.get("url") or "").count("/") >= 2}
+    broken = [r for r in rows if r.get("role") and r.get("studio") in STUDIO_BROKEN]
+    bad = {n for n in (product_match.fold(r["product"]) for r in broken) if len(n) >= 3}
+    hosts = {(r.get("url") or "").split("/")[2].removeprefix("www.") for r in broken if (r.get("url") or "").count("/") >= 2}
     # only Studio's own words count: the product's name from Milica's record and the site's name (host). The page title
-    # and the address path come from the outside page, so they are never proof that a remark is only technical (owner
-    # review 2026-12-19, round 3: a title saying "izaziva osip" must not make "osip" a technical word)
+    # and the address path come from the outside page, so they are never proof that a remark is only technical
     known = set(TECH_WORDS)
-    for r in open_rows:
+    for r in broken:
         known |= set(product_match.fold(str(r["product"])).split())
     for h in hosts:
         known |= set(product_match.fold(h.replace(".", " ").replace("-", " ")).split())
@@ -642,23 +644,24 @@ def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]
         raw = " ".join(str(i.get(k) or "") for k in ("location", "problem", "suggestion"))
         about = " " + product_match.fold(raw) + " "
         if product_match.fold(str(i.get("type") or "")) not in LINK_ISSUE_TYPES:
-            return "keep", []          # an ordinary serious problem: the existing control decides, as before
+            return "keep", []          # an ordinary serious problem (also in a mixed list): the existing control decides
         claim = [w.strip() for w in CLAIM_WORDS if re.search(r"(?<![a-z0-9])" + re.escape(w), about)] + (["%"] if "%" in raw else [])
         words = set(product_match.fold(re.sub(r"https?://\S+", " ", raw)).split())
         other = sorted(w for w in words if w not in known and not w.isdigit() and len(w) > 1)
-        if claim:
+        if not (any(n in about for n in bad) or any(h and h in raw.lower() for h in hosts)):
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali se ne odnosi na link koji je Studio sam utvrdio kao "
+                          f"neispravan")
+        elif claim:
             doubts.append(f"„{raw[:120]}“ je označeno kao link, ali pominje tvrdnju u tekstu ({', '.join(claim[:3])})")
-        elif not (any(n in about for n in bad) or any(h and h in raw.lower() for h in hosts)):
-            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali ne imenuje proizvod čiji link nije potvrđen")
         elif not any(re.search(r"(?<![a-z0-9])" + re.escape(w), about) for w in LINK_WORDS):
             doubts.append(f"„{raw[:120]}“ je označeno kao link, ali ne opisuje problem linka")
         elif other:
             doubts.append(f"„{raw[:120]}“ je označeno kao link, ali sadrži opis koji nije samo tehnički ({', '.join(other[:4])})")
-    return ("keep", doubts) if doubts else ("link_only", [])
+    return ("keep", doubts) if doubts else ("hold", [])
 
 
 def only_link_issues(issues: list, review_items: list) -> bool:
-    return link_issue_decision(issues, review_items)[0] == "link_only"
+    return link_issue_decision(issues, review_items)[0] == "hold"
 
 def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, deterministic_only: bool = False,
            execution_id: str | None = None) -> dict:
@@ -711,6 +714,7 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     if checks.blocking(det) and rec == "pass":
         rec = "revise"
     link_meta = {}
+    hold = False
     if a["kind"] == "article":
         now = datetime.now(timezone.utc).isoformat()
         review_items = link_review((v["extra"] or {}).get("products") or [], o.get("product_review") or [], now)
@@ -720,12 +724,14 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         # doubt Dušan's recommendation stays as he gave it, with the reason shown to the owner
         if rec == "revise" and not checks.blocking(det):
             decision, doubts = link_issue_decision(o.get("issues") or [], review_items)
-            if decision == "link_only":
-                rec = "pass"
-                link_meta["qc_link_note"] = ("Kontrola kvaliteta je tražila doradu samo zbog linkova proizvoda; dorada nije "
-                                             "pokrenuta (pravilo vlasnika). Pogledaj „Brendovi i proizvodi u tekstu“.")
+            if decision == "hold":
+                hold = True
+                link_meta["qc_link_note"] = ("Dušan preporučuje doradu (revise) i ta preporuka ostaje. Svi njegovi ozbiljni "
+                                             "nalazi odnose se na linkove koje je i Studio utvrdio kao neispravne, pa plaćena "
+                                             "dorada nije pokrenuta sama (pravilo vlasnika); odluka je tvoja: „Traži izmene“ "
+                                             "ili ispravka kroz „Izmeni tekst“. Pogledaj „Brendovi i proizvodi u tekstu“.")
             elif doubts:
-                link_meta["qc_link_note"] = ("Preporuka kontrole je zadržana: " + "; ".join(doubts[:3]) + ".")
+                link_meta["qc_link_note"] = ("Preporuka kontrole je zadržana i dorada ide: " + "; ".join(doubts[:3]) + ".")
     max_rev = int(db.setting("qc_max_revisions", 2))
     with db.tx() as c:
         c.execute("""insert into quality_reviews(article_version_id, run_id, scores, issues, deterministic_checks, risk_level,
@@ -735,6 +741,10 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         if link_meta:
             c.execute("update articles set meta = (meta - 'qc_link_note') || %s where id = %s", [_j(link_meta), article_id])
         if rec == "pass":
+            c.execute("update articles set state = 'visuals' where id = %s", [article_id])
+            nxt = "visuals"
+        elif rec == "revise" and hold:
+            # Dušan's "revise" is recorded unchanged; only the paid revision waits for the owner (note above)
             c.execute("update articles set state = 'visuals' where id = %s", [article_id])
             nxt = "visuals"
         elif rec == "revise" and a["revision_count"] < max_rev:

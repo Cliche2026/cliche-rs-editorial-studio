@@ -541,7 +541,7 @@ def presentation(meeting_id: str) -> dict:
         if (links := link_warning(a["id"], meta)):
             warnings.append({"kind": "product_links", "text": links})
         from . import publishing as pub   # local: publishing is imported here lazily elsewhere too
-        if (risky := pub.unsafe_links_of(db.one("""select subtitle, intro, body_md, extra from article_versions
+        if (risky := pub.unsafe_links_of(db.one(f"""select {pub.PUBLISHED_FIELDS} from article_versions
                                                   where id = (select current_version_id from articles where id = %s)""", [a["id"]]))):
             danger = any(u["level"] == "opasno" for u in risky)
             warnings.append({"kind": "unsafe_links", "text": ("Link sa tajnim podatkom ili privatnom adresom: " if danger else

@@ -46,8 +46,13 @@ def unsafe_links_of(version: dict | None) -> list[dict]:
     (secret, credentials, private/local address) or "provera" (may hold a secret). Studio never removes them."""
     if not version:
         return []
-    return products.unsafe_links(version.get("subtitle") or "", version.get("intro") or "", version.get("body_md") or "",
+    # every field that goes to the portal (round 4): not only the text, also title, SEO fields, slug and tags
+    fields = [version.get(k) or "" for k in ("headline", "subtitle", "intro", "body_md", "seo_title", "meta_description", "slug")]
+    return products.unsafe_links(*fields, *(version.get("tags") or []),
                                  checked=products.checked_from_extra(version.get("extra") or {}))
+
+
+PUBLISHED_FIELDS = "headline, subtitle, intro, body_md, seo_title, meta_description, slug, tags, extra"
 
 
 def _list(found: list[dict]) -> str:
@@ -66,10 +71,11 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
             raise NotFound("Tekst ne postoji.")
         if a["state"] != "awaiting_approval":
             raise ApprovalError(f"Tekst nije u stanju za odobrenje (trenutno: {a['state']}).")
-        v = c.execute("select subtitle, intro, body_md, extra from article_versions where id = %s",
-                      [a["current_version_id"]]).fetchone()
+        v = c.execute(f"select {PUBLISHED_FIELDS} from article_versions where id = %s", [a["current_version_id"]]).fetchone()
         unsafe = unsafe_links_of(v)
-        danger = [u for u in unsafe if u["level"] == products.DANGEROUS]
+        danger = [u for u in unsafe if u["level"] == products.DANGEROUS] + products.dangerous_in(c.execute(
+            """select credit, caption, alt_text, source_url, source_page_url from visual_assets where article_id = %s and active
+               and social_post_id is null and format in ('web_featured', 'web_inline', 'web_embed')""", [article_id]).fetchall())
         review = [u for u in unsafe if u["level"] != products.DANGEROUS]
         if danger:
             raise ApprovalError("Tekst ima link sa tajnim podatkom ili privatnom adresom, koji ne sme na portal: "
@@ -231,6 +237,11 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
             raise NotFound("Objava ne postoji.")
         if s["state"] not in ("awaiting_approval", "draft"):
             raise ApprovalError(f"Objava nije u stanju za odobrenje ({s['state']}).")
+        danger = products.dangerous_in({"caption": s["caption"], "hashtags": s["hashtags"], "slides": s["slides"],
+                                        "link_url": s["link_url"]})
+        if danger:   # round 4: the same rule for social posts (single, "Odobri sve" and scheduled all pass here)
+            raise ApprovalError("Objava ima link sa tajnim podatkom ili privatnom adresom: " + _list(danger)
+                                + ". Izmeni objavu, pa je odobri ponovo.")
         h = c.execute("select social_post_hash(%s) h", [post_id]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, social_post_id, social_version_no, channel, content_hash,
                           decision, comment, approver_id, scheduled_for) values ('social_post', %s, %s, %s, %s, %s, 'approved', %s, %s, %s)
@@ -319,16 +330,14 @@ def process_job(job_id: str, worker: str = "api") -> dict:
     if not gate["ok"]:
         return gate
     job = db.one("select * from publication_jobs where id = %s", [job_id])
-    if job["content_type"] == "article" and job.get("article_version_id"):
-        # round 3: last line of defence for versions approved before the rule (or by any other path): a dangerous link
-        # stops the publication before anything leaves the server; the owner is told, nothing is changed in the text
-        danger = [u for u in unsafe_links_of(db.one("select subtitle, intro, body_md, extra from article_versions where id = %s",
-                                                    [job["article_version_id"]])) if u["level"] == products.DANGEROUS]
-        if danger:
-            db.exec("select fail_publication_job(%s, %s, true)", [job_id, ("nebezbedan link u tekstu: " + _list(danger))[:500]])
-            notify.send("Objava zaustavljena", "Tekst ima link sa tajnim podatkom ili privatnom adresom. Ukloni ga kroz "
-                        "„Izmeni tekst“ i odobri ponovo.", "error", "/approvals")
-            return {"ok": False, "reason": "unsafe_link", "error": _list(danger)}
+    # rounds 3-4: last line of defence, on exactly what would be sent (every field of the payload, article or social
+    # post): a dangerous address stops the publication before anything leaves the server. The text is not changed.
+    danger = products.dangerous_in(gate["payload"] or {}, skip=("path", "idempotency_key", "hash", "sources"))  # sources: never sent
+    if danger:
+        db.exec("select fail_publication_job(%s, %s, true)", [job_id, ("nebezbedan link: " + _list(danger))[:500]])
+        notify.send("Objava zaustavljena", "Sadržaj ima link sa tajnim podatkom ili privatnom adresom. Izmeni ga i "
+                    "odobri ponovo.", "error", "/approvals")
+        return {"ok": False, "reason": "unsafe_link", "error": _list(danger)}
     # configuration problems are found BEFORE the job counts as sent: nothing left the server, so the outcome is a
     # definite failure that can be retried after the fix, never an "unknown" that needs reconciling (review 3)
     try:
