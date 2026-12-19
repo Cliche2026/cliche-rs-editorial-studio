@@ -326,3 +326,12 @@ Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additi
   photo test report is scrubbed in values and keys before it is stored or shown.
 - A GTIN-only and an MPN-only record of the same page/name/variant stay separate rows (only a shared identifier, or
   none on either side, joins a row); such a page is offered without the "earlier success" bonus.
+
+### Fourth review (owner, 2026-12-19)
+- No environment I can reach has 027 recorded (local demo/test: 026 only); production unknown. 027 was never released,
+  so it is still the place for the new table: `brand_library_runs` (run_id primary key) makes a re-save atomic.
+- `record()`: saved true / false / None (unknown after a lost answer, never "nothing written"); parallel saves of one
+  search write once; a search with no check is claimed too.
+- A photo answering 429, or 503 + Retry-After (also after a redirect), pauses the answering domain for the asked time.
+- Active pauses: the longest running pause of a key wins; only a later success or "Probaj ponovo" ends one early, never
+  a Retry-After, robots.txt or 429 pause.

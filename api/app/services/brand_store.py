@@ -183,15 +183,29 @@ def load(v: dict, mode: str = "produkcija") -> bl.SearchMemory:
         return _load_minimal(v, mode, why)
 
 
-def _active_pauses() -> dict:
+def active_pause_rows() -> dict[str, dict]:
+    """The pause in force for every key, read by the search and the Brendovi screen (fourth review, point 3).
+    Several pauses of one key (e.g. two parallel requests that got different Retry-After values) never shorten each
+    other: the LONGEST one still running wins. A pause ends early only by an explicit later success or the owner's
+    "Probaj ponovo" — and never one the site itself asked for (Retry-After), nor a robots.txt or 429 pause."""
     out = {}
-    for r in db.all("""select distinct on (pause_key) pause_key, pause_level, pause_until, outcome, note
-                         from source_checks
-                        where mode = 'produkcija' and pause_key is not null
-                        order by pause_key, created_at desc"""):
-        if r["pause_until"] and r["pause_until"] > datetime.now(timezone.utc):
-            out[r["pause_key"]] = {"until": r["pause_until"], "level": r["pause_level"], "outcome": r["outcome"], "note": r["note"]}
+    for r in db.all("""
+        with clears as (select pause_key, max(created_at) at from source_checks
+                         where mode = 'produkcija' and pause_key is not null and outcome in ('uspeh', 'rucno')
+                         group by pause_key)
+        select distinct on (s.pause_key) s.pause_key, s.pause_level, s.pause_until, s.outcome, s.note, s.retry_after_s, s.created_at
+          from source_checks s left join clears c on c.pause_key = s.pause_key
+         where s.mode = 'produkcija' and s.pause_key is not null and s.pause_until > now()
+           and (s.retry_after_s is not null or s.outcome in ('previse_zahteva', 'robots')
+                or s.created_at > coalesce(c.at, '-infinity'))
+         order by s.pause_key, s.pause_until desc"""):
+        out[r["pause_key"]] = r
     return out
+
+
+def _active_pauses() -> dict:
+    return {k: {"until": r["pause_until"], "level": r["pause_level"], "outcome": r["outcome"], "note": r["note"]}
+            for k, r in active_pause_rows().items()}
 
 
 def _load_minimal(v: dict, mode: str, why: str) -> bl.SearchMemory:
@@ -281,29 +295,59 @@ def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
     successes and failures, remembers product pages that worked and new sources Nina met. A test writes only its own
     rows (mode "test"): no pause, no counter, no new source. Never raises: the library must never stop Nina.
 
-    Third review, point 3: everything is written in ONE transaction. The answer says honestly what happened:
-    saved=True with the counts, or saved=False with the error and ZERO counts (a rolled-back write saved nothing).
-    A short database hiccup (lost connection, deadlock, serialization) is retried once; the search's run_id on its
-    checks makes a retry safe: if the first attempt was in fact committed, nothing is written twice."""
+    Everything is written in ONE transaction that first claims the search's run_id in brand_library_runs (primary
+    key, fourth review, point 2): a second save of the same search — in parallel or later — waits for the first and
+    then writes nothing, also for a search that produced no check at all. The answer is honest:
+      saved=True  — written now, or already written before (already_saved, with the counts stored then);
+      saved=False — rolled back for certain, nothing of it is in the library;
+      saved=None  — unknown (the database could not be asked again after a lost answer): never reported as
+                    "nothing written"; saving the same search again later is safe."""
     if memory is None:
         return {}
     last = ""
-    for attempt in (1, 2):
+    for _attempt in (1, 2):
         done = {"checks": 0, "pages": 0, "sources": 0}
         try:
             with db.tx() as c:
-                if db.val("select exists(select 1 from source_checks where run_id = %s)", [memory.run_id], c):
-                    return {**done, "saved": True, "already_saved": True}
+                claimed = db.val("""insert into brand_library_runs(run_id, mode, article_id) values (%s, %s, %s)
+                                    on conflict (run_id) do nothing returning true""",
+                                 [memory.run_id, memory.mode, memory.article_id], c)
+                if not claimed:
+                    return _already(memory.run_id)
                 _record(c, memory, searches, v, done)
+                db.exec("update brand_library_runs set checks = %s, pages = %s, sources = %s where run_id = %s",
+                        [done["checks"], done["pages"], done["sources"], memory.run_id], c)
             return {**done, "saved": True}
         except (psycopg.OperationalError, psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected) as e:
             last = f"{type(e).__name__}: {bl.scrub(str(e))[:160]}"
+            # the answer may have been lost after the commit: ask the database before trying again
+            known = _was_saved(memory.run_id)
+            if known is True:
+                return _already(memory.run_id)
+            if known is None:
+                return {"checks": 0, "pages": 0, "sources": 0, "saved": None,
+                        "error": f"ishod upisa u biblioteku brendova nije poznat ({last}); ponovni upis iste pretrage je "
+                                 "bezbedan i ništa ne duplira"}
             continue
         except Exception as e:  # noqa: BLE001
             last = f"{type(e).__name__}: {bl.scrub(str(e))[:160]}"
             break
     return {"checks": 0, "pages": 0, "sources": 0, "saved": False,
             "error": f"biblioteka brendova nije sačuvala ovu pretragu ({last}); ništa iz nje nije upisano"}
+
+
+def _was_saved(run_id: str) -> bool | None:
+    """Whether this search's save is committed (True/False), or None when the database can't be asked."""
+    try:
+        return bool(db.val("select exists(select 1 from brand_library_runs where run_id = %s)", [run_id]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _already(run_id: str) -> dict:
+    r = db.one("select checks, pages, sources from brand_library_runs where run_id = %s", [run_id]) or {}
+    return {"checks": r.get("checks", 0), "pages": r.get("pages", 0), "sources": r.get("sources", 0),
+            "saved": True, "already_saved": True}
 
 
 def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> None:
@@ -407,12 +451,21 @@ def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> 
             if r.get("stage") != "preuzimanje" or not r.get("image_url"):
                 continue
             outcome, code, retry = bl.outcome_of(r.get("reason") or "")
-            if outcome not in ("nije_pronadjeno", "odbijeno", "zastita") or not bl.clean_url(r["image_url"]):
+            # fourth review, point 3: a photo address that answered 429, or 503 with Retry-After, pauses the DOMAIN
+            # that answered (after a redirect: the target) for the time the site asked
+            wait = outcome == "previse_zahteva" or (outcome == "greska_servera" and retry is not None)
+            if not wait and (outcome not in ("nije_pronadjeno", "odbijeno", "zastita") or not bl.clean_url(r["image_url"])):
                 continue
-            key = bl.pause_key("fotografija", r["image_url"])
-            _check_row(c, memory, bid, None, None, r["image_url"], "fotografija", outcome, code=code, note=r.get("reason") or "",
-                       pause_level="fotografija" if prod else None, pause_key=key if prod else None,
-                       pause_s=bl.pause_for("fotografija", outcome, streak=_streak(key, c)) if prod else None)
+            if wait:
+                who = bl.answering_host(r.get("reason") or "") or bl.host_of(r["image_url"])
+                key = bl.pause_key("domen", f"https://{who}/")
+                level, pause_s = "domen", bl.pause_for("domen", outcome, streak=_streak(key, c), retry_after=retry)
+            else:
+                key = bl.pause_key("fotografija", r["image_url"])
+                level, pause_s = "fotografija", bl.pause_for("fotografija", outcome, streak=_streak(key, c))
+            _check_row(c, memory, bid, None, None, r["image_url"], "fotografija", outcome, code=code, retry=retry,
+                       note=r.get("reason") or "", pause_level=level if prod else None, pause_key=key if prod else None,
+                       pause_s=pause_s if prod else None)
             done["checks"] += 1
         if prod:
             for sid, res in host_result.items():

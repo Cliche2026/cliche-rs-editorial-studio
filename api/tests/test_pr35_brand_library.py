@@ -446,7 +446,7 @@ def test_migration_026_is_additive_rerunnable_and_rolls_back():
     with db.tx() as cn:
         cn.execute("set local cliche.potvrda_brisanja = 'BRISEM_BIBLIOTEKU'")
         cn.execute(down.replace("begin;", "").replace("commit;", ""))
-    assert db.val("select count(*) from information_schema.tables where table_schema = 'public'") == before - 4
+    assert db.val("select count(*) from information_schema.tables where table_schema = 'public'") == before - 5
     assert db.val("select count(*) from visual_assets") >= 1
     assert db.val("select count(*) from schema_migrations where version in ('026_brand_library', '027_brand_library_upgrade')") == 0
     up = (MIG_DIR / "027_brand_library_upgrade.sql").read_text()

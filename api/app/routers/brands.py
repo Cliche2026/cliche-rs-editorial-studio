@@ -46,13 +46,7 @@ def _origin(user: dict) -> str:
 
 
 def _active_pauses() -> dict[str, dict]:
-    out = {}
-    for r in db.all("""select distinct on (pause_key) pause_key, pause_level, pause_until, outcome, note, retry_after_s, created_at
-                         from source_checks where mode = 'produkcija' and pause_key is not null
-                        order by pause_key, created_at desc"""):
-        if r["pause_until"] and r["pause_until"] > datetime.now(timezone.utc):
-            out[r["pause_key"]] = r
-    return out
+    return brand_store.active_pause_rows()   # the longest running pause of each key (fourth review, point 3)
 
 
 def _key_path(k: str) -> str | None:
@@ -579,7 +573,7 @@ def retry(source_id: str, user: dict = Depends(require("sources"))):
     if s["path_prefix"]:   # a section's source does not lift a pause of the whole domain (other sources share it)
         pauses = {k: r for k, r in pauses.items() if r["pause_level"] != "domen"}
     kept = {k: ("robots.txt pravilo sajta" if r["outcome"] == "robots" else "sajt je tražio da se sačeka (Retry-After)")
-            for k, r in pauses.items() if r["outcome"] in ("robots", "previse_zahteva")}
+            for k, r in pauses.items() if r["outcome"] in ("robots", "previse_zahteva") or r.get("retry_after_s") is not None}
     clear = {k: r for k, r in pauses.items() if k not in kept}
     if not clear:
         if kept:

@@ -117,5 +117,5 @@ def empty_brand_library():
     what another test's simulated sites taught it."""
     from app import db
     assert_isolated_test_db()
-    db.exec("truncate source_checks, brand_product_pages, brand_sources, brands")
+    db.exec("truncate brand_library_runs, source_checks, brand_product_pages, brand_sources, brands")
     yield

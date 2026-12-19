@@ -46,6 +46,7 @@ def reset() -> dict:
         # PR 35: the brand library (brands, sources, product pages, production history, the owner's confirmations and
         # rights records) is knowledge, not test content: it stays. Only the photo test's own rows go.
         c.execute("delete from source_checks where mode = 'test'")
+        c.execute("delete from brand_library_runs where mode = 'test'")
         db.audit("system", None, "content.reset", "studio", None, {"removed": before}, conn=c)
     storage = Path(get_settings().storage_dir)
     for sub in ("assets", "previews"):

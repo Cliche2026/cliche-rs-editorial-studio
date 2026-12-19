@@ -16,6 +16,7 @@ begin
     raise exception 'Biblioteka nije obrisana: nedostaje potvrda (cliche.potvrda_brisanja). Prvo odobrenje vlasnice i rezervna kopija.';
   end if;
 end $$;
+drop table if exists brand_library_runs;
 drop table if exists source_checks;
 drop table if exists brand_product_pages;
 drop table if exists brand_sources;

@@ -66,6 +66,17 @@ alter table source_checks alter column retry_after_s type bigint;
 -- the search that wrote a check (third review, point 3): a repeated save of one search never writes it twice
 alter table source_checks add column if not exists run_id uuid;
 create index if not exists source_checks_run on source_checks(run_id) where run_id is not null;
+-- one row per saved search (fourth review, point 2): the primary key makes a second save of the same search wait for
+-- the first and then write nothing — atomic, also for a search that wrote no check
+create table if not exists brand_library_runs (
+  run_id uuid primary key,
+  mode text not null check (mode in ('produkcija', 'test')),
+  article_id uuid,
+  checks int not null default 0,
+  pages int not null default 0,
+  sources int not null default 0,
+  saved_at timestamptz not null default now()
+);
 -- active pauses are read by key and end time (a long Retry-After must stay active however old its row is)
 create index if not exists source_checks_pause_until on source_checks(pause_key, created_at desc) where pause_until is not null;
 
@@ -94,7 +105,8 @@ begin
                                       ('source_checks', 'run_id'))) <> 8
      or (select data_type from information_schema.columns where table_schema = 'public' and table_name = 'source_checks'
            and column_name = 'retry_after_s') <> 'bigint'
-     or (select count(*) from pg_constraint where conrelid = 'brand_product_pages'::regclass and contype = 'u') <> 1 then
+     or (select count(*) from pg_constraint where conrelid = 'brand_product_pages'::regclass and contype = 'u') <> 1
+     or to_regclass('public.brand_library_runs') is null then
     raise exception 'Biblioteka brendova (027): struktura nije ispravna posle nadogradnje; ništa nije promenjeno.';
   end if;
 end $$;
