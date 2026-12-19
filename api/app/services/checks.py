@@ -96,11 +96,11 @@ def run(v: dict, kind: str = "article") -> list[dict]:
         bad = [f"{(p.get('brand') or '')} {(p.get('name') or '')}".strip() + f": {STATUS_LABEL.get(p['status'], p['status'])}"
                for p in prods if p["status"] in WARN_STATUSES or (p["status"] == "bez_linka" and p.get("unreported"))]
         out.append(_c("product_links", not bad, "low", ("Linkovi proizvoda za proveru: " + "; ".join(bad[:5])) if bad else "OK"))
-        # owner 2026-12-19: a visible link with credentials, a secret parameter or a private address waits for her
-        # decision at approval; here it is only shown (low: never a paid revision)
+        # owner 2026-12-19: a dangerous link (secret, private address) blocks approval until removed; one that may hold
+        # a secret waits for her look. Here it is only shown (low: never a paid revision, never a change to the text)
         risky = unsafe_links(v.get("subtitle") or "", v.get("intro") or "", body, checked=checked_from_extra(extra))
         out.append(_c("unsafe_links", not risky, "low",
-                      ("Linkovi za odluku vlasnika pre objave: " + "; ".join(f"{u['text']} ({', '.join(u['reasons'])})" for u in risky[:3]))
+                      ("Linkovi pre objave: " + "; ".join(f"{u['text']} ({u['level']}: {', '.join(u['reasons'])})" for u in risky[:3]))
                       if risky else "OK"))
         if v.get("section_slug") == "cliche-people":
             out.append(_c("interview_material", bool((v.get("extra") or {}).get("transcript_ref")), "high",

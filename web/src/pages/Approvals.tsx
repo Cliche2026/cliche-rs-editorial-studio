@@ -48,6 +48,8 @@ export function ApprovalDetail() {
   const act = (path: string, body: any = {}) => a.run(async () => { await post(path, body); refresh(); });
   const canApprove = can(u, "approve");
   const inReview = ["awaiting_approval", "needs_human_decision"].includes(art.state);
+  const danger = (data.unsafe_links || []).filter((x: any) => x.level === "opasno");
+  const toReview = (data.unsafe_links || []).filter((x: any) => x.level !== "opasno");
   const working = ["writing", "qc_review", "revision", "visuals", "social_prep"].includes(art.state);
   const primary = data.assets.find((x: any) => x.active && x.is_primary) || data.assets.find((x: any) => x.active);
   const review = data.reviews[0];
@@ -127,17 +129,20 @@ export function ApprovalDetail() {
         <aside className="space-y-4 lg:sticky lg:top-4 self-start">
           {canApprove && inReview && <Card title="Odluka">
             {data.origin && <p className={`text-xs mb-3 ${data.origin.by === "user" || data.origin.by === "schedule" ? "text-[var(--color-muted)]" : "text-[var(--color-err)]"}`}>{data.origin.label}</p>}
-            {data.unsafe_links?.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328] px-3 py-2">
-              <b>Linkovi koje treba proveriti pre objave.</b> Studio ih nije menjao ni uklonio; možeš ih ukloniti kroz „Izmeni tekst“ (izvorni tekst ostaje u verzijama).
-              <ul className="list-disc ml-4 mt-1">{data.unsafe_links.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul>
+            {danger.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328] px-3 py-2">
+              <b>Link sa tajnim podatkom ili privatnom adresom ne sme na portal.</b> Ukloni tajni deo ili zameni link kroz „Izmeni tekst“; original ostaje u zaštićenoj istoriji verzija. Do tada odobrenje nije moguće.
+              <ul className="list-disc ml-4 mt-1">{danger.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul></div>}
+            {toReview.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
+              <b>Linkovi koje treba pogledati pre objave.</b> Mogu sadržati tajni podatak; Studio ih nije menjao.
+              <ul className="list-disc ml-4 mt-1">{toReview.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul>
               <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okUnsafe} onChange={e => setOkUnsafe(e.target.checked)} />
-                <span>Proverila sam ove linkove i odobravam objavu sa njima.</span></label></div>}
+                <span>Pogledala sam ove linkove: nema tajnih podataka.</span></label></div>}
             <label className="label">Termin objave na sajtu</label>
             <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
             <div className="grid gap-2">
-              <button className="btn btn-primary justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment, confirm_unsafe_links: okUnsafe })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
-              <button className="btn btn-gold justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, confirm_unsafe_links: okUnsafe })}>{t("publishNow")}</button>
-              <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { comment, confirm_unsafe_links: okUnsafe })}>Samo odobri (zakaži kasnije)</button>
+              <button className="btn btn-primary justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment, confirm_link_review: okUnsafe })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+              <button className="btn btn-gold justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, confirm_link_review: okUnsafe })}>{t("publishNow")}</button>
+              <button className="btn btn-ghost justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { comment, confirm_link_review: okUnsafe })}>Samo odobri (zakaži kasnije)</button>
             </div>
             <textarea className="input mt-4" rows={3} placeholder="Komentar ili uputstvo za izmene…" value={comment} onChange={e => setComment(e.target.value)} />
             <div className="grid grid-cols-2 gap-2 mt-2">

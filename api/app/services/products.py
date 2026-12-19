@@ -71,7 +71,10 @@ def mask(url: str) -> str:
     except ValueError:
         return ""
     netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
-    return photo_checks.safe_url(urlunsplit((p.scheme, netloc, p.path, p.query, "")))
+    # also the names safe_url does not know (password, refresh_token, client_secret, otp …: round 3)
+    query = "&".join((part.split("=", 1)[0] + "=…") if part.split("=", 1)[0].lower() in SECRET_KEYS | MAYBE_SECRET_KEYS
+                     and "=" in part else part for part in p.query.split("&")) if p.query else ""
+    return photo_checks.safe_url(urlunsplit((p.scheme, netloc, p.path, query, "")))
 
 
 def open_link(url: str, limit: int = LINK_LIMIT, stats: dict | None = None, deadline: float | None = None) -> dict:
@@ -447,17 +450,23 @@ def summary(prods: list[dict], cites: list[dict]) -> dict:
 
 
 # ------------------------------------------------------------------ links that must not reach the portal unnoticed
-SECRET_KEYS = {"token", "access_token", "id_token", "auth", "authorization", "sig", "signature", "apikey", "api_key", "key",
-               "password", "passwd", "pass", "pwd", "secret", "session", "sid", "jwt", "hmac", "x-amz-signature",
-               "x-amz-credential", "x-goog-signature", "x-goog-credential"}
+# a value under these names is a secret: the link never goes to the portal as it is (owner 2026-12-19, round 3)
+SECRET_KEYS = {"token", "access_token", "refresh_token", "id_token", "auth_token", "authorization", "signature",
+               "apikey", "api_key", "password", "passwd", "pwd", "secret", "client_secret", "jwt", "hmac",
+               "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential"}
+# these names are often harmless (?key=leto, ?session=jesen) but may hold a secret: a person looks before approval
+MAYBE_SECRET_KEYS = {"key", "auth", "pass", "sid", "session", "sessionid", "sig", "code", "otp", "ticket"}
 LOCAL_SUFFIX = (".local", ".internal", ".lan", ".localhost", ".intranet", ".corp", ".home.arpa")
+DANGEROUS, REVIEW = "opasno", "provera"
 
 
 def unsafe_links(*texts: str, checked: dict | None = None) -> list[dict]:
-    """Visible links that must not go to the public portal without the owner's explicit decision (owner 2026-12-19):
-    a user name or password in the address, a secret parameter (token, signature, key, session), a private, local or
-    loopback address, or an address Studio refused as unsafe when it checked the text (checked: norm -> {"kind"}).
-    Nothing is removed: the list is shown to the owner and approval asks for her confirmation."""
+    """Visible links that must not reach the public portal as they are (owner 2026-12-19). Each finding has a level:
+    "opasno" = a user name or password in the address, a value under a secret name (token, signature, password, API
+    key), a private/local/loopback address, or an address Studio's check found leading into a private network: approval
+    is refused until the link is removed or replaced (the original stays in the immutable version history);
+    "provera" = a name that may hold a secret, an address Studio refused for another reason, or one it cannot read:
+    the owner confirms after looking. Nothing is removed by Studio; addresses are shown masked."""
     out, seen = [], set()
     for text in texts:
         for m in LINK.finditer(text or ""):
@@ -465,31 +474,45 @@ def unsafe_links(*texts: str, checked: dict | None = None) -> list[dict]:
             n = norm(url)
             if n in seen:
                 continue
-            reasons = []
+            danger, review = [], []
             try:
                 u = urlsplit(url)
                 host = (u.hostname or "").lower()
                 if u.username or u.password:
-                    reasons.append("korisničko ime ili lozinka u adresi")
+                    danger.append("korisničko ime ili lozinka u adresi")
             except ValueError:
                 u, host = None, ""
-                reasons.append("neispravna adresa")
+                review.append("neispravna adresa")
             if u is not None:
-                if any(k.lower() in SECRET_KEYS for k, _ in parse_qsl(u.query, keep_blank_values=True)):
-                    reasons.append("poverljiv parametar u adresi (token, potpis, ključ ili sesija)")
+                params = parse_qsl(u.query, keep_blank_values=True) + parse_qsl(u.fragment, keep_blank_values=True)
+                if any(k.lower() in SECRET_KEYS and v.strip() for k, v in params):
+                    danger.append("tajni podatak u adresi (token, potpis, lozinka ili ključ)")
+                elif any(k.lower() in SECRET_KEYS | MAYBE_SECRET_KEYS for k, _ in params):
+                    review.append("parametar koji može biti tajni podatak (ključ, sesija, kod)")
                 try:
                     ip = ipaddress.ip_address(host.strip("[]"))
                     if not ip.is_global:
-                        reasons.append("privatna ili lokalna IP adresa")
+                        danger.append("privatna ili lokalna IP adresa")
                 except ValueError:
-                    if host == "localhost" or host.endswith(LOCAL_SUFFIX) or "." not in host:
-                        reasons.append("lokalna adresa, nije javni sajt")
-            if ((checked or {}).get(n) or {}).get("kind") == "unsafe":
-                reasons.append("Studio je adresu odbio kao nebezbednu pri proveri")
-            if reasons:
+                    if host == "localhost" or host.endswith(LOCAL_SUFFIX) or (host and "." not in host):
+                        danger.append("lokalna adresa, nije javni sajt")
+            chk = (checked or {}).get(n) or {}
+            if chk.get("kind") == "unsafe":
+                code = str(chk.get("code") or "")
+                (danger if "privatnu mrežu" in code else review).append(
+                    "Studio je adresu odbio kao nebezbednu pri proveri" + (f" ({code[:80]})" if code else ""))
+            if danger or review:
                 seen.add(n)
-                out.append({"text": m.group(1)[:80], "url": mask(url), "reasons": reasons})
+                out.append({"text": m.group(1)[:80], "url": mask(url), "level": DANGEROUS if danger else REVIEW,
+                            "reasons": danger + review})
     return out
+
+
+def mask_dangerous(text: str) -> str:
+    """The text with every dangerous link's address masked (for showing old versions to people other than the owner)."""
+    bad = {norm(m.group(2)) for m in LINK.finditer(text or "") if unsafe_links(m.group(0))
+           and unsafe_links(m.group(0))[0]["level"] == DANGEROUS}
+    return LINK.sub(lambda m: f"[{m.group(1)}]({mask(m.group(2))})" if norm(m.group(2)) in bad else m.group(0), text or "")
 
 
 def checked_from_extra(extra: dict) -> dict:

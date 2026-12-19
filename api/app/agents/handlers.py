@@ -593,7 +593,7 @@ def link_review(prods: list, qc_items: list, reviewed_at: str = "") -> list[dict
 
 # The only words a purely technical link problem needs (folded: no accents). Owner 2026-12-19, second review: a "link"
 # issue becomes a warning instead of a paid revision ONLY when every word of it is one of these, a word of the product's
-# name, of the page title Studio read, or of the link's address. Any other word ("izaziva osip", "kaže da leči") means
+# name (Milica's record) or of the site's name. Never words of the outside page (title, address path). Any other word ("izaziva osip", "kaže da leči") means
 # Studio cannot be sure it is only a technical link problem, and Dušan's recommendation stays.
 TECH_WORDS = set("""
 link linka linku linkom linkovi linkova linkove url urla adresa adresu adrese adresi stranica stranicu stranice stranici
@@ -620,7 +620,7 @@ def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]
     """("link_only", []) when EVERY medium/high issue is surely a technical product link problem; ("keep", reasons)
     otherwise. Conservative (owner 2026-12-19): a "link" issue counts only if it names a product whose link Studio did
     not confirm (or its address), speaks of the link, names no claim (CLAIM_WORDS), AND uses no word outside TECH_WORDS,
-    the product's name, the page title Studio read and the link's address. Anything else keeps Dušan's recommendation,
+    the product's name and the site's name (text of the outside page never counts). Anything else keeps Dušan's recommendation,
     with the reason shown to the owner. A keyword list alone could miss a claim written in other words."""
     serious = [i for i in issues if isinstance(i, dict) and i.get("severity") in ("medium", "high")]
     if not serious:
@@ -629,9 +629,14 @@ def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]
                  or (not r.get("role") and r.get("shown") == "bez_linka" and not r.get("unmatched"))]
     bad = {n for n in (product_match.fold(r["product"]) for r in open_rows) if len(n) >= 3}
     hosts = {(r.get("url") or "").split("/")[2].removeprefix("www.") for r in open_rows if (r.get("url") or "").count("/") >= 2}
+    # only Studio's own words count: the product's name from Milica's record and the site's name (host). The page title
+    # and the address path come from the outside page, so they are never proof that a remark is only technical (owner
+    # review 2026-12-19, round 3: a title saying "izaziva osip" must not make "osip" a technical word)
     known = set(TECH_WORDS)
     for r in open_rows:
-        known |= set(product_match.fold(f"{r['product']} {r.get('title') or ''} {r.get('url') or ''}").split())
+        known |= set(product_match.fold(str(r["product"])).split())
+    for h in hosts:
+        known |= set(product_match.fold(h.replace(".", " ").replace("-", " ")).split())
     doubts: list[str] = []
     for i in serious:
         raw = " ".join(str(i.get(k) or "") for k in ("location", "problem", "suggestion"))

@@ -272,7 +272,11 @@ def article_origin(a: dict) -> dict:
 
 @router.get("/articles/{aid}/versions/{vid}")
 def get_version(aid: str, vid: str, user: dict = Depends(require("read"))):
-    return db.one("select * from article_versions where id = %s and article_id = %s", [vid, aid])
+    v = db.one("select * from article_versions where id = %s and article_id = %s", [vid, aid])
+    if v and user["role"] != "owner":
+        # round 3: the original with a secret stays in the immutable history, readable in full only by the owner
+        v = {**v, **{k: products.mask_dangerous(v[k] or "") for k in ("subtitle", "intro", "body_md")}}
+    return v
 
 
 class ArticleEdit(BaseModel):
@@ -297,13 +301,13 @@ class ApproveBody(BaseModel):
     comment: str = ""
     scheduled_for: datetime | None = None
     publish_now: bool = False
-    confirm_unsafe_links: bool = False   # owner 2026-12-19: her explicit decision to publish with flagged links
+    confirm_link_review: bool = False    # owner 2026-12-19: her look at links that MAY hold a secret (dangerous ones: never)
 
 
 @router.post("/articles/{aid}/approve")
 def approve(aid: str, body: ApproveBody, user: dict = Depends(require("approve"))):
     when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
-    return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_unsafe_links)
+    return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_link_review)
 
 
 class ScheduleBody(BaseModel):

@@ -42,16 +42,23 @@ def _mode(channel: str) -> str:
 
 
 def unsafe_links_of(version: dict | None) -> list[dict]:
-    """Visible links of a version that must not reach the portal unnoticed (credentials, secret parameters, private or
-    local addresses, addresses refused as unsafe when checked). Owner 2026-12-19: shown, never removed by Studio."""
+    """Visible links of a version that must not reach the portal as they are (products.unsafe_links): level "opasno"
+    (secret, credentials, private/local address) or "provera" (may hold a secret). Studio never removes them."""
     if not version:
         return []
     return products.unsafe_links(version.get("subtitle") or "", version.get("intro") or "", version.get("body_md") or "",
                                  checked=products.checked_from_extra(version.get("extra") or {}))
 
 
+def _list(found: list[dict]) -> str:
+    return "; ".join(f"„{u['text']}“ ({', '.join(u['reasons'])})" for u in found[:3])
+
+
 def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None,
-                    confirm_unsafe_links: bool = False) -> dict:
+                    confirm_link_review: bool = False) -> dict:
+    """Owner 2026-12-19, round 3: a dangerous link (secret, credentials, private address) is never approved, whatever
+    is ticked: it must be removed or replaced through "Izmeni tekst" (a new version; the original stays in the
+    immutable history). A link that only may hold a secret needs her explicit confirmation after a look."""
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
@@ -62,10 +69,15 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
         v = c.execute("select subtitle, intro, body_md, extra from article_versions where id = %s",
                       [a["current_version_id"]]).fetchone()
         unsafe = unsafe_links_of(v)
-        if unsafe and not confirm_unsafe_links:
-            raise ApprovalError("Tekst ima vidljive linkove koje treba proveriti pre objave: "
-                                + "; ".join(f"„{u['text']}“ ({', '.join(u['reasons'])})" for u in unsafe[:3])
-                                + ". Ukloni ih kroz „Izmeni tekst“ ili potvrdi da tekst ide na portal sa njima.")
+        danger = [u for u in unsafe if u["level"] == products.DANGEROUS]
+        review = [u for u in unsafe if u["level"] != products.DANGEROUS]
+        if danger:
+            raise ApprovalError("Tekst ima link sa tajnim podatkom ili privatnom adresom, koji ne sme na portal: "
+                                + _list(danger) + ". Ukloni tajni deo ili zameni link kroz „Izmeni tekst“ "
+                                "(original ostaje u istoriji verzija), pa odobri ponovo.")
+        if review and not confirm_link_review:
+            raise ApprovalError("Tekst ima linkove koje treba pogledati pre objave: " + _list(review)
+                                + ". Pogledaj ih i potvrdi, ili ih izmeni kroz „Izmeni tekst“.")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision,
                           comment, approver_id, scheduled_for) values ('article', %s, %s, 'website', %s, 'approved', %s, %s, %s)
@@ -73,7 +85,7 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
         c.execute("update articles set state = 'approved' where id = %s", [article_id])
         db.audit("user", str(user["id"]), "article.approved", "article", article_id,
                  {"version_id": str(a["current_version_id"]), "hash": h,
-                  **({"confirmed_unsafe_links": unsafe} if unsafe else {})}, c)
+                  **({"confirmed_link_review": review} if review else {})}, c)
     out = {"approval_id": str(ap["id"]), "content_hash": h}
     if scheduled_for:
         out["job"] = schedule_article(article_id, user, scheduled_for)
@@ -307,6 +319,16 @@ def process_job(job_id: str, worker: str = "api") -> dict:
     if not gate["ok"]:
         return gate
     job = db.one("select * from publication_jobs where id = %s", [job_id])
+    if job["content_type"] == "article" and job.get("article_version_id"):
+        # round 3: last line of defence for versions approved before the rule (or by any other path): a dangerous link
+        # stops the publication before anything leaves the server; the owner is told, nothing is changed in the text
+        danger = [u for u in unsafe_links_of(db.one("select subtitle, intro, body_md, extra from article_versions where id = %s",
+                                                    [job["article_version_id"]])) if u["level"] == products.DANGEROUS]
+        if danger:
+            db.exec("select fail_publication_job(%s, %s, true)", [job_id, ("nebezbedan link u tekstu: " + _list(danger))[:500]])
+            notify.send("Objava zaustavljena", "Tekst ima link sa tajnim podatkom ili privatnom adresom. Ukloni ga kroz "
+                        "„Izmeni tekst“ i odobri ponovo.", "error", "/approvals")
+            return {"ok": False, "reason": "unsafe_link", "error": _list(danger)}
     # configuration problems are found BEFORE the job counts as sent: nothing left the server, so the outcome is a
     # definite failure that can be retried after the fix, never an "unknown" that needs reconciling (review 3)
     try:

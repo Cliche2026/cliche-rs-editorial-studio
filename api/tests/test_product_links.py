@@ -395,7 +395,8 @@ def _run_qc(monkeypatch, aid, out):
     return r, tasks, seen
 
 
-LINK_ISSUE = {"severity": "medium", "type": "link", "location": "Vichy Minéral 89", "problem": "Link vodi na Minéral 89 Eyes."}
+LINK_ISSUE = {"severity": "medium", "type": "link", "location": "Vichy Minéral 89",
+              "problem": "Link vodi na drugi proizvod, ne na Minéral 89."}
 REVIEW = [{"product": "Vichy Minéral 89", "link": "https://www.vichy.rs/m89", "status": "pogresan_proizvod", "note": "Eyes"}]
 
 
@@ -621,7 +622,7 @@ def test_claim_in_other_words_keeps_the_recommendation(text):
 
 
 @pytest.mark.parametrize("text", [
-    "Link vodi na Minéral 89 Eyes.",
+    "Link za Vichy Minéral 89 vodi na pogrešan proizvod.",
     "Link za Vichy Minéral 89 je nedostupan (404), zameni ga zvaničnom stranicom.",
     "Link za Vichy Minéral 89 vodi na drugu nijansu proizvoda.",
     "Link https://www.vichy.rs/m89 preusmerava na naslovnu stranu.",
@@ -666,32 +667,123 @@ def test_citation_never_opened_is_not_shown_as_checked(site):
 
 def test_unsafe_visible_links_are_found_never_removed():
     body = ("Prema ([izvor.rs](https://user:tajna@izvor.rs/a)) i ([cdn.rs](https://cdn.rs/f?token=abc&x=1)), "
-            "pa ([10.0.0.5](http://10.0.0.5/admin)), ([intranet](http://wiki.internal/p)) i [Dior](https://www.dior.com/x).")
+            "pa ([10.0.0.5](http://10.0.0.5/admin)), ([intranet](http://wiki.internal/p)), ([shop.rs](https://shop.rs/p?key=leto)) "
+            "i [Dior](https://www.dior.com/x).")
     found = products.unsafe_links(body)
-    assert [f["text"] for f in found] == ["izvor.rs", "cdn.rs", "10.0.0.5", "intranet"]
-    assert all("tajna" not in f["url"] and "abc" not in f["url"] for f in found)
-    checked = {products.norm("https://dns-privatno.rs/x"): {"kind": "unsafe"}}
-    assert products.unsafe_links("[dns-privatno.rs](https://dns-privatno.rs/x)", checked=checked)[0]["reasons"] == \
-        ["Studio je adresu odbio kao nebezbednu pri proveri"]
+    assert [(f["text"], f["level"]) for f in found] == [("izvor.rs", "opasno"), ("cdn.rs", "opasno"), ("10.0.0.5", "opasno"),
+                                                        ("intranet", "opasno"), ("shop.rs", "provera")]
+    assert all("tajna" not in f["url"] and "abc" not in f["url"] and "leto" not in f["url"] for f in found)
+    priv = {products.norm("https://dns-privatno.rs/x"): {"kind": "unsafe", "code": "adresa x vodi u privatnu mrežu (10.0.0.1)"}}
+    other = {products.norm("https://dns-privatno.rs/x"): {"kind": "unsafe", "code": "nedozvoljena adresa"}}
+    assert products.unsafe_links("[dns-privatno.rs](https://dns-privatno.rs/x)", checked=priv)[0]["level"] == "opasno"
+    assert products.unsafe_links("[dns-privatno.rs](https://dns-privatno.rs/x)", checked=other)[0]["level"] == "provera"
 
 
-def test_approval_waits_for_the_owner_on_unsafe_links(owner):
-    from app.services import publishing
-    aid = _qc_article(body=BODY + "\n\nPrema ([cdn.rs](https://cdn.rs/f?token=abc)).")
+@pytest.mark.parametrize("url", ["https://a.rs/x?password=abc123", "https://a.rs/x?refresh_token=abc123",
+                                 "https://a.rs/x?client_secret=abc123", "https://a.rs/x#access_token=abc123"])
+def test_secrets_are_dangerous_and_never_stored(url):
+    f = products.unsafe_links(f"[a.rs]({url})")[0]
+    assert f["level"] == "opasno" and "abc123" not in f["url"] and "abc123" not in products.mask(url)
+
+
+def test_empty_secret_name_only_needs_a_look():
+    assert products.unsafe_links("[a.rs](https://a.rs/x?token=)")[0]["level"] == "provera"
+
+
+def _awaiting(body):
+    aid = _qc_article(body=BODY + "\n\n" + body)
     db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+    return aid
+
+
+def test_dangerous_link_is_never_approved_even_when_ticked(owner):
+    from app.services import publishing
+    aid = _awaiting("Prema ([cdn.rs](https://cdn.rs/f?token=abc)).")
+    for ok in (False, True):
+        with pytest.raises(publishing.ApprovalError, match="ne sme na portal"):
+            publishing.approve_article(aid, owner, confirm_link_review=ok)
+    assert db.val("select state::text from articles where id = %s", [aid]) == "awaiting_approval"
+    assert "token=abc" in db.val("select body_md from article_versions where article_id = %s", [aid])   # never changed
+
+
+def test_link_that_may_hold_a_secret_needs_her_look(owner):
+    from app.services import publishing
+    aid = _awaiting("Prema ([shop.rs](https://shop.rs/p?session=jesen)).")
     with pytest.raises(publishing.ApprovalError, match="potvrdi"):
         publishing.approve_article(aid, owner)
-    assert db.val("select state::text from articles where id = %s", [aid]) == "awaiting_approval"
-    publishing.approve_article(aid, owner, confirm_unsafe_links=True)
+    publishing.approve_article(aid, owner, confirm_link_review=True)
     assert db.val("select state::text from articles where id = %s", [aid]) == "approved"
-    body = db.val("select body_md from article_versions where article_id = %s", [aid])
-    assert "token=abc" in body                                                    # the text itself is never changed
     det = db.val("select details from audit_logs where action = 'article.approved' and entity_id = %s", [aid])
-    assert det["confirmed_unsafe_links"][0]["text"] == "cdn.rs" and "abc" not in str(det)
+    assert det["confirmed_link_review"][0]["text"] == "shop.rs" and "jesen" not in str(det)
     clean = _qc_article()
     db.exec("update articles set state = 'awaiting_approval' where id = %s", [clean])
     publishing.approve_article(clean, owner)                                     # nothing to confirm: as before
     assert db.val("select state::text from articles where id = %s", [clean]) == "approved"
+
+
+def test_removing_the_secret_keeps_the_original_in_history(owner):
+    from app.services import publishing
+    aid = _awaiting("Prema ([cdn.rs](https://cdn.rs/f?token=abc)).")
+    old = db.val("select body_md from article_versions where article_id = %s", [aid])
+    publishing.edit_article(aid, owner, {"body_md": old.replace("?token=abc", "")}, "Uklonjen tajni deo linka")
+    bodies = [r["body_md"] for r in db.all("select body_md from article_versions where article_id = %s order by version_no", [aid])]
+    assert len(bodies) == 2 and "token=abc" in bodies[0] and "token" not in bodies[1]
+    db.exec("update articles set state = 'awaiting_approval' where id = %s and state <> 'awaiting_approval'", [aid])
+    publishing.approve_article(aid, owner)
+    assert db.val("select state::text from articles where id = %s", [aid]) == "approved"
+    assert "abc" not in products.mask_dangerous(bodies[0]) and "cdn.rs/f" in products.mask_dangerous(bodies[0])
+
+
+def test_approve_all_never_approves_a_dangerous_link(owner, monkeypatch):
+    from app.services import newsroom
+    aid = _awaiting("Prema ([cdn.rs](https://cdn.rs/f?token=abc)).")
+    monkeypatch.setattr(newsroom, "presentation", lambda mid: {"plan": [{"id": aid}]})
+    res = newsroom.approve_all("m", [{"id": aid, "kind": "article", "when": "2030-01-01T10:00:00+01:00"}], owner)
+    assert res["approved"] == 0 and "ne sme na portal" in res["errors"][0]["error"]
+    assert db.val("select state::text from articles where id = %s", [aid]) == "awaiting_approval"
+
+
+def _old_approval(aid, owner):
+    """An approval given before this rule existed (written directly, as the database allows)."""
+    vid = db.val("select current_version_id from articles where id = %s", [aid])
+    h_ = db.val("select article_publish_hash(%s)", [vid])
+    db.exec("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision, approver_id)
+               values ('article', %s, %s, 'website', %s, 'approved', %s)""", [aid, vid, h_, owner["id"]])
+    db.exec("update articles set state = 'approved' where id = %s", [aid])
+
+
+def test_scheduled_publication_stops_on_a_dangerous_link(owner):
+    from datetime import datetime, timedelta, timezone
+    from app.services import publishing
+    aid = _awaiting("Prema ([cdn.rs](https://cdn.rs/f?token=abc)).")
+    _old_approval(aid, owner)
+    job = publishing.schedule_article(aid, owner, datetime.now(timezone.utc) + timedelta(minutes=5))["job_id"]
+    db.exec("update publication_jobs set scheduled_for = now() - interval '1 minute' where id = %s", [job])
+    res = publishing.process_job(job)
+    assert res["reason"] == "unsafe_link" and "abc" not in res["error"]
+    assert db.val("select state::text from publication_jobs where id = %s", [job]) == "failed"
+    assert not db.val("select count(*) from publications where content_key = %s", [aid])
+
+
+def test_edit_after_approval_needs_a_new_approval_and_keeps_history(owner):
+    """Existing flow, checked (round 3, point 2): a new version invalidates the approval, cancels the scheduled job and
+    sends the text back for approval; the publish gate also compares version and hash."""
+    from datetime import datetime, timedelta, timezone
+    from app.services import publishing
+    aid = _awaiting("Kraj.")
+    out = publishing.approve_article(aid, owner, scheduled_for=datetime.now(timezone.utc) + timedelta(hours=2))
+    job = out["job"]["job_id"]
+    assert db.val("select state::text from articles where id = %s", [aid]) == "scheduled"
+    old = db.val("select body_md from article_versions where article_id = %s", [aid])
+    publishing.edit_article(aid, owner, {"body_md": old + " Dodato posle odobrenja."})
+    assert db.val("select state::text from articles where id = %s", [aid]) in ("awaiting_approval", "needs_human_decision")
+    assert db.val("select state::text from publication_jobs where id = %s", [job]) == "cancelled"
+    assert not db.val("select bool_or(valid) from approvals where article_id = %s", [aid])
+    assert db.val("select count(*) from article_versions where article_id = %s", [aid]) == 2
+    with pytest.raises(Exception, match="final"):          # a cancelled job can never be brought back by hand
+        db.exec("update publication_jobs set state = 'pending' where id = %s", [job])
+    with pytest.raises(publishing.ApprovalError, match="Nema važećeg odobrenja"):
+        publishing.schedule_article(aid, owner, datetime.now(timezone.utc) + timedelta(hours=3))
 
 
 def test_unsafe_link_is_a_low_check_only():
@@ -739,3 +831,29 @@ def test_slow_page_is_stopped_at_the_deadline_without_a_second_client(site):
     assert r["kind"] == "temporary" and r["alive"] is None and took < 5
     if webget.curl_requests is not None:
         assert _Handler.hits == ["/kap"]          # after the deadline httpx is not tried
+
+
+
+# ================================================================== owner's third review of 345b607 (2026-12-19)
+@pytest.mark.parametrize("title,url,text", [
+    # the outside page's title holds the disputed words: they are not proof of a technical problem
+    ("Vichy Minéral 89 izaziva osip kod osetljive kože", "https://www.vichy.rs/m89",
+     "Link za Vichy Minéral 89 vodi na stranicu: izaziva osip kod osetljive kože"),
+    # words that only the page title explains ("Eyes krema za oči"): in doubt, Dušan's recommendation stays
+    ("Vichy Minéral 89 Eyes krema za oči", "https://www.vichy.rs/m89", "Link vodi na Minéral 89 Eyes krema za oči."),
+    # the address path is outside text too
+    ("", "https://www.vichy.rs/serum-izaziva-osip", "Link za Vichy Minéral 89 vodi na serum izaziva osip"),
+])
+def test_outside_page_text_is_never_proof_of_a_technical_problem(title, url, text):
+    rows = [{**_rows2()[0], "title": title, "url": url}]
+    decision, doubts = h.link_issue_decision([{"severity": "medium", "type": "link", "location": "Vichy Minéral 89",
+                                               "problem": text}], rows)
+    assert decision == "keep" and doubts
+
+
+def test_disputed_page_title_keeps_dusans_revise_in_the_full_flow(monkeypatch):
+    aid = _qc_article()
+    bad = {"severity": "medium", "type": "link", "location": "Vichy Minéral 89",
+           "problem": "Link vodi na Minéral 89 Eyes krema za oči."}
+    r, tasks, _ = _run_qc(monkeypatch, aid, {"recommendation": "revise", "issues": [bad], "product_review": REVIEW})
+    assert r["recommendation"] == "revise" and tasks == 1
