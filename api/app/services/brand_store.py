@@ -356,11 +356,29 @@ def _settle(run_id: str, why: str) -> dict:
             "error": f"{why}; ishod upisa nije poznat (baza trenutno ne odgovara), ponovni upis iste pretrage je bezbedan"}
 
 
+# seventh review: how long the check may wait for another save of the same search that is still running
+SAVE_WAIT_S = 10
+
+
+class _Probe(Exception):
+    """Carries the probe's answer out of a transaction that must roll back."""
+
+
 def _was_saved(run_id: str) -> bool | None:
-    """Whether this search's save is committed (True/False), or None when the database can't be asked."""
+    """Whether this search's save is committed (True/False), or None when it can't be told.
+    A plain read can't see a save that is still running in another call (seventh review), so the check TRIES to
+    claim the run_id itself and always rolls back: the primary key makes it wait for a running save until that one
+    commits (True) or rolls back (False). Waiting longer than SAVE_WAIT_S, or a database that can't be asked, is None
+    (unknown) — never "certainly not saved"."""
     try:
-        return bool(db.val("select exists(select 1 from brand_library_runs where run_id = %s)", [run_id]))
-    except Exception:  # noqa: BLE001
+        with db.tx() as c:
+            c.execute(f"set local lock_timeout = '{int(SAVE_WAIT_S * 1000)}ms'")
+            free = db.val("""insert into brand_library_runs(run_id, mode) values (%s, 'test')
+                             on conflict (run_id) do nothing returning true""", [run_id], c)
+            raise _Probe(bool(free))     # never kept: the probe's own row is rolled back
+    except _Probe as p:
+        return not p.args[0]
+    except Exception:  # noqa: BLE001 - lock wait over, connection lost, pool empty: unknown
         return None
 
 
