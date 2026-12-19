@@ -145,8 +145,8 @@ def test_a_rolled_back_save_says_so_with_zero_counts(web, monkeypatch):
     v, mem, s = _one_check_search(web)
     real = brand_store._record
 
-    def half(cn, memory, searches, vv, done):
-        real(cn, memory, searches, vv, done)      # writes checks, a page, a source ... then fails
+    def half(cn, memory, searches, vv, done, **kw):
+        real(cn, memory, searches, vv, done, **kw)    # writes checks, a page, a source ... then fails
         raise RuntimeError("disk pun https://x.example/a?token=s3cr3t")
     monkeypatch.setattr(brand_store, "_record", half)
     out = brand_store.record(mem, [s], v)
@@ -161,9 +161,9 @@ def test_a_short_database_error_is_retried_once_and_never_doubles(web, monkeypat
     real = brand_store._record
     calls = []
 
-    def flaky(cn, memory, searches, vv, done):
+    def flaky(cn, memory, searches, vv, done, **kw):
         calls.append(1)
-        real(cn, memory, searches, vv, done)
+        real(cn, memory, searches, vv, done, **kw)
         if len(calls) == 1:
             raise psycopg.errors.SerializationFailure("simulirano")
     monkeypatch.setattr(brand_store, "_record", flaky)

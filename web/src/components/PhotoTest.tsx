@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { librarySaveText } from "../librarySave";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, post } from "../api";
 import { ErrorBox, Modal, dt, useAsync } from "./ui";
@@ -147,7 +148,7 @@ export function PhotoTestReport({ r }: { r: any }) {
         {s.interrupted ? <> · prekinuto ograničenjem: <b className="text-[var(--color-err)]">{s.interrupted}</b></> : null}
         {r.stopped_by_limit ? <div className="text-[var(--color-err)]">{r.stopped_by_limit}</div> : null}</div>}
       {r.library?.used && <p className="text-xs text-[var(--color-muted)]">{r.library.note} Probnih zapisa: {r.library.test_rows}.</p>}
-      {r.library?.used && r.library.error && <p className="text-xs text-[var(--color-warn)]">Upis u biblioteku nije uspeo: {r.library.error}</p>}
+      {r.library?.used && <LibrarySave lib={r.library} />}
       <div>
         <div className="kicker mb-2">Probni nalaz</div>
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -194,4 +195,11 @@ export function PhotoTestButton({ id }: { id: string }) {
       {has && <PhotoTestReport r={data} />}
     </Modal>
   </>);
+}
+
+
+function LibrarySave({ lib }: { lib: { save_state?: string; saved?: boolean | null; error?: string } }) {
+  const m = librarySaveText(lib);
+  const tone: Record<string, string> = { ok: "text-[var(--color-ok)]", err: "text-[var(--color-err)]", warn: "text-[var(--color-warn)]" };
+  return <p className={`text-xs ${tone[m.tone]}`}>{m.text}</p>;
 }

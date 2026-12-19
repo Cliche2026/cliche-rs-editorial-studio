@@ -321,7 +321,11 @@ def run(article_id: str, user: dict | None = None) -> dict:
                    "package_empty": package["empty_product_slots"]}
         report = {"article_id": str(article_id), "library": {"used": memory is not None, "test_rows": library_written.get("checks", 0),
                                                              # third review, point 3: a rolled-back save says so (0 rows)
-                                                             "saved": bool(library_written.get("saved")),
+                                                             # fifth review: three states, never squashed to yes/no —
+                                                             # "sacuvano", "nije_sacuvano" (certain), "nepoznato"
+                                                             "saved": library_written.get("saved"),
+                                                             "save_state": {True: "sacuvano", False: "nije_sacuvano"}.get(
+                                                                 library_written.get("saved"), "nepoznato" if memory is not None else ""),
                                                              "error": library_written.get("error", ""),
                                                              "degraded": memory.degraded if memory is not None else "",
                                                              "note": "Probni test čita biblioteku brendova, a upisuje samo "

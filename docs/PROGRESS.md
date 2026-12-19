@@ -335,3 +335,6 @@ Owner-approved scope (thread "Analiziraj osnovu za biblioteku brendova"). Additi
 - A photo answering 429, or 503 + Retry-After (also after a redirect), pauses the answering domain for the asked time.
 - Active pauses: the longest running pause of a key wins; only a later success or "Probaj ponovo" ends one early, never
   a Retry-After, robots.txt or 429 pause.
+- Fifth review: the photo test keeps `saved` true/false/None and `save_state` (sacuvano / nije_sacuvano / nepoznato),
+  shown as three different messages; a save holds exactly one pool connection (the "already saved" read uses the open
+  transaction; the media-host read happens before it).

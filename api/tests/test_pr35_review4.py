@@ -44,8 +44,8 @@ def test_two_parallel_saves_of_one_search_write_it_once(web, monkeypatch):
     real = brand_store._record
     gate = threading.Barrier(2)
 
-    def slow(cn, memory, searches, vv, done):
-        real(cn, memory, searches, vv, done)
+    def slow(cn, memory, searches, vv, done, **kw):
+        real(cn, memory, searches, vv, done, **kw)
         threading.Event().wait(0.4)              # both saves are inside their transactions at the same time
     monkeypatch.setattr(brand_store, "_record", slow)
     out: list[dict] = []
@@ -64,7 +64,13 @@ def test_two_parallel_saves_of_one_search_write_it_once(web, monkeypatch):
 def _lose_answer_once(monkeypatch, *, ask_fails=False):
     """The commit reaches the database, then the connection drops before the answer (once)."""
     real_tx = db.tx
-    state = {"n": 0, "depth": 0}
+    real_record = brand_store._record
+    state = {"n": 0, "depth": 0, "armed": False}
+
+    def arming(*a, **k):                 # the save's own transaction is the one whose answer gets lost
+        state["armed"] = True
+        return real_record(*a, **k)
+    monkeypatch.setattr(brand_store, "_record", arming)
 
     @contextmanager
     def tx():
@@ -74,7 +80,8 @@ def _lose_answer_once(monkeypatch, *, ask_fails=False):
                 yield conn
         finally:
             state["depth"] -= 1
-        if state["depth"] == 0:          # only the outer transaction of record(): it is committed now
+        if state["depth"] == 0 and state["armed"]:   # the outer transaction of the save: committed now
+            state["armed"] = False
             state["n"] += 1
             if state["n"] == 1:
                 raise psycopg.OperationalError("server closed the connection unexpectedly")

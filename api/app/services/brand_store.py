@@ -305,6 +305,9 @@ def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
     if memory is None:
         return {}
     last = ""
+    # read BEFORE the transaction (it uses its own connection): inside, the save holds exactly one pool connection
+    # (fifth review, point 2: a save that needs a second connection while holding one can exhaust a small pool)
+    media = ps.media_hosts_for(v)
     for _attempt in (1, 2):
         done = {"checks": 0, "pages": 0, "sources": 0}
         try:
@@ -313,8 +316,8 @@ def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
                                     on conflict (run_id) do nothing returning true""",
                                  [memory.run_id, memory.mode, memory.article_id], c)
                 if not claimed:
-                    return _already(memory.run_id)
-                _record(c, memory, searches, v, done)
+                    return _already(memory.run_id, c)   # same connection: one pool connection per save, never two
+                _record(c, memory, searches, v, done, media=media)
                 db.exec("update brand_library_runs set checks = %s, pages = %s, sources = %s where run_id = %s",
                         [done["checks"], done["pages"], done["sources"], memory.run_id], c)
             return {**done, "saved": True}
@@ -323,7 +326,7 @@ def record(memory: bl.SearchMemory | None, searches: list, v: dict) -> dict:
             # the answer may have been lost after the commit: ask the database before trying again
             known = _was_saved(memory.run_id)
             if known is True:
-                return _already(memory.run_id)
+                return _already(memory.run_id)    # outside any transaction: one connection
             if known is None:
                 return {"checks": 0, "pages": 0, "sources": 0, "saved": None,
                         "error": f"ishod upisa u biblioteku brendova nije poznat ({last}); ponovni upis iste pretrage je "
@@ -344,15 +347,15 @@ def _was_saved(run_id: str) -> bool | None:
         return None
 
 
-def _already(run_id: str) -> dict:
-    r = db.one("select checks, pages, sources from brand_library_runs where run_id = %s", [run_id]) or {}
+def _already(run_id: str, conn=None) -> dict:
+    r = db.one("select checks, pages, sources from brand_library_runs where run_id = %s", [run_id], conn) or {}
     return {"checks": r.get("checks", 0), "pages": r.get("pages", 0), "sources": r.get("sources", 0),
             "saved": True, "already_saved": True}
 
 
-def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict) -> None:
+def _record(c, memory: bl.SearchMemory, searches: list, v: dict, done: dict, media: set[str] | None = None) -> None:
     prod = memory.mode == "produkcija"
-    media = ps.media_hosts_for(v)
+    media = ps.media_hosts_for(v) if media is None else media
     others = ps.text_brands(v)
     article = memory.article_id
     for s in searches:
