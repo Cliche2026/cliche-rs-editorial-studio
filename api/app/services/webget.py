@@ -110,6 +110,7 @@ def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_
     keeps sending slowly (read timeouts alone never end it); without it nothing changes for other callers."""
     timeout = timeout or get_settings().http_timeout / 2
     stats = stats if stats is not None else {}
+    dl = {"deadline": deadline} if deadline is not None else {}   # passed only when given: other callers see no change
     for hop in range(max_redirects + 1):
         if hop and check_redirect and (why := check_redirect(url)):
             raise Refused(why)
@@ -118,7 +119,7 @@ def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_
         body = b""
         if curl_requests is not None:
             try:
-                status, ctype, loc, body = _curl_once(url, ip, accept, limit, timeout, stats, deadline)
+                status, ctype, loc, body = _curl_once(url, ip, accept, limit, timeout, stats, **dl)
             except TooLarge:
                 raise
             except Exception:  # noqa: BLE001 - curl could not connect: one more try with httpx below
@@ -126,7 +127,7 @@ def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_
         if status is None:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("isteklo vreme za proveru")   # no second client after the caller's deadline
-            status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout, stats, deadline)
+            status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout, stats, **dl)
         if 300 <= status < 400 and loc:
             url = urljoin(url, loc)
             stats["hops"] = stats.get("hops", 0) + 1
