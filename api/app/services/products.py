@@ -76,10 +76,13 @@ def mask(url: str) -> str:
                      else part for part in p.query.replace("&amp;", "&").split("&")) if p.query else ""
     path = "/".join(seg.split(";", 1)[0] + (";…" if ";" in seg else "") for seg in p.path.split("/"))   # ;jsessionid=…
     masked = photo_checks.safe_url(urlunsplit((p.scheme, netloc, path, query, "")))
-    q = urlsplit(masked)   # a value after a secret word in the path ("/token/abc123") or a JWT segment: fingerprinted too
-    from .brand_library import SECRET_AFTER
+    q = urlsplit(masked)
+    if "/" in "".join(_dec(x) for x in q.path.split("/")):   # an encoded slash (%2F) hides segments: nothing of the path
+        return urlunsplit((q.scheme, q.netloc, "/…", q.query, ""))
+    # round 5: EVERY value after a secret marker (/token/, /reset/, /session/… also encoded) becomes a plain "…", short
+    # or long; a fingerprint of a short value could be guessed back. JWT segments too.
     segs = q.path.split("/")
-    segs = [("…" if i and segs[i - 1].lower() in SECRET_AFTER and x and not x.startswith("…") or JWT.match(unquote(x)) else x)
+    segs = [("…" if (i and _key(_dec(segs[i - 1])) in _AFTER_N and x) or JWT.match(_dec(x)) else x)
             for i, x in enumerate(segs)]
     return urlunsplit((q.scheme, q.netloc, "/".join(segs), q.query, ""))
 
@@ -471,6 +474,13 @@ ANY_URL = re.compile(r"https?://[^\s<>\"'\])]+", re.I)
 JWT = re.compile(r"^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$")
 
 
+def _dec(text: str) -> str:
+    """Percent-decoded up to three times (a doubly encoded "%252F" is a slash too)."""
+    for _ in range(3):
+        text = unquote(text)
+    return text
+
+
 def _key(name: str) -> str:
     """A parameter name as it is meant: percent-decoded (also twice), lower case, without - _ . and spaces."""
     for _ in range(3):
@@ -480,6 +490,14 @@ def _key(name: str) -> str:
 
 _SECRET_N = {_key(k) for k in SECRET_KEYS}
 _MAYBE_N = {_key(k) for k in MAYBE_SECRET_KEYS}
+
+
+def _after_markers() -> set[str]:
+    from .brand_library import SECRET_AFTER   # the path words after which a value is a secret (PR 35's list)
+    return {_key(x) for x in SECRET_AFTER} | {"token", "reset", "session", "secret", "password", "apikey", "accesstoken"}
+
+
+_AFTER_N: set[str] = set()
 
 
 def _pairs(u) -> list[tuple[str, str]]:
@@ -510,9 +528,10 @@ def url_findings(url: str, checked: dict | None = None) -> tuple[str, list[str]]
             danger.append("tajni podatak u adresi (token, potpis, lozinka ili ključ)")
         elif any(_key(k) in _SECRET_N | _MAYBE_N for k, _ in pairs):
             review.append("parametar koji može biti tajni podatak (ključ, sesija, kod)")
-        segs = [unquote(x.split(";", 1)[0]) for x in u.path.split("/")]
-        after = [i for i, x in enumerate(segs) if i and segs[i - 1].lower() in SECRET_AFTER and x
-                 and (any(ch.isdigit() for ch in x) or len(x) >= 16)]
+        # decoded first, then split: an encoded slash (%2F, %252F) cannot hide a marker or its value (round 5)
+        segs = [x.split(";", 1)[0] for x in _dec(u.path).split("/")]
+        # round 5: ANY value after a secret marker is dangerous, short or long, with or without digits
+        after = [i for i, x in enumerate(segs) if i and _key(segs[i - 1]) in _AFTER_N and x.strip()]
         kv = [x for x in segs if "=" in x and _key(x.split("=", 1)[0]) in _SECRET_N | {"sig", "hmac", "acl", "exp"}]
         if after or kv or any(JWT.match(x) for x in segs):
             danger.append("tajni podatak u putanji adrese")
@@ -559,8 +578,8 @@ def redact(obj):
         if "://" not in obj:
             return obj
         return ANY_URL.sub(lambda m: mask(m.group(0)) if url_findings(m.group(0))[0] == DANGEROUS else m.group(0), obj)
-    if isinstance(obj, dict):
-        return {k: redact(v) for k, v in obj.items()}
+    if isinstance(obj, dict):   # keys too (round 5): a dict keyed by addresses must not show them
+        return {(redact(k) if isinstance(k, str) else k): redact(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [redact(v) for v in obj]
     return obj
@@ -577,8 +596,13 @@ def dangerous_in(obj, skip: tuple = ("path", "idempotency_key", "hash")) -> list
     def walk(x, where: str):
         if isinstance(x, dict):
             for k, v in x.items():
-                if k not in skip:
-                    walk(v, f"{where}.{k}" if where else str(k))
+                if k in skip:
+                    continue
+                name = redact(str(k))   # the field's name is shown in reports: never with a secret in it
+                if isinstance(k, str) and "://" in k:   # an address used as a key is checked like any value (round 5)
+                    out.extend({**f, "field": f"{where}.{{ključ}}" if where else "{ključ}"}
+                               for f in unsafe_links(k) if f["level"] == DANGEROUS)
+                walk(v, f"{where}.{name}" if where else name)
         elif isinstance(x, (list, tuple)):
             for i, v in enumerate(x):
                 walk(v, f"{where}[{i}]")
@@ -597,3 +621,6 @@ def checked_from_extra(extra: dict) -> dict:
         if isinstance(c, dict) and c.get("check"):
             out[norm(c.get("url") or "")] = c["check"]
     return out
+
+
+_AFTER_N.update(_after_markers())

@@ -975,3 +975,60 @@ def test_no_answer_shows_the_secret_to_any_role_and_the_original_is_kept(owner):
             assert "abc123" not in r.text, (role, path)
         assert "cdn.rs/f?token=" in c.get(f"/api/articles/{aid}", headers=hdr).text    # still visible where it is, masked
     assert "token=abc123" in db.val("select body_md from article_versions where id = %s", [vid])   # original untouched
+
+
+# ================================================================== owner's fifth review of 977f04d (2026-12-19)
+@pytest.mark.parametrize("url", [
+    "https://a.rs/token/abc", "https://a.rs/reset/x", "https://a.rs/session/AB", "https://a.rs/Token/q/dalje",
+    "https://a.rs/api-key/q1", "https://a.rs/%74oken/abc", "https://a.rs/to%6Ben/abc", "https://a.rs/se%2573sion/ab",
+    "https://a.rs/x%2Ftoken%2Fabc", "https://a.rs/x%252Ftoken%252Fabc",
+])
+def test_any_value_after_a_path_marker_is_dangerous_and_masked(url):
+    """Short, without a digit, encoded or behind an encoded slash: never only "to look at", never shown."""
+    level, reasons = products.url_findings(url)
+    assert level == "opasno" and "tajni podatak u putanji adrese" in reasons
+    secret = {"abc", "x", "AB", "q", "q1", "ab"}
+    shown = products.mask(url)
+    assert not any(f"/{v}" in shown.split("://", 1)[1][4:] for v in secret if v != "x"), shown
+    assert "abc" not in shown and "%2F" not in shown.upper()
+
+
+def test_addresses_in_json_keys_are_masked_and_checked():
+    data = {"https://a.rs/token/abc": {"https://cdn.rs/f?token=abc": "https://a.rs/session/abc"}, "ok": "https://www.vichy.rs/x"}
+    out = products.redact(data)
+    assert "abc" not in json.dumps(out) and out["ok"] == "https://www.vichy.rs/x"
+    found = products.dangerous_in({"slides": [data]})
+    assert len(found) == 3 and all("abc" not in json.dumps(f) for f in found)
+
+
+def test_api_answer_masks_addresses_in_keys_for_every_role(owner):
+    aid = _qc_article()
+    db.exec("update articles set meta = meta || %s where id = %s",
+            [Jsonb({"link_recheck": {"links": {"https://a.rs/token/abc": {"kind": "ok"}}}}), aid])
+    for email, role in (("owner-r5@test.rs", "owner"), ("editor@test.rs", "editor"), ("admin@test.rs", "admin")):
+        c, hdr = _login(email, role)
+        r = c.get(f"/api/articles/{aid}", headers=hdr)
+        assert r.status_code == 200 and "abc" not in r.text and "a.rs/token/" in r.text, role
+    assert "token/abc" in json.dumps(db.val("select meta from articles where id = %s", [aid]))   # stored as it was
+
+
+def test_social_post_with_an_address_as_key_is_never_approved_nor_published(owner):
+    from datetime import datetime, timedelta, timezone
+    from app.services import publishing
+    slides = [{"https://a.rs/reset/x": "Tekst slajda"}]
+    sp = str(db.one("""insert into social_posts(channel, caption, slides, state) values ('facebook', 'Tekst', %s,
+                       'awaiting_approval') returning id""", [Jsonb(slides)])["id"])
+    with pytest.raises(publishing.ApprovalError, match="tajnim podatkom"):
+        publishing.approve_social(sp, owner)
+    # an approval given before this rule (written directly, as the database allows): the publication still stops
+    s = db.one("select * from social_posts where id = %s", [sp])
+    db.exec("""insert into approvals(content_type, social_post_id, social_version_no, channel, content_hash, decision, approver_id)
+               values ('social_post', %s, %s, 'facebook', social_post_hash(%s), 'approved', %s)""",
+            [sp, s["version_no"], sp, owner["id"]])
+    db.exec("update social_posts set state = 'approved' where id = %s", [sp])
+    job = publishing.schedule_social(sp, owner, datetime.now(timezone.utc) + timedelta(minutes=5))["job_id"]
+    db.exec("update publication_jobs set scheduled_for = now() - interval '1 minute' where id = %s", [job])
+    res = publishing.process_job(job)
+    assert res["reason"] == "unsafe_link" and "/reset/x" not in res["error"]
+    assert db.val("select state::text from publication_jobs where id = %s", [job]) == "failed"
+    assert "/reset/x" not in (db.val("select last_error from publication_jobs where id = %s", [job]) or "")
