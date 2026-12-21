@@ -60,7 +60,7 @@ def _list(found: list[dict]) -> str:
 
 
 def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None,
-                    confirm_link_review: bool = False, confirm_cover_rights: bool = False) -> dict:
+                    confirm_link_review: bool = False, confirm_photo_ids: list[str] | None = None) -> dict:
     """Owner 2026-12-19, round 3: a dangerous link (secret, credentials, private address) is never approved, whatever
     is ticked: it must be removed or replaced through "Izmeni tekst" (a new version; the original stays in the
     immutable history). A link that only may hold a secret needs her explicit confirmation after a look."""
@@ -84,17 +84,15 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
         if review and not confirm_link_review:
             raise ApprovalError("Tekst ima linkove koje treba pogledati pre objave: " + _list(review)
                                 + ". Pogledaj ih i potvrdi, ili ih izmeni kroz „Izmeni tekst“.")
-        # owner 2026-12-21: a cover composed of brands' photos whose rights are not all confirmed is never approved
-        # silently: she confirms she checked them (recorded with the approval), else she replaces the cover
-        comp = c.execute("""select composition from visual_assets where article_id = %s and active and social_post_id is null
-                            and format = 'web_featured' and composition is not null order by created_at desc limit 1""",
-                         [article_id]).fetchone()
-        cover_unconfirmed = list((comp["composition"] or {}).get("unconfirmed") or []) if comp else []
-        if comp and not (comp["composition"] or {}).get("rights_ok") and not cover_unconfirmed:
-            cover_unconfirmed = ["(nepoznat deo)"]
-        if cover_unconfirmed and not confirm_cover_rights:
-            raise ApprovalError("Naslovna je kompozicija tuđih fotografija, a prava nisu potvrđena za: "
-                                + ", ".join(cover_unconfirmed[:5]) + ". Proveri prava i potvrdi, ili zameni naslovnu.")
+        # owner 2026-12-21: no photo taken from someone else (a brand's photo, alone or in a composition) is approved
+        # without her check of the real permission, and the check counts only for exactly the photos she looked at:
+        # a new or changed photo is a new id, which her earlier confirmation does not name
+        need = photos_needing_rights(article_id, c)
+        missing = [x for x in need if x["id"] not in set(confirm_photo_ids or [])]
+        if missing:
+            raise ApprovalError("Tekst ima tuđe fotografije čija dozvola nije potvrđena: "
+                                + "; ".join(x["label"] for x in missing[:5]) + ". Proveri stvarne dozvole za te fotografije "
+                                "i potvrdi ih, ili ih zameni.")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision,
                           comment, approver_id, scheduled_for) values ('article', %s, %s, 'website', %s, 'approved', %s, %s, %s)
@@ -103,10 +101,29 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
         db.audit("user", str(user["id"]), "article.approved", "article", article_id,
                  {"version_id": str(a["current_version_id"]), "hash": h,
                   **({"confirmed_link_review": review} if review else {}),
-                  **({"confirmed_cover_rights": cover_unconfirmed} if cover_unconfirmed else {})}, c)
+                  **({"confirmed_photo_rights": [x["id"] for x in need]} if need else {})}, c)
     out = {"approval_id": str(ap["id"]), "content_hash": h}
     if scheduled_for:
         out["job"] = schedule_article(article_id, user, scheduled_for)
+    return out
+
+
+def photos_needing_rights(article_id: str, conn=None) -> list[dict]:
+    """The article's active web photos taken from someone else whose permission only the owner can confirm: a brand's
+    photo (featured, in the text, or a composition of several). Not: Cliché's own and AI photos, Pixabay/Pexels (their
+    licence is known), Instagram embeds (nothing is copied)."""
+    rows = db.all("""select id, format, credit, alt_text, source_page_url, composition from visual_assets
+                     where article_id = %s and active and social_post_id is null and third_party
+                       and format in ('web_featured', 'web_inline') and origin <> 'stock_photo'
+                       and coalesce(source_page_url, '') !~ '(pixabay|pexels)\\.com'
+                     order by is_primary desc, sort, created_at""", [article_id], conn)
+    out = []
+    for r in rows:
+        comp = r["composition"] or {}
+        what = (f"naslovna kompozicija ({len(comp.get('parts') or [])} fotografije)" if comp else
+                "naslovna fotografija" if r["format"] == "web_featured" else f"fotografija u tekstu ({r['alt_text'] or '?'})")
+        out.append({"id": str(r["id"]), "label": f"{what}, {r['credit']}", "source_page_url": r["source_page_url"] or "",
+                    "composition": bool(comp)})
     return out
 
 

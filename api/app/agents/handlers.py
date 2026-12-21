@@ -827,16 +827,17 @@ def _render_png(template_key: str, content: dict, photo: bytes | None, *, canva_
 def _render_asset(article_id: str | None, template_key: str, content: dict, photo: bytes | None, alt: str, *,
                   social_post_id: str | None = None, run_id: str | None = None, primary: bool = False,
                   origin_photo: str | None = None, photo_source: dict | None = None, composition: dict | None = None) -> dict:
-    # owner 2026-12-21: a composition of others' photos whose permission she has not confirmed never goes to Canva: the
-    # internal renderer draws the same template here, and the record says so
-    local = bool(composition) and not composition.get("rights_ok")
+    # owner 2026-12-21: a photo taken from someone else (a brand's photo alone, or a composition of them) whose
+    # permission she has not confirmed never goes to Canva, an outside service: the internal renderer draws the same
+    # template here, and the record says so. Pixabay/Pexels photos (known free licence) and Cliché's own keep Canva.
+    ps = photo_source or {}
+    local = (bool(composition) and not composition.get("rights_ok")) or (bool(ps) and not ps.get("stock"))
     if composition:
         composition = {**composition, "rendered_by": "interni crtač Studija (Canvi nije poslato)" if local else "Canva ili interni crtač"}
     tpl, data, origin = _render_png(template_key, content, photo, canva_ok=not local)
     if origin_photo == "ai_generated" and origin == "template_render":
         origin = "ai_generated"
     path, h = storage.save(f"assets/{article_id or 'misc'}/{template_key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", data)
-    ps = photo_source or {}
     if composition:   # owner 2026-12-21: a composition of brands' photos — each part with its own source and rights
         lic, credit = cover.license_text(composition), cover.credit(composition)
     elif ps:
@@ -1044,6 +1045,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
                                                                    if bad else "na stranicama nema dovoljno velikih fotografija"))
             for i, c in enumerate(found):
                 c["id"] = f"p{s['slot']}{i + 1}"
+                c["product_brand"] = (s.get("product") or {}).get("brand") or ""
                 by_id[c["id"]] = c
                 ids.append(c["id"])
         if s["source"] in ("brand", "stock") and not ids and stock and s.get("stock_query") and not s.get("no_stock"):
@@ -1059,6 +1061,26 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         elif s["source"] == "stock" and not stock:
             problems.append("Besplatne fotografije nisu povezane (PIXABAY_API_KEY i režim Uživo)")
         per_slot[s["slot"]] = ids
+    # owner 2026-12-21: what she recorded for a product's source in the brand library holds for EVERY use of its photos —
+    # the featured photo, a photo in the text, a composition: a refused or expired source of that product's own brand,
+    # or one whose terms limit editing, is never offered (a source of another brand on the same domain doesn't count)
+    seen_rights: dict[tuple[str, str], dict] = {}
+    for c in by_id.values():
+        if c["kind"] != "image" or c.get("stock") or not str(c.get("id", "")).startswith("p"):
+            continue
+        key = (c.get("page_url") or "", c.get("product_brand") or "")
+        if key not in seen_rights:
+            seen_rights[key] = cover.source_rights(key[0], key[1])
+        c["rights"] = seen_rights[key]
+        ok, why = cover.eligible(c["rights"])
+        if not ok:
+            c["refused_rights"] = why
+    refused = {i for i, c in by_id.items() if c.get("refused_rights")}
+    if refused:
+        for sl, ids in per_slot.items():
+            per_slot[sl] = [i for i in ids if i not in refused]
+        for why in sorted({by_id[i]["refused_rights"] for i in refused}):
+            problems.append(f"izostavljene fotografije: {why}")
     # previews: brand photos are downloaded once (kept for later), libraries send a small size; a product's own photos first
     for c in sorted(by_id.values(), key=lambda c: 0 if str(c.get("id", "")).startswith("p") else 1):
         if c["kind"] != "image" or previews >= MAX_PREVIEWS or c.get("preview"):
@@ -1076,7 +1098,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         if s.get("product_text") and s["slot"] == "featured":
             # PR 33: only photos that fill the featured size (seed web_featured) by cropping, never enlarged
             fits = [i for i in by_id if i.startswith("p") and (by_id[i].get("formats") or {}).get("featured", {}).get("ok", True)
-                    and not product_sources.proven_other(by_id[i])]
+                    and not product_sources.proven_other(by_id[i]) and not by_id[i].get("refused_rights")]
             per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + fits))
     for s in slots:
         if s["source"] == "product" and per_slot[s["slot"]] and not any(by_id[i].get("preview") for i in per_slot[s["slot"]]):
@@ -1187,7 +1209,7 @@ def _cover_composition(slots: list[dict], picks: dict, by_id: dict, palette: str
         label = (s.get("bi") or {}).get("alt_text") or ""
         if not c or c.get("kind") != "image" or label in seen:
             continue
-        rights = cover.source_rights(c.get("page_url") or "", (s.get("product") or {}).get("brand") or "")
+        rights = c.get("rights") or cover.source_rights(c.get("page_url") or "", (s.get("product") or {}).get("brand") or "")
         ok, why = cover.eligible(rights)
         if not ok:
             left_out.append(f"{label} ({why})")

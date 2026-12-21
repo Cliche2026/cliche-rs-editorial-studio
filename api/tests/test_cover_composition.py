@@ -85,10 +85,12 @@ def test_one_or_six_photos_are_not_a_composition():
 # ------------------------------------------------------------------ rights: never confirmed from the library
 def _source(host, brand, prefix="", status="nepoznato", rights=None) -> None:
     from app.services import brand_library
+    from app.services import brand_store
     norm = brand_library.norm(brand)
-    bid = db.val("""insert into brands(name, norm_name) values (%s, %s) on conflict (norm_name) do update set name = excluded.name
-                    returning id""", [brand, norm])
-    db.exec("""insert into brand_sources(brand_id, host, path_prefix, url, rights_status, rights) values (%s, %s, %s, %s, %s, %s)""",
+    known = brand_store.resolve(brand)   # Nina's own searches in earlier tests may already have recorded the brand
+    bid = known["id"] if known else db.val("insert into brands(name, norm_name) values (%s, %s) returning id", [brand, norm])
+    db.exec("""insert into brand_sources(brand_id, host, path_prefix, url, rights_status, rights) values (%s, %s, %s, %s, %s, %s)
+               on conflict (brand_id, host, path_prefix) do update set rights_status = excluded.rights_status, rights = excluded.rights""",
             [bid, host, prefix, f"https://{host}{prefix}", status, Jsonb(rights or {})])
 
 
@@ -214,14 +216,40 @@ def test_approval_needs_her_confirmation_of_the_cover_rights(web, monkeypatch):
     aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
     h.design(aid, move_state=False)
     owner = _owner()
-    with pytest.raises(publishing.ApprovalError, match="kompozicija tuđih fotografija"):
+    with pytest.raises(publishing.ApprovalError, match="dozvola nije potvrđena"):
         publishing.approve_article(aid, owner)
     assert db.val("select state from articles where id = %s", [aid]) == "awaiting_approval"
-    publishing.approve_article(aid, owner, confirm_cover_rights=True)
+    need = publishing.photos_needing_rights(aid)
+    assert need[0]["composition"] and len(need) >= 2      # the composition and the brand photos in the text
+    # a confirmation of only some of them is not enough
+    with pytest.raises(publishing.ApprovalError):
+        publishing.approve_article(aid, owner, confirm_photo_ids=[need[0]["id"]])
+    publishing.approve_article(aid, owner, confirm_photo_ids=[x["id"] for x in need])
     assert db.val("select state from articles where id = %s", [aid]) == "approved"
     logged = db.val("""select details from audit_logs where action = 'article.approved' and entity_id = %s
                        order by created_at desc limit 1""", [aid])
-    assert logged["confirmed_cover_rights"]
+    assert logged["confirmed_photo_rights"] == [x["id"] for x in need]
+
+
+def test_her_confirmation_counts_only_for_the_photos_she_looked_at(web, monkeypatch):
+    """A new cover (new visuals) is a new photo: the earlier confirmation does not name it."""
+    _research(monkeypatch)
+    aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
+    h.design(aid, move_state=False)
+    seen = [x["id"] for x in publishing.photos_needing_rights(aid)]
+    h.design(aid, move_state=False)   # "Nove vizuale": new cover and photos
+    assert set(x["id"] for x in publishing.photos_needing_rights(aid)).isdisjoint(seen)
+    with pytest.raises(publishing.ApprovalError, match="dozvola nije potvrđena"):
+        publishing.approve_article(aid, _owner(), confirm_photo_ids=seen)
+
+
+def test_own_and_free_library_photos_need_no_rights_check():
+    from app.services import photo_test as _pt  # noqa: F401
+    a = db.one("insert into articles(kind, title, state) values ('article', 'Bez tuđih', 'awaiting_approval') returning id")
+    for origin, page in (("template_render", None), ("stock_photo", "https://pixabay.com/photos/x-1/"), ("ai_generated", None)):
+        db.exec("""insert into visual_assets(article_id, format, storage_path, origin, content_hash, third_party, source_page_url)
+                   values (%s, 'web_inline', 'x.jpg', %s, %s, %s, %s)""", [a["id"], origin, origin, origin == "stock_photo", page])
+    assert publishing.photos_needing_rights(str(a["id"])) == []
 
 
 # ------------------------------------------------------------------ the free trial in the photo test
@@ -348,14 +376,46 @@ def test_unconfirmed_composition_is_drawn_locally_and_never_sent_to_canva(web, m
     assert all(x.get("image") is None for x in sent if "image" in x) and not any("upload" in x for x in sent)
 
 
-def test_single_photo_cover_keeps_its_canva_path(web, monkeypatch):
-    """Unchanged for now (owner): a cover with ONE photo still goes through Canva when it is live."""
+def test_a_single_brand_photo_is_not_sent_to_canva_either(web, monkeypatch):
+    """Owner 2026-12-21: a photo of someone else without a confirmed permission never goes to Canva, alone or composed."""
     _research(monkeypatch)
     sent = _canva_live(monkeypatch)
     aid, _ = _article(web, _all_products(web)[:1])
     h.design(aid, move_state=False)
     feat = _composed(aid)
-    assert feat["composition"] is None and feat["origin"] == "canva" and sent and sent[0]["image"]
+    assert feat["composition"] is None and feat["third_party"] and feat["origin"] == "template_render" and not sent
+
+
+def test_own_photo_cover_keeps_its_canva_path(monkeypatch):
+    """Unchanged: a cover with Cliché's own (here the test-mode) photo still goes through Canva when it is live."""
+    sent = _canva_live(monkeypatch)
+    a = db.one("insert into articles(kind, title, state) values ('article', 'Zima u gradu', 'writing') returning id")
+    vid = db.val("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description)
+                    values (%s, 0, 'agent', 'Zima u gradu', 'Uvod.\n\n## Prvi deo\n\nTekst.', %s, 'S', 'M') returning id""",
+                 [a["id"], "zima-grad-" + str(a["id"])[:8]])
+    db.exec("update articles set current_version_id = %s where id = %s", [vid, a["id"]])
+    h.design(str(a["id"]), move_state=False)
+    feat = _composed(str(a["id"]))
+    assert not feat["third_party"] and feat["origin"] == "canva" and sent and sent[0]["image"]
+
+
+def test_refused_source_of_the_brand_is_never_the_single_cover_or_a_text_photo(web, monkeypatch):
+    """Rights she recorded hold for the single photo and the photos in the text too, not only for a composition; a
+    source of ANOTHER brand on the same domain changes nothing."""
+    _research(monkeypatch)
+    _source("volvocars.test", "Neki Drugi Brend", "", "odbijeno")
+    aid, _ = _article(web, _all_products(web)[:1])
+    h.design(aid, move_state=False)
+    assert _composed(aid)["third_party"]          # another brand's refusal on the same domain: Volvo's photo still used
+    _source("volvocars.test", "Volvo", "", "odbijeno")
+    try:
+        aid2, _ = _article(web, _all_products(web)[:1])
+        h.design(aid2, move_state=False)
+        assert db.val("select count(*) from visual_assets where article_id = %s and active and third_party", [aid2]) == 0
+        spec = db.val("select design_spec from articles where id = %s", [aid2])
+        assert any("izvor je odbijen" in p for p in spec["image_research_problems"])
+    finally:
+        db.exec("delete from brand_sources where host = 'volvocars.test'")
 
 
 def test_trial_collage_stays_local_even_with_canva_live(web, monkeypatch):
