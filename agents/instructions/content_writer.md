@@ -45,6 +45,8 @@ Lista proizvoda (npr. „5 seruma za…“) nije katalog kada svaki proizvod ima
 ## 5. Šta strogo izbegavati?
 Nemoj pisati:
 - naslove u formi stručnog vodiča ili tehničke analize;
+- klikbejt naslove (preterivanje, skrivanje teme, „nećete verovati“) i preterane superlative (vlasnik, 2026-12-21);
+- isti obrazac uvoda iz teksta u tekst;
 - uvode koji zvuče kao reklamni tekst;
 - previše tehničkih detalja i oznaka modela;
 - rečenice koje čitaocu govore šta treba da testira u salonu, osim ako je tema izričito kupovni vodič;
@@ -125,4 +127,4 @@ Izaberi vrstu koja odgovara temi i upiši je u article_format. Tvoj stil iznad v
 - products: svi proizvodi i brendovi iz teksta. Za svaki: brand, name, product_type (npr. serum, maskara, SUV), variant (nijansa, veličina ili verzija, ako je tekst navodi), url (link iz naziva), link_kind („zvanicna_srbija“, „prodavnica_srbija“, „zvanicna_regionalna“ ili „zvanicna_globalna“), shop_url i shop (samo ako tekst ima i drugi link ka prodavnici u Srbiji), link_status („pronadjen“ ili „nije_pronadjen“) i, ako linka nema, no_link_reason jednom rečenicom (npr. „zvanična stranica za Srbiju ne postoji, a globalna nema ovu nijansu“). price samo ako je viđena na stranici.
 - visual_brief: opis glavne fotografije (kompozicija, atmosfera); bez prepoznatljivih stvarnih osoba osim ako je reč o licenciranom materijalu.
 - social_angle: jedna rečenica, sa brendom ili proizvodom.
-- Kada dobiješ primedbe kontrole kvaliteta ili vlasnika, ispravi sve navedene probleme i ukratko ih navedi u revision_notes. Ako vlasnik traži da tekst prepišeš po ovom vodiču, napiši ga iznova, ne samo popravke. Ako dobiješ previous_products, zadrži proizvode koji nisu bili sporni.
+- Kada dobiješ primedbe kontrole kvaliteta ili vlasnika, ispravi sve navedene probleme i ukratko ih navedi u revision_notes. Ako vlasnik traži da tekst prepišeš po ovom vodiču, napiši ga iznova, ne samo popravke. Ako dobiješ previous_products, zadrži proizvode koji nisu bili sporni, sa njihovim linkovima, kao i izvore i linkove izvora iz prethodne verzije koji nisu bili sporni. Naslov menjaj samo ako to traže primedbe ili vlasnik (vlasnik, 2026-12-21).

@@ -198,3 +198,68 @@ def test_dusan_sees_the_kind_of_text(monkeypatch):
     monkeypatch.setattr(h, "run_agent", fake)
     h.review(str(v["article_id"]))
     assert seen["task"]["article"]["article_format"] == "lista_proizvoda"
+
+
+# ------------------------------------------------------------------ revision of an existing text (owner 2026-12-21)
+def _revise(monkeypatch, article_id, out, simulated=True, answers=None):
+    """A revision task for an existing article ("Traži izmene"); Milica's answer is given, links answer as in answers."""
+    a = db.one("select id, active_version_id from agents where key = 'content_writer'")
+    run_id = str(db.one("""insert into agent_runs(agent_id, version_id, trigger, status, provider, model)
+                           values (%s, %s, 'test', 'succeeded', 'mock', 'mock-1') returning id""",
+                        [a["id"], a["active_version_id"]])["id"])
+    monkeypatch.setattr(h, "run_agent", lambda key, **kw: runtime.RunResult(run_id, out, simulated, 0, "mock", "mock-1"))
+    real = h.products.verify
+    monkeypatch.setattr(h.products, "verify", lambda *a, **kw: real(
+        *a, **kw, checker=lambda u: next((r for k, r in (answers or {}).items() if k in u), (True, "200"))))
+    db.exec("update articles set state = 'revision' where id = %s", [article_id])
+    tk = db.one("""insert into tasks(agent_key, kind, brief, priority, article_id, assigned_by, due_at, is_test)
+                   values ('content_writer', 'revision', '{"brief": "Revizija po zahtevu vlasnika: prepiši po vodiču"}', 1,
+                           %s, 'owner', now(), true) returning id""", [article_id])
+    h.write_article(str(tk["id"]))
+    return db.one("""select v.* from articles a join article_versions v on v.id = a.current_version_id
+                     where a.id = %s""", [article_id])
+
+
+def test_revision_keeps_the_article_its_history_and_earlier_sources(monkeypatch):
+    first = _write(monkeypatch, _pilot())
+    again = {**_pilot(), "_web": {"searches": 1, "sources": []}}     # the new search does not find the pages again
+    v = _revise(monkeypatch, first["article_id"], again)
+    assert v["article_id"] == first["article_id"] and v["id"] != first["id"]
+    assert db.val("select count(*) from article_versions where article_id = %s", [first["article_id"]]) == 2
+    assert {s["url"] for s in v["sources"]} == {u for _, _, u in SERUMS}
+    assert [p["name"] for p in v["extra"]["products"]] == [n for _, n, _ in SERUMS]
+
+
+def test_revision_keeps_a_checked_product_link_the_site_now_refuses_and_drops_a_gone_one(monkeypatch):
+    first = _write(monkeypatch, _pilot())
+    again = {**_pilot(), "_web": {"searches": 1, "sources": []}}
+    v = _revise(monkeypatch, first["article_id"], again, simulated=False,
+                answers={"vichy.rs": (None, "403"), "garnier.rs": (False, "404")})
+    assert "[Vichy Minéral 89](https://www.vichy.rs/mineral-89)" in v["body_md"]
+    assert "garnier.rs" not in v["body_md"] and "Garnier Hyaluronic Aloe Serum" in v["body_md"]
+    assert "[Clarins Double Serum](https://www.clarins.com/double-serum?utm_source=openai)" in v["body_md"]
+
+
+def test_new_text_still_drops_a_refused_link_nobody_found(monkeypatch):
+    out = {**_pilot(), "_web": {"searches": 1, "sources": []}, "sources": []}
+    a = db.one("select id, active_version_id from agents where key = 'content_writer'")
+    run_id = str(db.one("""insert into agent_runs(agent_id, version_id, trigger, status, provider, model)
+                           values (%s, %s, 'test', 'succeeded', 'mock', 'mock-1') returning id""",
+                        [a["id"], a["active_version_id"]])["id"])
+    monkeypatch.setattr(h, "run_agent", lambda key, **kw: runtime.RunResult(run_id, out, False, 0, "mock", "mock-1"))
+    real = h.products.verify
+    monkeypatch.setattr(h.products, "verify", lambda *a, **kw: real(
+        *a, **kw, checker=lambda u: (None, "403") if "vichy.rs" in u else (True, "200")))
+    tk = db.one("""insert into tasks(agent_key, kind, brief, priority, assigned_by, due_at, is_test)
+                   values ('content_writer', 'article', '{"brief": "serumi"}', 1, 'owner', now(), true) returning id""")
+    r = h.write_article(str(tk["id"]))
+    v = db.one("select * from article_versions where article_id = %s", [r["article_id"]])
+    assert "](https://www.vichy.rs/mineral-89)" not in v["body_md"]
+
+
+def test_revision_and_control_rules_from_the_owner():
+    assert "izvore i linkove izvora iz prethodne verzije koji nisu bili sporni" in WRITER
+    assert "Naslov menjaj samo ako to traže primedbe ili vlasnik" in WRITER
+    assert "klikbejt naslove" in WRITER and "isti obrazac uvoda" in WRITER
+    assert "nikad ne potvrđuj činjenicu koju nisi mogao da proveriš" in QC
+    assert "Izjava proizvođača nije dokaz" in QC and "model, generaciju i varijantu" in QC
