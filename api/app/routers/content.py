@@ -300,12 +300,14 @@ class ApproveBody(BaseModel):
     scheduled_for: datetime | None = None
     publish_now: bool = False
     confirm_link_review: bool = False    # owner 2026-12-19: her look at links that MAY hold a secret (dangerous ones: never)
+    confirm_cover_rights: bool = False   # owner 2026-12-21: she checked the rights of a composed cover's parts
 
 
 @router.post("/articles/{aid}/approve")
 def approve(aid: str, body: ApproveBody, user: dict = Depends(require("approve"))):
     when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
-    return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_link_review)
+    return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_link_review,
+                  body.confirm_cover_rights)
 
 
 class ScheduleBody(BaseModel):
