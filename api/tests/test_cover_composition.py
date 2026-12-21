@@ -82,32 +82,57 @@ def test_one_or_six_photos_are_not_a_composition():
         cover.compose([_img(900, 900)] * 6)
 
 
-# ------------------------------------------------------------------ rights from the brand library
-def _source(host, prefix="", status="nepoznato", rights=None) -> None:
-    norm = "cov" + host.replace(".", "")
+# ------------------------------------------------------------------ rights: never confirmed from the library
+def _source(host, brand, prefix="", status="nepoznato", rights=None) -> None:
+    from app.services import brand_library
+    norm = brand_library.norm(brand)
     bid = db.val("""insert into brands(name, norm_name) values (%s, %s) on conflict (norm_name) do update set name = excluded.name
-                    returning id""", [norm, norm])
+                    returning id""", [brand, norm])
     db.exec("""insert into brand_sources(brand_id, host, path_prefix, url, rights_status, rights) values (%s, %s, %s, %s, %s, %s)""",
             [bid, host, prefix, f"https://{host}{prefix}", status, Jsonb(rights or {})])
 
 
-def test_rights_unknown_confirmed_refused_and_edit_limits():
-    assert cover.source_rights("https://nepoznat-izvor.test/p")["state"] == "nepoznato"
-    _source("prava-ok.test", "/press", "potvrdjeno", {"license_type": "press", "scope": "urednicka"})
-    _source("prava-ok.test", "", "u_proveri")
-    assert cover.source_rights("https://prava-ok.test/press/a")["state"] == "potvrdjeno"      # the longest matching path
-    assert cover.source_rights("https://prava-ok.test/shop/a")["state"] == "u_proveri"
-    _source("odbijen.test", "", "odbijeno")
-    assert cover.eligible(cover.source_rights("https://odbijen.test/x"))[0] is False
-    _source("ograniceno.test", "", "potvrdjeno", {"edit_restrictions": "bez izmena i kolaža"})
-    ok, why = cover.eligible(cover.source_rights("https://ograniceno.test/x"))
+CONFIRMED = {"license_type": "press", "scope": "urednicka", "evidence_url": "https://x.test/uslovi"}
+
+
+def test_a_confirmed_source_never_confirms_the_photo_portal_or_composition():
+    """Owner's review of PR 37, point 1: the library records rights of a SOURCE; no part is ever cleared by it."""
+    assert cover.source_rights("https://nepoznat-izvor.test/p", "Nepoznat")["state"] == "nepotvrdjeno"
+    _source("prava-ok.test", "Brend Ok", "/press", "potvrdjeno", CONFIRMED)
+    _source("prava-ok.test", "Brend Ok", "", "u_proveri")
+    r = cover.source_rights("https://prava-ok.test/press/a", "Brend Ok")
+    assert r["state"] == "nepotvrdjeno" and "fotografiju, portal i kompoziciju" in r["label"]
+    assert r["source_state"] == "potvrdjeno" and r["source_label"] == "izvor ima zabeležena prava"   # information only
+    assert cover.source_rights("https://prava-ok.test/shop/a", "Brend Ok")["source_state"] == "u_proveri"   # longest path
+    parts = [{"product": "A", "rights": r, "publisher": "A", "host": "a"},
+             {"product": "B", "rights": cover.source_rights("https://prava-ok.test/press/b", "Brend Ok"), "publisher": "B", "host": "b"}]
+    desc = cover.describe(parts, [{}, {}], "ivory")
+    assert desc["rights_ok"] is False and desc["unconfirmed"] == ["A", "B"] and "nije odobrena za objavljivanje" in desc["rights_note"]
+
+
+def test_several_brands_on_one_domain_never_share_rights():
+    _source("zajednicki-shop.test", "Brend Jedan", "", "potvrdjeno", CONFIRMED)
+    _source("zajednicki-shop.test", "Brend Dva", "", "odbijeno")
+    one = cover.source_rights("https://zajednicki-shop.test/p/1", "Brend Jedan")
+    two = cover.source_rights("https://zajednicki-shop.test/p/2", "Brend Dva")
+    three = cover.source_rights("https://zajednicki-shop.test/p/3", "Brend Tri")
+    assert one["source_state"] == "potvrdjeno" and one["state"] == "nepotvrdjeno" and one["other_brands_on_host"] == 1
+    assert cover.eligible(one)[0] is True
+    assert two["source_state"] == "odbijeno" and cover.eligible(two)[0] is False   # refused for ITS brand
+    # a brand with no source of its own on that domain gets nothing from the others: neither confirmed nor refused
+    assert three["source_state"] == "nepoznato" and three["source_id"] is None and three["other_brands_on_host"] == 2
+    assert cover.eligible(three)[0] is True
+    assert cover.source_rights("https://zajednicki-shop.test/p/4", "")["source_id"] is None   # no brand: nothing
+
+
+def test_refused_expired_or_edit_limited_source_of_its_brand_stays_out():
+    _source("odbijen.test", "Brend Odbijen", "", "odbijeno")
+    assert cover.eligible(cover.source_rights("https://odbijen.test/x", "Brend Odbijen"))[0] is False
+    _source("ograniceno.test", "Brend Ogranicen", "", "potvrdjeno", {**CONFIRMED, "edit_restrictions": "bez izmena i kolaža"})
+    ok, why = cover.eligible(cover.source_rights("https://ograniceno.test/x", "Brend Ogranicen"))
     assert not ok and "ograničenja izmene" in why
-    _source("isteklo.test", "", "potvrdjeno", {"valid_until": "2020-01-01"})
-    assert cover.eligible(cover.source_rights("https://isteklo.test/x"))[0] is False
-    desc = cover.describe([{"product": "A", "rights": cover.source_rights("https://prava-ok.test/press/a"), "publisher": "A", "host": "a"},
-                           {"product": "B", "rights": cover.source_rights("https://nepoznat-izvor.test/p"), "publisher": "B", "host": "b"}],
-                          [{}, {}], "ivory")
-    assert not desc["rights_ok"] and desc["unconfirmed"] == ["B"] and "nije odobrena za objavljivanje" in desc["rights_note"]
+    _source("isteklo.test", "Brend Istekao", "", "potvrdjeno", {**CONFIRMED, "valid_until": "2020-01-01"})
+    assert cover.eligible(cover.source_rights("https://isteklo.test/x", "Brend Istekao"))[0] is False
 
 
 # ------------------------------------------------------------------ production: the cover of a product text
@@ -126,7 +151,7 @@ def test_product_text_cover_is_a_composition_with_every_part_recorded(web, monke
     assert feat["credit"].startswith("Foto: ") and feat["credit"].endswith("kompozicija Cliché")
     assert "bez isecanja, uvećanja, retuša, AI-ja i uklanjanja pozadine" in feat["license"]
     for p in comp["parts"]:
-        assert p["page_url"] and p["image_url"] and p["rights"]["state"] == "nepoznato"
+        assert p["page_url"] and p["image_url"] and p["rights"]["state"] == "nepotvrdjeno"
         assert p["processing"]["scale"] <= 1 and not p["processing"]["cropped"]
     # nothing confirmed: never shown as cleared
     assert comp["rights_ok"] is False and len(comp["unconfirmed"]) == len(comp["parts"])
@@ -155,7 +180,7 @@ def test_switch_off_or_one_product_keeps_the_single_photo(web, monkeypatch):
 
 def test_refused_source_stays_out_of_the_cover(web, monkeypatch):
     _research(monkeypatch)
-    _source("volvocars.test", "", "odbijeno")
+    _source("volvocars.test", "Volvo", "", "odbijeno")
     try:
         aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
         h.design(aid, move_state=False)
@@ -164,6 +189,24 @@ def test_refused_source_stays_out_of_the_cover(web, monkeypatch):
         assert "Volvo" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
     finally:
         db.exec("delete from brand_sources where host = 'volvocars.test'")
+
+
+def test_a_fully_confirmed_library_still_needs_her_confirmation(web, monkeypatch):
+    """Every source confirmed in the library: the cover is still not cleared and approval still asks her."""
+    _research(monkeypatch)
+    hosts = ["volvocars.test", "audi.test", "bmw.test", "mercedes-benz.test", "lexus.test"]
+    for host, brand in zip(hosts, ["Volvo", "Audi", "BMW", "Mercedes-Benz", "Lexus"]):
+        _source(host, brand, "", "potvrdjeno", CONFIRMED)
+    try:
+        aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
+        h.design(aid, move_state=False)
+        comp = _composed(aid)["composition"]
+        assert comp["rights_ok"] is False and all(p["rights"]["state"] == "nepotvrdjeno" for p in comp["parts"])
+        assert any(p["rights"]["source_state"] == "potvrdjeno" for p in comp["parts"])
+        with pytest.raises(publishing.ApprovalError):
+            publishing.approve_article(aid, _owner())
+    finally:
+        db.exec("delete from brand_sources where host = any(%s)", [hosts])
 
 
 def test_approval_needs_her_confirmation_of_the_cover_rights(web, monkeypatch):
@@ -193,6 +236,7 @@ def test_photo_test_shows_a_trial_cover_and_changes_nothing(web):
     assert t["rights_ok"] is False and "nepotvrđenih kandidata" in t["candidates_note"]
     assert all(p["relevance"] in ("relevantan", "potencijalni") for p in t["parts"])
     assert "featured image" in t["clean_note"]
+    assert "Članak se ne menja" in t["saved_note"] and "čuva se na serveru" in t["saved_note"]
     # nothing saved to the article, no AI call, no internal keys left in the report
     assert db.val("select count(*) from visual_assets where article_id = %s", [aid]) == assets
     assert db.val("select count(*) from agent_runs") == runs
@@ -204,3 +248,69 @@ def test_photo_test_with_one_product_explains_why_no_trial_cover(web):
     aid, _ = _article(web, _all_products(web)[:1])
     t = photo_test.run(aid)["cover_trial"]
     assert not t["made"] and "bar 2" in t["reason"]
+
+
+# ------------------------------------------------------------------ migration 028 (owner's review of PR 37, point 2)
+def _guard_body(sql: str) -> str:
+    start = sql.index("create or replace function visual_assets_guard()")
+    body = sql[start:sql.index("end $$;", start) + len("end $$;")]
+    return " ".join(body.split())
+
+
+def test_028_guard_is_the_previous_guard_plus_composition():
+    """The guard in force before 028 is the one of 013 (002's was replaced by it; nothing later redefines it).
+    028 keeps every condition of it word for word and only adds the composition."""
+    from app.migrate import MIG_DIR
+    defs = {f.name: _guard_body(f.read_text()) for f in sorted(MIG_DIR.glob("*.sql")) if "function visual_assets_guard()" in f.read_text()}
+    assert list(defs) == ["002_rules.sql", "013_body_images.sql", "028_cover_composition.sql"]
+    before, after = defs["013_body_images.sql"], defs["028_cover_composition.sql"]
+    added = " or new.composition is distinct from old.composition"
+    assert after == before.replace(" or new.third_party is distinct from old.third_party then",
+                                   " or new.third_party is distinct from old.third_party" + added + " then")
+    assert after != before
+    # every condition of 002 is still there too
+    for cond in ("new.storage_path <> old.storage_path", "new.content_hash <> old.content_hash", "new.format <> old.format",
+                 "new.article_id is distinct from old.article_id", "if tg_op = 'DELETE'"):
+        assert cond in after
+    live = " ".join(db.val("select pg_get_functiondef('visual_assets_guard'::regproc)").split())
+    for cond in ("storage_path", "content_hash", "format", "article_id", "placement", "sort", "caption", "credit",
+                 "source_url", "third_party", "composition", "DELETE"):
+        assert cond in live
+
+
+def _asset(aid: str) -> dict:
+    return db.one("""insert into visual_assets(article_id, format, storage_path, origin, content_hash, is_primary)
+                     values (%s, 'web_featured', 'assets/x.png', 'template_render', 'h1', true) returning *""", [aid])
+
+
+@pytest.mark.parametrize("col,val", [("storage_path", "'drugo.png'"), ("content_hash", "'h2'"), ("format", "'web_inline'"),
+                                     ("placement", "'X'"), ("sort", "9"), ("caption", "'X'"), ("credit", "'X'"),
+                                     ("source_url", "'https://x.test/a.jpg'"), ("third_party", "true"),
+                                     ("composition", "'{\"parts\": []}'::jsonb")])
+def test_every_protected_field_of_an_approved_visual_still_refuses_change(web, col, val):
+    aid, _ = _article(web, _all_products(web)[:1])
+    a = _asset(aid)
+    publishing.approve_article(aid, _owner())
+    with pytest.raises(psycopg.errors.RaiseException):
+        db.exec(f"update visual_assets set {col} = {val} where id = %s", [a["id"]])
+    with pytest.raises(psycopg.errors.RaiseException):
+        db.exec("delete from visual_assets where id = %s", [a["id"]])
+    assert db.val("select count(*) from approvals where article_id = %s and valid", [aid]) == 1   # approval untouched
+
+
+def test_rollback_to_the_previous_app_is_safe(web):
+    """After going back to v2026.12.19-1 the column stays: the old code never names it, and what it writes and changes
+    still works. 028 can run again without harm."""
+    from app.migrate import MIG_DIR
+    with db.tx() as c:
+        c.execute((MIG_DIR / "028_cover_composition.sql").read_text())   # idempotent
+    aid, _ = _article(web, _all_products(web)[:1])
+    # the old code's own insert (e8d6ab3, _render_asset): no composition column named
+    old = db.one("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height, storage_path, origin,
+                    license, credit, alt_text, content_hash, is_primary, run_id, source_url, source_page_url, third_party)
+                    values (%s,null,null,'web_featured',1600,900,'assets/o.png','template_render','L','C','A','h3',true,null,null,null,false)
+                    returning *""", [aid])
+    assert old["composition"] is None
+    # what the old code changes on a visual is still allowed: switching it off, its alt text, its licence text
+    db.exec("update visual_assets set alt_text = 'novo', license = 'L2' where id = %s", [old["id"]])
+    db.exec("update visual_assets set active = false where id = %s", [old["id"]])

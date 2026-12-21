@@ -140,9 +140,9 @@ export function ApprovalDetail() {
               <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okUnsafe} onChange={e => setOkUnsafe(e.target.checked)} />
                 <span>Pogledala sam ove linkove: nema tajnih podataka.</span></label></div>}
             {coverParts.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
-              <b>Naslovna je kompozicija tuđih fotografija, a prava nisu potvrđena</b> za: {coverParts.join(", ")}. Izvori su ispod naslovne u pregledu.
+              <b>Naslovna je kompozicija tuđih fotografija; dozvola nije potvrđena</b> za: {coverParts.join(", ")}. Izvori su ispod naslovne u pregledu.
               <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okCover} onChange={e => setOkCover(e.target.checked)} />
-                <span>Proverila sam prava za ove fotografije i mogu da se objave u kompoziciji.</span></label></div>}
+                <span>Proverila sam stvarnu dozvolu za svaku od ovih fotografija: za objavu na portalu i u kompoziciji.</span></label></div>}
             <label className="label">Termin objave na sajtu</label>
             <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
             <div className="grid gap-2">

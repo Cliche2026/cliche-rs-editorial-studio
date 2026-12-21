@@ -1180,7 +1180,7 @@ def _cover_composition(slots: list[dict], picks: dict, by_id: dict, palette: str
         label = (s.get("bi") or {}).get("alt_text") or ""
         if not c or c.get("kind") != "image" or label in seen:
             continue
-        rights = cover.source_rights(c.get("page_url") or "")
+        rights = cover.source_rights(c.get("page_url") or "", (s.get("product") or {}).get("brand") or "")
         ok, why = cover.eligible(rights)
         if not ok:
             left_out.append(f"{label} ({why})")

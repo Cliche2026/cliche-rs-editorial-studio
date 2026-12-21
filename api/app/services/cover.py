@@ -26,10 +26,16 @@ MIN_PARTS, MAX_PARTS = 2, 5
 SIZE = 1200                 # square, like the featured photo (the card shows it in its near-square panel)
 MARGIN = 0.07               # palette mat around the parts: the card's panel crop (≈3 %) never reaches a product
 GAP = 0.035
-# rights states (brand_library.rights_state) under which a part may be used without the owner's extra confirmation
-CLEARED = ("potvrdjeno", "uskoro_istice")
-RIGHTS_TEXT = {"potvrdjeno": "potvrđena (zabeležila vlasnica)", "uskoro_istice": "potvrđena, uskoro ističu",
-               "u_proveri": "u proveri", "nepoznato": "nepoznata", "isteklo": "istekla", "odbijeno": "odbijena"}
+# Owner's review of PR 37 (2026-12-21, point 1): what the brand library records is the rights of a SOURCE (a site or a
+# section of it), never a permission for one photo, for the portal or for a composition. So no part of a composition is
+# ever shown as cleared from the library: each one stays "not confirmed" until the owner checks the real permission and
+# confirms it at approval. The source's record is shown only as information, and only the source of the product's OWN
+# brand counts (several brands can sit on one domain: a shop, a group site).
+PART_STATE = "nepotvrdjeno"
+PART_LABEL = "nije potvrđeno za ovu fotografiju, portal i kompoziciju"
+SOURCE_TEXT = {"potvrdjeno": "izvor ima zabeležena prava", "uskoro_istice": "izvor ima zabeležena prava koja uskoro ističu",
+               "u_proveri": "prava izvora su u proveri", "nepoznato": "prava izvora nisu upisana",
+               "isteklo": "prava izvora su istekla", "odbijeno": "izvor je odbijen"}
 BACKGROUND = "originalna pozadina fotografije, nepromenjena (ništa nije isečeno ni uklonjeno)"
 
 
@@ -42,30 +48,40 @@ def layout_label(n: int) -> str:
     return {2: "dve kolone", 3: "tri kolone", 4: "mreža 2 × 2", 5: "tri gore, dve dole"}[n]
 
 
-def source_rights(page_url: str, conn=None) -> dict:
-    """The rights the owner recorded for the source of one page (brand library, PR 35): the source with the longest
-    matching path on the page's host. Nothing found = nepoznato. Nina never writes these."""
+def source_rights(page_url: str, brand: str = "", conn=None) -> dict:
+    """A part's rights: ALWAYS not confirmed (see PART_STATE). Added as information: what the owner recorded for the
+    source of this page in the brand library — the source of the product's own brand with the longest matching path on
+    the page's host. A source of another brand on the same host is never used for this one."""
+    out = {"state": PART_STATE, "label": PART_LABEL, "source_id": None, "source_state": "nepoznato",
+           "source_label": "izvor ovog brenda nije u biblioteci", "edit_restrictions": "", "other_brands_on_host": 0,
+           "note": ("Biblioteka beleži prava izvora, ne dozvolu za ovu fotografiju, portal i kompoziciju: "
+                    "stvarnu dozvolu proverava vlasnica.")}
     host = brand_library.host_of(page_url)
+    if not host:
+        return out
     path = urlsplit(page_url or "").path or "/"
-    q = """select id, host, path_prefix, rights_status, rights from brand_sources where host = %s
-           order by length(path_prefix) desc"""
-    rows = (conn.execute(q, [host]).fetchall() if conn is not None else db.all(q, [host])) if host else []
-    row = next((r for r in rows if not r["path_prefix"] or path.startswith(r["path_prefix"])), None)
+    q = """select s.id, s.path_prefix, s.rights_status, s.rights, b.norm_name, b.alias_norms from brand_sources s
+           join brands b on b.id = s.brand_id where s.host = %s order by length(s.path_prefix) desc"""
+    rows = conn.execute(q, [host]).fetchall() if conn is not None else db.all(q, [host])
+    bn = brand_library.norm(brand) if brand else ""
+    mine = [r for r in rows if bn and (r["norm_name"] == bn or bn in (r["alias_norms"] or []))]
+    out["other_brands_on_host"] = len({r["norm_name"] for r in rows} - ({r["norm_name"] for r in mine}))
+    row = next((r for r in mine if not r["path_prefix"] or path.startswith(r["path_prefix"])), None)
     if not row:
-        return {"state": "nepoznato", "label": RIGHTS_TEXT["nepoznato"], "source_id": None, "edit_restrictions": "",
-                "note": "izvor nije u biblioteci brendova ili prava nisu upisana"}
+        return out
     r = row["rights"] or {}
-    state = brand_library.rights_state(row["rights_status"], r)
-    return {"state": state, "label": RIGHTS_TEXT.get(state, state), "source_id": str(row["id"]),
-            "edit_restrictions": str(r.get("edit_restrictions") or "").strip()[:300],
-            "note": "prava zabeležena za ovaj izvor u biblioteci brendova"}
+    st = brand_library.rights_state(row["rights_status"], r)
+    out.update({"source_id": str(row["id"]), "source_state": st, "source_label": SOURCE_TEXT.get(st, st),
+                "edit_restrictions": str(r.get("edit_restrictions") or "").strip()[:300]})
+    return out
 
 
 def eligible(rights: dict) -> tuple[bool, str]:
-    """May this photo go into a composition at all? A refused source never; a source whose recorded terms limit
-    editing never either (a composition re-arranges the photo, and the terms are text Studio can't judge)."""
-    if rights["state"] in ("odbijeno", "isteklo"):
-        return False, f"prava izvora: {rights['label']}"
+    """May this photo go into a composition at all? Never from a source of its own brand that the owner refused or whose
+    permission expired, nor from one whose recorded terms limit editing (a composition re-arranges the photo, and those
+    terms are text Studio can't judge)."""
+    if rights.get("source_state") in ("odbijeno", "isteklo"):
+        return False, rights["source_label"]
     if rights.get("edit_restrictions"):
         return False, f"izvor ima zabeležena ograničenja izmene („{rights['edit_restrictions'][:80]}“)"
     return True, ""
@@ -133,14 +149,14 @@ def compose(photos: list[bytes], palette: str = "ivory", size: int = SIZE) -> tu
 def describe(parts: list[dict], processing: list[dict], palette: str, *, trial: bool = False) -> dict:
     """The record kept with the cover (visual_assets.composition): every part with its source, rights and processing."""
     full = [{**p, "processing": pr} for p, pr in zip(parts, processing)]
-    unconfirmed = [p["product"] for p in full if p["rights"]["state"] not in CLEARED]
+    unconfirmed = [p["product"] for p in full]   # never cleared by the library (owner's review, point 1)
     return {"kind": "kompozicija", "trial": trial, "layout": layout_label(len(full)), "size": [SIZE, SIZE], "palette": palette,
             "parts": full, "rights_ok": not unconfirmed, "unconfirmed": unconfirmed,
             "card_note": ("U kartici naslovne kompozicija stoji u levom delu (oko 58 % širine) i seče se samo po rubu "
                           "pozadine; proizvodi su unutar margine."),
-            "rights_note": ("Prava su potvrđena za sve delove." if not unconfirmed else
-                            f"Prava nisu potvrđena za {len(unconfirmed)} od {len(full)} delova: {', '.join(unconfirmed)}. "
-                            "Kompozicija nije odobrena za objavljivanje dok to ne potvrdiš pri odobravanju.")}
+            "rights_note": (f"Dozvola nije potvrđena ni za jedan od {len(full)} delova (za konkretnu fotografiju, portal i "
+                            "kompoziciju). Kompozicija nije odobrena za objavljivanje dok ne proveriš stvarne dozvole i to "
+                            "ne potvrdiš pri odobravanju.")}
 
 
 def part_of(c: dict, product: str, rights: dict) -> dict:
@@ -159,6 +175,7 @@ def license_text(desc: dict) -> str:
     lines = [f"Kompozicija Cliché od {len(desc['parts'])} tuđih fotografija ({desc['layout']}). Svaka fotografija je samo "
              "smanjena i postavljena na pozadinu Cliché palete: bez isecanja, uvećanja, retuša, AI-ja i uklanjanja pozadine."]
     for p in desc["parts"]:
-        lines.append(f"• {p['product']}: izvor {p['page_url']}; prava: {p['rights']['label']}.")
+        lines.append(f"• {p['product']}: izvor {p['page_url']}; dozvola: {p['rights']['label']} "
+                     f"(biblioteka: {p['rights']['source_label']}).")
     lines.append(desc["rights_note"] + " Navođenje izvora nije zamena za dozvolu.")
     return "\n".join(lines)

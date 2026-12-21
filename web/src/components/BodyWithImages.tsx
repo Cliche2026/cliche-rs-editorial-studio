@@ -11,17 +11,18 @@ function host(u?: string) { try { return u ? new URL(u).hostname.replace(/^www\.
  *  done to it. Unconfirmed rights are never shown as cleared. */
 export function CompositionParts({ c }: { c: any }) {
   if (!c?.parts?.length) return null;
-  const ok = (p: any) => ["potvrdjeno", "uskoro_istice"].includes(p.rights?.state);
   return <div className="mt-2 text-xs rounded-lg border border-[var(--color-line)] bg-white px-3 py-2">
     <div className="flex flex-wrap items-center gap-1.5 mb-1">
       <b>Kompozicija od {c.parts.length} originalnih fotografija ({c.layout})</b>
       {c.trial && <span className="badge">probna</span>}
-      <span className={`badge ${c.rights_ok ? "badge-ok" : "badge-gold"}`}>{c.rights_ok ? "prava potvrđena za sve delove" : "prava nisu potvrđena · nije odobreno za objavu"}</span></div>
+      {/* owner's review of PR 37: never green from the library — a source's record is not a permission for this photo */}
+      <span className="badge badge-gold">dozvole nisu potvrđene · nije odobreno za objavu</span></div>
     <p className="text-[var(--color-muted)] mb-1">Svaka fotografija je samo smanjena i postavljena na pozadinu palete: bez isecanja, uvećanja, retuša, AI-ja i uklanjanja pozadine.</p>
     <ol className="list-decimal ml-4 space-y-0.5">{c.parts.map((p: any, i: number) => <li key={i}>
       <b>{p.product}</b> · {p.publisher || p.host}
       {p.page_url && <> · <a className="underline" href={p.page_url} target="_blank" rel="noreferrer noopener">izvor: {host(p.page_url)}</a></>}
-      {" · "}<span className={ok(p) ? "text-[var(--color-ok)]" : "text-[#8A6516]"}>prava: {p.rights?.label || "nepoznata"}</span>
+      {" · "}<span className="text-[#8A6516]">dozvola: {p.rights?.label || "nije potvrđena"}</span>
+      {p.rights?.source_label && <span className="text-[var(--color-muted)]"> · biblioteka (samo podatak o izvoru): {p.rights.source_label}</span>}
       {p.processing && <span className="text-[var(--color-muted)]"> · {p.processing.original_size?.join("×")} → {p.processing.placed_size?.join("×")} px</span>}
       {p.relevance_label && <span className="text-[var(--color-muted)]"> · {p.relevance === "relevantan" ? "relevantan kandidat" : "potencijalni kandidat"}</span>}
     </li>)}</ol>

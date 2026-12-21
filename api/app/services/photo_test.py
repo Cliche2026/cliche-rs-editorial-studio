@@ -297,7 +297,8 @@ def _cover_trial(article_id: str, v: dict, results: list[dict]) -> dict:
     """What Nina's cover composition would look like for this text, made from the test's own candidates: per product
     the best candidate that names it (relevant first, then potential), 2–5 products. Nothing is saved to the article:
     the composition and the featured card (drawn by the internal renderer, as when Canva is off) live only in this
-    report. The candidates are UNCONFIRMED (no paid look at them): in production Nina's own picks are used."""
+    report — and the report itself is kept (the last test of the article, tests/photo/<id>.json, replaced by the next
+    one). The candidates are UNCONFIRMED (no paid look at them): in production Nina's own picks are used."""
     parts, photos, left_out = [], [], []
     for r in results:
         trial = r.pop("_trial", [])
@@ -311,7 +312,7 @@ def _cover_trial(article_id: str, v: dict, results: list[dict]) -> dict:
         if not best:
             continue
         item, c, data = best
-        rights = cover.source_rights(c.get("page_url") or "")
+        rights = cover.source_rights(c.get("page_url") or "", r.get("brand") or "")
         ok, why = cover.eligible(rights)
         part = {**cover.part_of(c, r.get("product") or "", rights), "relevance": item["relevance"],
                 "relevance_label": item["relevance_label"], "preview": item.get("preview")}
@@ -323,7 +324,8 @@ def _cover_trial(article_id: str, v: dict, results: list[dict]) -> dict:
     out = {"made": False, "parts": parts, "left_out": left_out, "candidates_note": (
         "Probni kolaž je od nepotvrđenih kandidata iz ovog testa (bez plaćenog pregleda). U produkciji Nina koristi "
         "fotografije koje je sama pregledala i izabrala za tekst."),
-        "saved_note": "Ništa nije sačuvano u članku: kolaž i kartica postoje samo u ovom izveštaju.",
+        "saved_note": ("Članak se ne menja: tekst, slike, naslovna i objave ostaju isti. Poslednji probni izveštaj, zajedno "
+                       "sa ovim kolažem i karticom, čuva se na serveru da bi mogao ponovo da se otvori; sledeći test ga zamenjuje."),
         "card_note": ("Kartica je nacrtana internim crtačem sa postojećom šablonom „Sajt — naslovna slika članka“ (fotografija levo, "
                       "kategorija i naslov desno). Sa Canvom izgleda isto, uz sitne razlike u slovima."),
         "clean_note": ("Na portal danas ide cela kartica, sa naslovom (WordPress „featured image“). Čist vizual bez naslova "
