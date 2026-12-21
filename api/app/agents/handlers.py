@@ -303,9 +303,17 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
             "topic": {k: topic[k] for k in ("headline", "angle", "description")} if topic else None,
             "web_search": bool(web), "internal_link_candidates": links, "revision_feedback": feedback,
             "previous_version": previous}
+    earlier: set[str] = set()       # pages the earlier version already used and checked (sources, product links)
+    earlier_sources: set[str] = set()
     if previous and article:
-        prev_extra = db.val("select extra from article_versions where id = %s", [article["current_version_id"]]) or {}
+        prev_extra = prev["extra"] or {}
         task["previous_products"] = prev_extra.get("products", [])
+        # owner 2026-12-21: a revision of an existing text keeps what was already researched. Its sources stay
+        # sources even if the new search does not return them again, and a product link that worked before is not
+        # dropped only because the site now refuses the check or answers late (a 404 still removes it).
+        earlier_sources = {s["url"] for s in prev["sources"] or [] if isinstance(s, dict) and s.get("url")}
+        earlier = earlier_sources | set(prev_extra.get("verified_links") or []) | {
+            p[k] for p in prev_extra.get("products") or [] if isinstance(p, dict) for k in ("url", "shop_url") if p.get(k)}
     external = with_source_excerpts(topic["sources"] if topic else [])
     db.exec("update tasks set status = 'in_progress', attempts = attempts + 1 where id = %s", [task_id])
     try:
@@ -325,7 +333,7 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                 [str(e)[:500], task_id])
         raise
     o = res.output
-    found = set((o.get("_web") or {}).get("sources") or [])
+    found = set((o.get("_web") or {}).get("sources") or []) | earlier
     found_n = {products.norm(u) for u in found}
     keep = {s.get("url") for s in external if isinstance(s, dict) and s.get("url")} | {x["url"] for x in links}
     report: dict = {}
@@ -338,7 +346,8 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     cites = products.citations(body, report.get("links"))
     extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
              "web_searches": (o.get("_web") or {}).get("searches", 0), "citations": cites,
-             "link_summary": products.summary(prods, cites), "link_network": report.get("network")}
+             "link_summary": products.summary(prods, cites), "link_network": report.get("network"),
+             **({"article_format": o["article_format"]} if o.get("article_format") else {})}
     with db.tx() as c:
         if not article:
             article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
@@ -352,7 +361,7 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
             if article["state"] in ("revision", "needs_human_decision", "failed"):
                 c.execute("update articles set state = 'writing' where id = %s", [article["id"]])
         srcs = o.get("sources", [])
-        allowed = {s.get("url") for s in external}
+        allowed = {s.get("url") for s in external} | earlier_sources
         verified_sources = [s for s in srcs if s.get("url") in allowed or products.norm(s.get("url") or "") in found_n]
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, subtitle,
                      intro, body_md, category_id, tags, seo_title, meta_description, slug, sources, internal_links,
@@ -679,6 +688,8 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         return {"recommendation": "revise" if blocking else "pass", "checks": det}
     payload = {k: v[k] for k in ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug")}
     payload["kind"] = a["kind"]
+    if (v["extra"] or {}).get("article_format"):   # owner 2026-12-21: Dušan judges structure and length by the kind of text
+        payload["article_format"] = v["extra"]["article_format"]
     topic = db.one("select headline from topics where id = %s", [a["topic_id"]]) if a.get("topic_id") else None
     qc_cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else None
     payload["internal_link_candidates"] = internal_link_candidates((topic or {}).get("headline") or v["headline"], qc_cat)

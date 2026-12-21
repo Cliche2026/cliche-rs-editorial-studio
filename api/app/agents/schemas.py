@@ -60,6 +60,8 @@ ARTICLE = {
         "internal_links": {"type": "array", "items": {"type": "object",
                            "properties": {"title": S, "url": S}, "required": ["title"]}},
         "visual_brief": S, "social_angle": S, "revision_notes": S,
+        # owner 2026-12-21: the kind of text decides its structure and length (checks.LENGTHS); optional
+        "article_format": {"type": "string", "enum": ["vest", "lista_proizvoda", "prica", "vodic", "intervju"]},
         # owner 2026-12-15: brands and products the text presents, each with the page where it can be bought
         "products": {"type": "array", "items": {"type": "object",
                      "properties": {"brand": S, "name": S, "url": S, "price": S, "shop": S,

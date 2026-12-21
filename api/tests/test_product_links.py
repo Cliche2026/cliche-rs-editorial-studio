@@ -71,18 +71,21 @@ def test_fresh_install_records_upgrades_without_new_versions():
     assert all(f"{k}|{n}" in done for k, n in AGENT_UPGRADES)
 
 
+LAST = {k: n for k, n in AGENT_UPGRADES}   # the newest entry per agent is the one that makes a version
+
+
 def test_two_entries_in_one_release_give_one_version_with_the_right_note():
     """Production on 2026-12-19: Milica v4 was made by the "300–400" entry with the style guide's text, so the
     "Editorial Style Guide" entry was never recorded. The next release must make ONE version named after the newest
     entry; the stale one is only recorded, never used as a label."""
     style = "Editorial Style Guide vlasnika: lifestyle native tekstovi, 400–550 reči — 2026-12-16"
     _old_version("content_writer", "Kratki tekstovi: oko 1,5 min čitanja (300–400 reči) — 2026-12-15 (test)")
-    _forget("content_writer", style, NOTE)
+    _forget("content_writer", style, NOTE, LAST["content_writer"])
     before = db.val("select count(*) from agent_versions v join agents a on a.id = v.agent_id where a.key = 'content_writer'")
     seed()
     seed()
     v = _agent("content_writer")
-    assert v["change_note"] == NOTE and "## Linkovi proizvoda i izvori" in v["instructions"]
+    assert v["change_note"] == LAST["content_writer"] and "## Linkovi proizvoda i izvori" in v["instructions"]
     assert v["model"] and float(v["temperature"]) == 0.7 and v["max_output_tokens"] == 5000          # model settings kept
     assert "product_type" in v["output_schema"]["properties"]["products"]["items"]["properties"]
     assert db.val("select count(*) from agent_versions v join agents a on a.id = v.agent_id where a.key = 'content_writer'") == before + 1
@@ -93,7 +96,7 @@ def test_two_entries_in_one_release_give_one_version_with_the_right_note():
 
 def test_owner_edited_instructions_are_never_overwritten(owner):
     vid = _old_version("quality_control", "Izmena vlasnika (test)", created_by=owner["id"], instructions="moj tekst")
-    _forget("quality_control", NOTE)
+    _forget("quality_control", NOTE, LAST["quality_control"])
     props = db.val("select count(*) from instruction_proposals p join agents a on a.id = p.agent_id where a.key = 'quality_control'")
     seed()
     seed()
@@ -111,10 +114,10 @@ def test_restored_release_version_is_not_an_owner_edit(owner):
     sys_id = _old_version("quality_control", "Stara verzija iz izdanja (test)", instructions="tekst iz izdanja")
     _old_version("quality_control", "Vraćena verzija (test)", created_by=owner["id"], instructions="tekst iz izdanja")
     assert sys_id
-    _forget("quality_control", NOTE)
+    _forget("quality_control", NOTE, LAST["quality_control"])
     seed()
     v = _agent("quality_control")
-    assert v["change_note"] == NOTE and "product_review" in v["output_schema"]["properties"]
+    assert v["change_note"] == LAST["quality_control"] and "product_review" in v["output_schema"]["properties"]
 
 
 # ------------------------------------------------------------------ page analysis
@@ -1004,12 +1007,13 @@ def test_addresses_in_json_keys_are_masked_and_checked():
 def test_api_answer_masks_addresses_in_keys_for_every_role(owner):
     aid = _qc_article()
     db.exec("update articles set meta = meta || %s where id = %s",
-            [Jsonb({"link_recheck": {"links": {"https://a.rs/token/abc": {"kind": "ok"}}}}), aid])
+            [Jsonb({"link_recheck": {"links": {"https://a.rs/token/tajnaQZ7": {"kind": "ok"}}}}), aid])
     for email, role in (("owner-r5@test.rs", "owner"), ("editor@test.rs", "editor"), ("admin@test.rs", "admin")):
         c, hdr = _login(email, role)
         r = c.get(f"/api/articles/{aid}", headers=hdr)
-        assert r.status_code == 200 and "abc" not in r.text and "a.rs/token/" in r.text, role
-    assert "token/abc" in json.dumps(db.val("select meta from articles where id = %s", [aid]))   # stored as it was
+        # a secret that cannot occur by chance in the answer (a random id may contain "abc")
+        assert r.status_code == 200 and "tajnaQZ7" not in r.text and "a.rs/token/" in r.text, role
+    assert "token/tajnaQZ7" in json.dumps(db.val("select meta from articles where id = %s", [aid]))   # stored as it was
 
 
 def test_social_post_with_an_address_as_key_is_never_approved_nor_published(owner):

@@ -286,6 +286,8 @@ AGENT_UPGRADES = [
     ("social_media", "Opis objave imenuje brend i proizvod — 2026-12-15"),
     ("content_writer", "Linkovi proizvoda — 2026-12-18"),
     ("quality_control", "Linkovi proizvoda — 2026-12-18"),
+    ("content_writer", "Vrste tekstova, prirodan uvod, bez izmišljenih utisaka — 2026-12-21"),
+    ("quality_control", "Ton, dužina po vrsti teksta, bez dopisivanja radi broja reči — 2026-12-21"),
 ]
 # Only the LAST entry of an agent can create a version (its file is what the repository holds now). Earlier entries
 # that were never recorded (two releases deployed at once) are marked applied without a version, so an old note can
