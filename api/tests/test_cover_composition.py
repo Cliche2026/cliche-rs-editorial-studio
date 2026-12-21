@@ -314,3 +314,51 @@ def test_rollback_to_the_previous_app_is_safe(web):
     # what the old code changes on a visual is still allowed: switching it off, its alt text, its licence text
     db.exec("update visual_assets set alt_text = 'novo', license = 'L2' where id = %s", [old["id"]])
     db.exec("update visual_assets set active = false where id = %s", [old["id"]])
+
+
+# ------------------------------------------------------------------ Canva (owner 2026-12-21, third question)
+def _canva_live(monkeypatch) -> list:
+    """Canva 'live' with every call to it recorded (nothing leaves this machine)."""
+    from app.adapters import canva as canva_ad
+    sent = []
+    real = h.is_live
+    monkeypatch.setattr(h, "is_live", lambda key: True if key == "canva" else real(key))
+
+    def autofill(tid, fields, title, image=None, w=0, h_=0, agent=""):
+        sent.append({"template": tid, "image": image})
+        return _img(1600, 900, fmt="PNG")
+    monkeypatch.setattr(canva_ad, "autofill_and_export", autofill)
+    monkeypatch.setattr(canva_ad, "upload_asset", lambda *a, **k: sent.append({"upload": a}) or "asset-x")
+    return sent
+
+
+def test_unconfirmed_composition_is_drawn_locally_and_never_sent_to_canva(web, monkeypatch):
+    _research(monkeypatch)
+    sent = _canva_live(monkeypatch)
+    assert db.val("select engine from design_templates where key = 'web_featured'") == "canva"
+    aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
+    h.design(aid, move_state=False)
+    feat = _composed(aid)
+    assert feat["composition"] and feat["origin"] == "template_render" and not sent
+    assert "Canvi nije poslato" in feat["composition"]["rendered_by"]
+    # no other step of the package sends a part of it either: social cards get no brand photo, and a Canva call they
+    # make carries no image at all
+    h.prepare_social(aid)
+    assert db.val("select count(*) from social_posts where article_id = %s", [aid]) > 0
+    assert all(x.get("image") is None for x in sent if "image" in x) and not any("upload" in x for x in sent)
+
+
+def test_single_photo_cover_keeps_its_canva_path(web, monkeypatch):
+    """Unchanged for now (owner): a cover with ONE photo still goes through Canva when it is live."""
+    _research(monkeypatch)
+    sent = _canva_live(monkeypatch)
+    aid, _ = _article(web, _all_products(web)[:1])
+    h.design(aid, move_state=False)
+    feat = _composed(aid)
+    assert feat["composition"] is None and feat["origin"] == "canva" and sent and sent[0]["image"]
+
+
+def test_trial_collage_stays_local_even_with_canva_live(web, monkeypatch):
+    sent = _canva_live(monkeypatch)
+    aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
+    assert photo_test.run(aid)["cover_trial"]["made"] and not sent

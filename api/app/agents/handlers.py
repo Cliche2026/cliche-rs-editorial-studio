@@ -804,13 +804,15 @@ def _ai_images_today() -> int:
     return db.val("select count(*) from visual_assets where origin = 'ai_generated' and created_at >= date_trunc('day', now())")
 
 
-def _render_png(template_key: str, content: dict, photo: bytes | None) -> tuple[dict, bytes, str]:
-    """Canva brand template when Canva is live (only the Designer uses Canva), otherwise the internal renderer."""
+def _render_png(template_key: str, content: dict, photo: bytes | None, *, canva_ok: bool = True) -> tuple[dict, bytes, str]:
+    """Canva brand template when Canva is live (only the Designer uses Canva), otherwise the internal renderer.
+    canva_ok=False: the internal renderer even when Canva is live — the photo is never uploaded to Canva."""
     tpl = db.one("select * from design_templates where key = %s and active", [template_key])
     L = tpl.get("layout") or {}
     # an Instagram photo template without a photo would keep Canva's sample photo: draw it here instead
     needs_photo = L.get("style") == "ig" and L.get("photo", True)
-    if tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva") and not (needs_photo and photo is None):
+    if canva_ok and tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva") \
+            and not (needs_photo and photo is None):
         try:
             cat = (content.get("category") or content.get("kicker") or "")
             fields = {"TITLE": content.get("title", ""), "KICKER": cat.upper() if L.get("style") == "ig" else cat,
@@ -825,7 +827,12 @@ def _render_png(template_key: str, content: dict, photo: bytes | None) -> tuple[
 def _render_asset(article_id: str | None, template_key: str, content: dict, photo: bytes | None, alt: str, *,
                   social_post_id: str | None = None, run_id: str | None = None, primary: bool = False,
                   origin_photo: str | None = None, photo_source: dict | None = None, composition: dict | None = None) -> dict:
-    tpl, data, origin = _render_png(template_key, content, photo)
+    # owner 2026-12-21: a composition of others' photos whose permission she has not confirmed never goes to Canva: the
+    # internal renderer draws the same template here, and the record says so
+    local = bool(composition) and not composition.get("rights_ok")
+    if composition:
+        composition = {**composition, "rendered_by": "interni crtač Studija (Canvi nije poslato)" if local else "Canva ili interni crtač"}
+    tpl, data, origin = _render_png(template_key, content, photo, canva_ok=not local)
     if origin_photo == "ai_generated" and origin == "template_render":
         origin = "ai_generated"
     path, h = storage.save(f"assets/{article_id or 'misc'}/{template_key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", data)
