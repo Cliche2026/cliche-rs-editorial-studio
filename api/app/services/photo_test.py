@@ -26,7 +26,8 @@ from datetime import datetime, timezone
 from PIL import Image
 
 from .. import db
-from . import brand_library, brand_store, images, page_images, photo_checks, product_match, product_sources, storage
+from . import (brand_library, brand_store, cover, images, page_images, photo_checks, product_match, product_sources, renderer,
+               storage)
 
 MAX_PRODUCTS = 8
 PER_PRODUCT = 5          # photos taken from one product page, as in production (product_candidates limit)
@@ -138,8 +139,26 @@ def _limited(r: dict) -> dict:
             "label": "Ograničena rezolucija"}
 
 
+TRIAL_PX = 1000          # the copy of a candidate kept for the trial cover (never stored; scaled down, never up)
+
+
+def _trial_copy(data: bytes) -> bytes | None:
+    """A smaller JPEG of the whole photo for the trial cover, decoded at a reduced size like the preview."""
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.draft("RGB", (TRIAL_PX, TRIAL_PX))
+        img = images.flatten(img)
+        img.thumbnail((TRIAL_PX, TRIAL_PX))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=88)
+        return out.getvalue()
+    except Exception:  # noqa: BLE001 - the candidate stays; it just can't be part of the trial cover
+        return None
+
+
 def _prepare(c: dict, data: bytes) -> None:
     c["width"], c["height"], c["preview"] = _measure_and_preview(data)
+    c["trial"] = _trial_copy(data)
 
 
 def _rights_hook(rights: dict):
@@ -207,6 +226,8 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
         item["relevance"] = product_sources.ProductSearch.relevance(c)
         item["relevant"] = item["relevance"] == "relevantan"
         item["relevance_label"] = RELEVANCE_LABEL[item["relevance"]]
+        if c.get("trial"):
+            out.setdefault("_trial", []).append((item, c, c["trial"]))
         item["name_match"], item["name_hits"] = {"tacno": ("da", m.get("hits", [])), "delimicno": ("delimično", m.get("hits", []))}.get(
             m.get("level", ""), ("ne", []))
         out["candidates"].append(item)
@@ -264,6 +285,74 @@ def _package(article_id: str, slots: list[dict]) -> dict:
             "product_slots": len(slots), "empty_product_slots": len(empty), "empty_products": empty}
 
 
+# ------------------------------------------------------------------ trial cover (owner 2026-12-21)
+TRIAL_RELEVANCE = ("relevantan", "potencijalni")   # never a merely technical photo, never a proven other product
+
+
+def _data_uri(img: bytes) -> str:
+    return "data:image/jpeg;base64," + base64.b64encode(img).decode()
+
+
+def _cover_trial(article_id: str, v: dict, results: list[dict]) -> dict:
+    """What Nina's cover composition would look like for this text, made from the test's own candidates: per product
+    the best candidate that names it (relevant first, then potential), 2–5 products. Nothing is saved to the article:
+    the composition and the featured card (drawn by the internal renderer, as when Canva is off) live only in this
+    report — and the report itself is kept (the last test of the article, tests/photo/<id>.json, replaced by the next
+    one). The candidates are UNCONFIRMED (no paid look at them): in production Nina's own picks are used."""
+    parts, photos, left_out = [], [], []
+    for r in results:
+        trial = r.pop("_trial", [])
+        if len(parts) >= cover.MAX_PARTS:
+            continue
+        best = None
+        for want in TRIAL_RELEVANCE:
+            best = next(((it, c, d) for it, c, d in trial if it.get("relevance") == want), None)
+            if best:
+                break
+        if not best:
+            continue
+        item, c, data = best
+        rights = cover.source_rights(c.get("page_url") or "", r.get("brand") or "")
+        ok, why = cover.eligible(rights)
+        part = {**cover.part_of(c, r.get("product") or "", rights), "relevance": item["relevance"],
+                "relevance_label": item["relevance_label"], "preview": item.get("preview")}
+        if not ok:
+            left_out.append(f"{part['product']}: {why}")
+            continue
+        parts.append(part)
+        photos.append(data)
+    out = {"made": False, "parts": parts, "left_out": left_out, "candidates_note": (
+        "Probni kolaž je od nepotvrđenih kandidata iz ovog testa (bez plaćenog pregleda). U produkciji Nina koristi "
+        "fotografije koje je sama pregledala i izabrala za tekst."),
+        "saved_note": ("Članak se ne menja: tekst, slike, naslovna i objave ostaju isti. Poslednji probni izveštaj, zajedno "
+                       "sa ovim kolažem i karticom, čuva se na serveru da bi mogao ponovo da se otvori; sledeći test ga zamenjuje."),
+        "card_note": ("Kartica je nacrtana internim crtačem sa postojećom šablonom „Sajt — naslovna slika članka“ (fotografija levo, "
+                      "kategorija i naslov desno). Sa Canvom izgleda isto, uz sitne razlike u slovima."),
+        "clean_note": ("Na portal danas ide cela kartica, sa naslovom (WordPress „featured image“). Čist vizual bez naslova "
+                       "postoji samo kao sam kolaž iznad; postojeće šablone nemaju verziju bez teksta za portal.")}
+    if len(parts) < cover.MIN_PARTS:
+        out["reason"] = (f"za kolaž trebaju bar {cover.MIN_PARTS} proizvoda sa odgovarajućim kandidatom; "
+                         f"ima ih {len(parts)}") + ("; Nina bi koristila jednu fotografiju." if parts else "; naslovna bi nedostajala.")
+        return out
+    art = db.one("select design_spec, category_id, section_id from articles where id = %s", [article_id]) or {}
+    palette = (art.get("design_spec") or {}).get("palette") or "ivory"
+    try:
+        img, processing = cover.compose(photos, palette)
+        desc = cover.describe(parts, processing, palette, trial=True)
+        cid = art.get("section_id") or art.get("category_id")
+        cat = db.val("select name_sr from categories where id = %s", [cid]) if cid else None
+        tpl = db.one("select * from design_templates where key = 'web_featured'")
+        card = renderer.render(tpl, {"kicker": cat or "Cliché", "title": (v.get("headline") or "").replace("[TEST] ", ""),
+                                     "palette": palette}, img)
+        buf = io.BytesIO()
+        Image.open(io.BytesIO(card)).convert("RGB").save(buf, "JPEG", quality=85)
+    except Exception as e:  # noqa: BLE001 - the test report is never lost because of the trial cover
+        out["reason"] = f"kolaž nije napravljen: {str(e)[:120]}"
+        return out
+    return {**out, **{k: desc[k] for k in ("layout", "palette", "rights_ok", "unconfirmed", "rights_note")}, "parts": desc["parts"],
+            "made": True, "composition": _data_uri(img), "card": _data_uri(buf.getvalue())}
+
+
 # ------------------------------------------------------------------ the test
 def run(article_id: str, user: dict | None = None) -> dict:
     from ..agents import handlers as h   # read-only helpers (which heading belongs to which product)
@@ -305,6 +394,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
             except Exception as e:  # noqa: BLE001 - one product never breaks the whole test
                 results.append({"product": label, "url": p.get("url"), "pages": [], "candidates": [], "rejected": [],
                                 "reason": f"greška u testu: {str(e)[:120]}"})
+        cover_trial = _cover_trial(article_id, v, results)
         package = _package(article_id, h._product_slots(v, headings))   # what production would place
         summary = {"products": len(products), "with_candidates": sum(1 for r in results if r["candidates"]),
                    "with_relevant": sum(1 for r in results if any(c.get("relevant") for c in r["candidates"])),
@@ -334,7 +424,7 @@ def run(article_id: str, user: dict | None = None) -> dict:
                   "limits": {"requests": MAX_REQUESTS, "mb": MAX_TEST_BYTES // 1_000_000, "seconds": DEADLINE},
                   "stopped_by_limit": budget.left() or "", "headline": v["headline"], "version_no": v["version_no"],
                   "ran_at": datetime.now(timezone.utc).isoformat(), "by": (user or {}).get("name"),
-                  "summary": summary, "package": package, "products": results,
+                  "summary": summary, "package": package, "products": results, "cover_trial": cover_trial,
                   "rules": ["Ništa u tekstu, slikama ni objavama nije promenjeno.", "Nijedan AI poziv: test je besplatan.",
                             "Kandidati nisu vizuelno provereni: to radi samo Nina u produkciji (plaćen pregled).",
                             f"Ograničenja testa: najviše {MAX_REQUESTS} zahteva, {MAX_TEST_BYTES // 1_000_000} MB i {DEADLINE} s; "

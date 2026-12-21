@@ -9,7 +9,7 @@ from .. import db
 from ..adapters import canva as canva_ad
 from ..adapters import notify
 from ..adapters.base import is_live
-from ..services import (brand_store, budget, checks, dedupe, ephemeris, images, photo_checks, product_match, product_sources,
+from ..services import (brand_store, budget, checks, cover, dedupe, ephemeris, images, photo_checks, product_match, product_sources,
                        products, renderer, rss, storage)
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
@@ -815,13 +815,15 @@ def _ai_images_today() -> int:
     return db.val("select count(*) from visual_assets where origin = 'ai_generated' and created_at >= date_trunc('day', now())")
 
 
-def _render_png(template_key: str, content: dict, photo: bytes | None) -> tuple[dict, bytes, str]:
-    """Canva brand template when Canva is live (only the Designer uses Canva), otherwise the internal renderer."""
+def _render_png(template_key: str, content: dict, photo: bytes | None, *, canva_ok: bool = True) -> tuple[dict, bytes, str]:
+    """Canva brand template when Canva is live (only the Designer uses Canva), otherwise the internal renderer.
+    canva_ok=False: the internal renderer even when Canva is live — the photo is never uploaded to Canva."""
     tpl = db.one("select * from design_templates where key = %s and active", [template_key])
     L = tpl.get("layout") or {}
     # an Instagram photo template without a photo would keep Canva's sample photo: draw it here instead
     needs_photo = L.get("style") == "ig" and L.get("photo", True)
-    if tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva") and not (needs_photo and photo is None):
+    if canva_ok and tpl["engine"] == "canva" and tpl["canva_brand_template_id"] and is_live("canva") \
+            and not (needs_photo and photo is None):
         try:
             cat = (content.get("category") or content.get("kicker") or "")
             fields = {"TITLE": content.get("title", ""), "KICKER": cat.upper() if L.get("style") == "ig" else cat,
@@ -835,23 +837,32 @@ def _render_png(template_key: str, content: dict, photo: bytes | None) -> tuple[
 
 def _render_asset(article_id: str | None, template_key: str, content: dict, photo: bytes | None, alt: str, *,
                   social_post_id: str | None = None, run_id: str | None = None, primary: bool = False,
-                  origin_photo: str | None = None, photo_source: dict | None = None) -> dict:
-    tpl, data, origin = _render_png(template_key, content, photo)
+                  origin_photo: str | None = None, photo_source: dict | None = None, composition: dict | None = None) -> dict:
+    # owner 2026-12-21: a photo taken from someone else (a brand's photo alone, or a composition of them) whose
+    # permission she has not confirmed never goes to Canva, an outside service: the internal renderer draws the same
+    # template here, and the record says so. Pixabay/Pexels photos (known free licence) and Cliché's own keep Canva.
+    ps = photo_source or {}
+    local = (bool(composition) and not composition.get("rights_ok")) or (bool(ps) and not ps.get("stock"))
+    if composition:
+        composition = {**composition, "rendered_by": "interni crtač Studija (Canvi nije poslato)" if local else "Canva ili interni crtač"}
+    tpl, data, origin = _render_png(template_key, content, photo, canva_ok=not local)
     if origin_photo == "ai_generated" and origin == "template_render":
         origin = "ai_generated"
     path, h = storage.save(f"assets/{article_id or 'misc'}/{template_key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", data)
-    ps = photo_source or {}
-    if ps:
+    if composition:   # owner 2026-12-21: a composition of brands' photos — each part with its own source and rights
+        lic, credit = cover.license_text(composition), cover.credit(composition)
+    elif ps:
         lic, credit = images.license_for(ps), images.credit_for(ps)
     else:
         lic = "AI generisano (OpenAI), vlasništvo Cliché" if origin == "ai_generated" else "Cliché šablon"
         credit = "Cliché" if origin != "ai_generated" else "Cliché / AI"
     return db.one("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height, storage_path, origin,
-                     license, credit, alt_text, content_hash, is_primary, run_id, source_url, source_page_url, third_party)
-                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
+                     license, credit, alt_text, content_hash, is_primary, run_id, source_url, source_page_url, third_party, composition)
+                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                   [article_id, social_post_id, tpl["id"], "web_featured" if template_key == "web_featured" else tpl["format"],
                    tpl["width"], tpl["height"], path, origin, lic, credit, alt, h, primary, run_id,
-                   photo_checks.safe_url(ps.get("image_url")) or None, photo_checks.safe_url(ps.get("page_url")) or None, bool(ps)])
+                   photo_checks.safe_url(ps.get("image_url")) or None, photo_checks.safe_url(ps.get("page_url")) or None,
+                   bool(ps) or bool(composition), _j(composition) if composition else None])
 
 
 def _research_enabled() -> bool:
@@ -1045,6 +1056,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
                                                                    if bad else "na stranicama nema dovoljno velikih fotografija"))
             for i, c in enumerate(found):
                 c["id"] = f"p{s['slot']}{i + 1}"
+                c["product_brand"] = (s.get("product") or {}).get("brand") or ""
                 by_id[c["id"]] = c
                 ids.append(c["id"])
         if s["source"] in ("brand", "stock") and not ids and stock and s.get("stock_query") and not s.get("no_stock"):
@@ -1060,6 +1072,26 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         elif s["source"] == "stock" and not stock:
             problems.append("Besplatne fotografije nisu povezane (PIXABAY_API_KEY i režim Uživo)")
         per_slot[s["slot"]] = ids
+    # owner 2026-12-21: what she recorded for a product's source in the brand library holds for EVERY use of its photos —
+    # the featured photo, a photo in the text, a composition: a refused or expired source of that product's own brand,
+    # or one whose terms limit editing, is never offered (a source of another brand on the same domain doesn't count)
+    seen_rights: dict[tuple[str, str], dict] = {}
+    for c in by_id.values():
+        if c["kind"] != "image" or c.get("stock") or not str(c.get("id", "")).startswith("p"):
+            continue
+        key = (c.get("page_url") or "", c.get("product_brand") or "")
+        if key not in seen_rights:
+            seen_rights[key] = cover.source_rights(key[0], key[1])
+        c["rights"] = seen_rights[key]
+        ok, why = cover.eligible(c["rights"])
+        if not ok:
+            c["refused_rights"] = why
+    refused = {i for i, c in by_id.items() if c.get("refused_rights")}
+    if refused:
+        for sl, ids in per_slot.items():
+            per_slot[sl] = [i for i in ids if i not in refused]
+        for why in sorted({by_id[i]["refused_rights"] for i in refused}):
+            problems.append(f"izostavljene fotografije: {why}")
     # previews: brand photos are downloaded once (kept for later), libraries send a small size; a product's own photos first
     for c in sorted(by_id.values(), key=lambda c: 0 if str(c.get("id", "")).startswith("p") else 1):
         if c["kind"] != "image" or previews >= MAX_PREVIEWS or c.get("preview"):
@@ -1077,7 +1109,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         if s.get("product_text") and s["slot"] == "featured":
             # PR 33: only photos that fill the featured size (seed web_featured) by cropping, never enlarged
             fits = [i for i in by_id if i.startswith("p") and (by_id[i].get("formats") or {}).get("featured", {}).get("ok", True)
-                    and not product_sources.proven_other(by_id[i])]
+                    and not product_sources.proven_other(by_id[i]) and not by_id[i].get("refused_rights")]
             per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + fits))
     for s in slots:
         if s["source"] == "product" and per_slot[s["slot"]] and not any(by_id[i].get("preview") for i in per_slot[s["slot"]]):
@@ -1172,6 +1204,51 @@ def _missing_bodies(bodies: list[dict], headings: list[str], base_prompt: str, n
     return extra
 
 
+def _cover_composition(slots: list[dict], picks: dict, by_id: dict, palette: str, notes: list[str]) -> tuple[bytes | None, dict | None]:
+    """Owner 2026-12-21: the featured photo of a product text as a composition of 2–5 of its products, from the photos
+    Nina already picked for them (her paid look at the previews confirmed each one; nothing new is searched or
+    downloaded). One photo per product, in the text's order. A product whose source was refused, whose permission
+    expired or whose recorded terms limit editing stays out. Fewer than 2 usable: (None, None) and the single featured
+    photo is chosen as before. Switch: Podešavanja → production.cover_composition (on unless set to false)."""
+    if db.setting("production", {}).get("cover_composition", True) is False:
+        return None, None
+    parts, photos, left_out, seen = [], [], [], set()
+    for s in slots:
+        if s["slot"] == "featured" or s.get("source") != "product":
+            continue
+        c = by_id.get(picks.get(s["slot"], ""))
+        label = (s.get("bi") or {}).get("alt_text") or ""
+        if not c or c.get("kind") != "image" or label in seen:
+            continue
+        rights = c.get("rights") or cover.source_rights(c.get("page_url") or "", (s.get("product") or {}).get("brand") or "")
+        ok, why = cover.eligible(rights)
+        if not ok:
+            left_out.append(f"{label} ({why})")
+            continue
+        try:
+            data, _, _ = _materialize(c)
+        except Exception:  # noqa: BLE001 - that product simply stays out of the cover
+            continue
+        seen.add(label)
+        parts.append(cover.part_of(c, label, rights))
+        photos.append(data)
+        if len(parts) == cover.MAX_PARTS:
+            break
+    if left_out:
+        notes.append("Naslovna kompozicija: izostavljeno — " + "; ".join(left_out) + ".")
+    if len(parts) < cover.MIN_PARTS:
+        return None, None
+    try:
+        img, processing = cover.compose(photos, palette)
+    except Exception as e:  # noqa: BLE001 - never without a cover because of the composition: the single photo follows
+        notes.append(f"Naslovna kompozicija nije napravljena ({str(e)[:100]}); korišćena je jedna fotografija.")
+        return None, None
+    desc = cover.describe(parts, processing, palette)
+    if not desc["rights_ok"]:
+        notes.append("Naslovna je kompozicija tuđih fotografija: " + desc["rights_note"])
+    return img, desc
+
+
 def _materialize(c: dict) -> tuple[bytes, int, int]:
     if c.get("data"):
         return c["data"], c["w"], c["h"]
@@ -1233,9 +1310,13 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     by_id, per_slot = _collect(slots, o, v, research, problems)
     picks = _pick(slots, by_id, per_slot, art, trigger=trigger, user_id=user_id, execution_id=execution_id, problems=problems)
 
-    photo, photo_origin, photo_source = None, None, None
+    photo, photo_origin, photo_source, composition = None, None, None, None
     product_text = a["kind"] == "article" and _is_product_text(v)
-    if a["kind"] == "article":
+    if product_text:   # owner 2026-12-21: 2–5 of the text's own product photos, as Nina picked them, make the cover
+        photo, composition = _cover_composition(slots, picks, by_id, o.get("palette") or "ivory", notes)
+        if composition:
+            photo_source = {"composition": True}
+    if a["kind"] == "article" and photo is None:
         if "featured" in picks:
             c = by_id[picks["featured"]]
             try:
@@ -1266,7 +1347,8 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     content = {"kicker": o.get("kicker"), "title": o.get("overlay_title") or v["headline"].replace("[TEST] ", ""),
                "palette": o.get("palette", "ivory")}
     asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
-                          primary=True, origin_photo=photo_origin, photo_source=photo_source)
+                          primary=True, origin_photo=photo_origin, photo_source=None if composition else photo_source,
+                          composition=composition)
 
     inline: list[dict] = []
     for s in slots:

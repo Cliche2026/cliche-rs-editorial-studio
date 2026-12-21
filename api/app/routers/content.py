@@ -240,6 +240,7 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
             "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
             "current_hash": current_hash, "topic": topic, "origin": article_origin(a),
             "unsafe_links": publishing.unsafe_links_of(v) if a["kind"] == "article" else [],
+            "photo_rights": publishing.photos_needing_rights(aid),
             "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None}
 
 
@@ -300,12 +301,14 @@ class ApproveBody(BaseModel):
     scheduled_for: datetime | None = None
     publish_now: bool = False
     confirm_link_review: bool = False    # owner 2026-12-19: her look at links that MAY hold a secret (dangerous ones: never)
+    confirm_photo_ids: list[str] = []    # owner 2026-12-21: the others' photos whose real permission she checked (by id)
 
 
 @router.post("/articles/{aid}/approve")
 def approve(aid: str, body: ApproveBody, user: dict = Depends(require("approve"))):
     when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
-    return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_link_review)
+    return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_link_review,
+                  body.confirm_photo_ids)
 
 
 class ScheduleBody(BaseModel):

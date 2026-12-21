@@ -41,7 +41,10 @@ export function ApprovalDetail() {
   const [comment, setComment] = useState("");
   const [editing, setEditing] = useState(false);
   const [viewVersion, setViewVersion] = useState<any>(null);
-  const [okUnsafe, setOkUnsafe] = useState(false);
+  // owner 2026-12-21: a tick counts only for what she looked at — the links of THIS version, the photos with THESE ids;
+  // a new version or a changed photo shows an unticked box again
+  const [okUnsafeFor, setOkUnsafeFor] = useState("");
+  const [okPhotosFor, setOkPhotosFor] = useState("");
   if (isLoading || !data) return <Loading />;
   const { article: art, version: v } = data;
   const refresh = () => { qc.invalidateQueries(); };
@@ -53,6 +56,11 @@ export function ApprovalDetail() {
   const working = ["writing", "qc_review", "revision", "visuals", "social_prep"].includes(art.state);
   const primary = data.assets.find((x: any) => x.active && x.is_primary) || data.assets.find((x: any) => x.active);
   const review = data.reviews[0];
+  const photoRights: any[] = data.photo_rights || [];
+  const photosKey = photoRights.map((x: any) => x.id).join(",");
+  const okUnsafe = !!v?.id && okUnsafeFor === v.id;
+  const okPhotos = photosKey !== "" && okPhotosFor === photosKey;
+  const confirmBody = { confirm_link_review: okUnsafe, confirm_photo_ids: okPhotos ? photoRights.map((x: any) => x.id) : [] };
   const extra = v?.extra || {};
   return (
     <Page kicker={`${art.section || art.category || ""} · v${v?.version_no}`} title={(v?.headline || art.title)}
@@ -135,14 +143,19 @@ export function ApprovalDetail() {
             {toReview.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
               <b>Linkovi koje treba pogledati pre objave.</b> Mogu sadržati tajni podatak; Studio ih nije menjao.
               <ul className="list-disc ml-4 mt-1">{toReview.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul>
-              <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okUnsafe} onChange={e => setOkUnsafe(e.target.checked)} />
+              <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okUnsafe} onChange={e => setOkUnsafeFor(e.target.checked ? v.id : "")} />
                 <span>Pogledala sam ove linkove: nema tajnih podataka.</span></label></div>}
+            {photoRights.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
+              <b>Tuđe fotografije: dozvola nije potvrđena.</b> Biblioteka brendova beleži izvore, a ne dozvolu za konkretnu fotografiju. Izvori su uz svaku fotografiju u pregledu.
+              <ul className="list-disc ml-4 mt-1">{photoRights.map((x: any) => <li key={x.id}>{x.label}</li>)}</ul>
+              <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okPhotos} onChange={e => setOkPhotosFor(e.target.checked ? photosKey : "")} />
+                <span>Proverila sam stvarnu dozvolu za baš ove fotografije: za objavu na portalu{photoRights.some((x: any) => x.composition) ? " i u kompoziciji" : ""}.</span></label></div>}
             <label className="label">Termin objave na sajtu</label>
             <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
             <div className="grid gap-2">
-              <button className="btn btn-primary justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment, confirm_link_review: okUnsafe })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
-              <button className="btn btn-gold justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, confirm_link_review: okUnsafe })}>{t("publishNow")}</button>
-              <button className="btn btn-ghost justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { comment, confirm_link_review: okUnsafe })}>Samo odobri (zakaži kasnije)</button>
+              <button className="btn btn-primary justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment, ...confirmBody })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+              <button className="btn btn-gold justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, ...confirmBody })}>{t("publishNow")}</button>
+              <button className="btn btn-ghost justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { comment, ...confirmBody })}>Samo odobri (zakaži kasnije)</button>
             </div>
             <textarea className="input mt-4" rows={3} placeholder="Komentar ili uputstvo za izmene…" value={comment} onChange={e => setComment(e.target.value)} />
             <div className="grid grid-cols-2 gap-2 mt-2">

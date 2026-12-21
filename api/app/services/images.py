@@ -477,6 +477,18 @@ def download_image(url: str) -> tuple[bytes, int, int]:
     return normalize(data)
 
 
+def flatten(img: Image.Image) -> Image.Image:
+    """RGB for a JPEG. A photo with a REAL transparency channel (PNG/WebP packshot) gets white where it is transparent
+    (owner 2026-12-21): before this the hidden colour of those pixels showed, often black. Only the alpha the file itself
+    carries is used; a white background is never taken for transparent and nothing is cut out."""
+    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        base = Image.new("RGB", rgba.size, (255, 255, 255))
+        base.paste(rgba, mask=rgba.getchannel("A"))
+        return base
+    return img.convert("RGB")
+
+
 def normalize(data: bytes) -> tuple[bytes, int, int]:
     try:
         img = Image.open(io.BytesIO(data))
@@ -485,7 +497,7 @@ def normalize(data: bytes) -> tuple[bytes, int, int]:
             raise ImageRejected(f"slika je prevelika ({w}x{h})")
         if w < MIN_WIDTH:
             raise ImageRejected(f"slika je premala ({w}x{h}); najmanje {MIN_WIDTH} px širine")
-        img = img.convert("RGB")
+        img = flatten(img)
     except ImageRejected:
         raise
     except Exception as e:  # noqa: BLE001

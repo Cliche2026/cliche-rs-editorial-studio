@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, post } from "../api";
 import { ErrorBox, Modal, dt, useAsync } from "./ui";
 import { LibraryInTest } from "./Brands";
+import { CompositionParts } from "./BodyWithImages";
 
 // Owner 2026-12-17: Nina's photo search tested on one existing article. Changes nothing, no AI call, no publishing.
 
@@ -136,6 +137,25 @@ function Product({ p }: { p: any }) {
     </div>);
 }
 
+/** Owner 2026-12-21: the trial cover — the composition itself (a clean visual, no text) and the featured card as the
+ *  portal would get it, made from this test's candidates; nothing is saved to the article. */
+function CoverTrial({ t }: { t: any }) {
+  return <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-ivory-2)] p-3">
+    <div className="kicker mb-2">Probna naslovna: kompozicija od originalnih fotografija</div>
+    {!t.made ? <p className="text-sm">{t.reason}</p> : <>
+      <div className="grid md:grid-cols-[2fr_3fr] gap-3 items-start">
+        <figure><img src={t.composition} alt="Probni kolaž" className="w-full rounded-lg border border-[var(--color-line)]" />
+          <figcaption className="text-xs text-[var(--color-muted)] mt-1">Sam kolaž, bez teksta (čist vizual)</figcaption></figure>
+        <figure><img src={t.card} alt="Probna kartica naslovne" className="w-full rounded-lg border border-[var(--color-line)]" />
+          <figcaption className="text-xs text-[var(--color-muted)] mt-1">Kartica naslovne za portal (postojeća šablona)</figcaption></figure>
+      </div>
+      <CompositionParts c={{ ...t, trial: true }} /></>}
+    {t.left_out?.length > 0 && <p className="text-xs mt-2">Izostavljeno zbog prava: {t.left_out.join("; ")}</p>}
+    <ul className="text-xs text-[var(--color-muted)] list-disc ml-5 mt-2">
+      {[t.candidates_note, t.saved_note, t.card_note, t.clean_note].filter(Boolean).map((x: string) => <li key={x}>{x}</li>)}</ul>
+  </div>;
+}
+
 export function PhotoTestReport({ r }: { r: any }) {
   const s = r.summary, pk = r.package;
   return (
@@ -175,6 +195,7 @@ export function PhotoTestReport({ r }: { r: any }) {
         Pogodnost za formate računa se samo isecanjem, bez uvećavanja fotografije.
         Vrsta sajta pokazuje gde je fotografija nađena, a ne ko je njen vlasnik. U produkciji Nina uzima samo fotografiju za koju je sigurna da je baš taj model,
         a za tekstove o proizvodima nikad ne stavlja AI ni Pixabay zamenu.</div>
+      {r.cover_trial && <CoverTrial t={r.cover_trial} />}
       <div className="space-y-3">{r.products.map((p: any, i: number) => <Product key={i} p={p} />)}</div>
       <ul className="text-xs text-[var(--color-muted)] list-disc ml-5">{r.rules.map((x: string) => <li key={x}>{x}</li>)}</ul>
     </div>);
