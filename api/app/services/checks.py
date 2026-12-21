@@ -12,7 +12,20 @@ INJECTION = ["ignore previous", "ignore all previous", "ignoriši prethodn", "sy
 SIGNS = ["ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac", "jarac", "vodolija", "ribe"]
 
 
-WORDS_MIN, WORDS_MAX = 330, 650   # owner's style guide 2026-12-16: 400–550 words, about 2–3 minutes of reading
+WORDS_MIN, WORDS_MAX = 350, 700   # owner's style guide 2026-12-16: 400–550 words; intro + body, some room either way
+# owner 2026-12-21: length follows the kind of text (Milica's article_format). Intro and body are counted together.
+# A list of products: about 60–150 words per product plus intro and ending (80–250).
+LENGTHS = {"vest": (120, 400, "kratka vest"), "prica": (WORDS_MIN, WORDS_MAX, "lifestyle priča"),
+           "vodic": (350, 900, "vodič"), "intervju": (400, 1500, "intervju")}
+
+
+def length_range(v: dict) -> tuple[int, int, str]:
+    extra = v.get("extra") or {}
+    fmt = extra.get("article_format") or ""
+    if fmt == "lista_proizvoda":
+        n = max(1, len([p for p in extra.get("products") or [] if isinstance(p, dict)]))
+        return 80 + 60 * n, 250 + 150 * n, f"lista od {n} proizvoda"
+    return LENGTHS.get(fmt, (WORDS_MIN, WORDS_MAX, "tekst"))
 MEASURED = {"seo_title_length", "meta_description_length", "length", "repetition"}
 
 
@@ -73,10 +86,19 @@ def run(v: dict, kind: str = "article") -> list[dict]:
         risky = [w for w in ["investirajte", "prestanite sa terapijom", "dijagnoz", "lek ", "kredit"] if w in low]
         out.append(_c("risky_advice", not risky, "high", f"Rizični saveti: {', '.join(risky)}" if risky else "OK"))
     else:
-        # owner's style guide 2026-12-16: 400–550 words (WORDS_MIN–WORDS_MAX allows some room); link addresses don't count
-        words = len(re.findall(r"\w+", re.sub(r"\]\([^)]*\)", "]", body)))
-        out.append(_c("length", WORDS_MIN <= words <= WORDS_MAX, "medium",
-                      f"Tekst ima {words} reči (cilj 400–550, oko 2–3 min čitanja)."))
+        # owner 2026-12-21: intro + body, range by kind of text; low = information only, never a reason to pad a text
+        # that is complete for its kind (link addresses don't count)
+        lo, hi, what = length_range(v)
+        words = len(re.findall(r"\w+", re.sub(r"\]\([^)]*\)", "]", f"{v.get('intro') or ''} {body}")))
+        out.append(_c("length", lo <= words <= hi, "low",
+                      f"Tekst ima {words} reči (okvir za {what}: {lo}–{hi}; samo informacija, ne razlog za dopisivanje)."))
+        if (v.get("extra") or {}).get("article_format") == "lista_proizvoda":
+            # each product of a list gets its own ### subheading with its name (Nina also puts its photo there)
+            heads = " ".join(re.findall(r"(?m)^###\s+(.+)$", body)).lower()
+            loose = [p.get("name") for p in (v.get("extra") or {}).get("products") or []
+                     if isinstance(p, dict) and p.get("name") and p["name"].lower() not in heads]
+            out.append(_c("list_subheadings", not loose, "low",
+                          ("Proizvodi bez svog ### podnaslova: " + ", ".join(loose[:5])) if loose else "OK"))
         # the style guide wants few, interesting subheadings (## or ###), not many
         out.append(_c("structure_h2", "\n## " in "\n" + body or "\n### " in "\n" + body, "low", "Tekst nema nijedan podnaslov."))
         out.append(_c("has_sources", len(sources) > 0, "medium", "Nema navedenih izvora."))

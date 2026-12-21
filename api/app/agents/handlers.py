@@ -338,7 +338,8 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     cites = products.citations(body, report.get("links"))
     extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
              "web_searches": (o.get("_web") or {}).get("searches", 0), "citations": cites,
-             "link_summary": products.summary(prods, cites), "link_network": report.get("network")}
+             "link_summary": products.summary(prods, cites), "link_network": report.get("network"),
+             **({"article_format": o["article_format"]} if o.get("article_format") else {})}
     with db.tx() as c:
         if not article:
             article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
@@ -679,6 +680,8 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         return {"recommendation": "revise" if blocking else "pass", "checks": det}
     payload = {k: v[k] for k in ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug")}
     payload["kind"] = a["kind"]
+    if (v["extra"] or {}).get("article_format"):   # owner 2026-12-21: Dušan judges structure and length by the kind of text
+        payload["article_format"] = v["extra"]["article_format"]
     topic = db.one("select headline from topics where id = %s", [a["topic_id"]]) if a.get("topic_id") else None
     qc_cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else None
     payload["internal_link_candidates"] = internal_link_candidates((topic or {}).get("headline") or v["headline"], qc_cat)
