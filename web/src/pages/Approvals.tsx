@@ -7,6 +7,7 @@ import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { PhotoTestButton } from "../components/PhotoTest";
+import { Citations, ProductLinks } from "../components/ProductLinks";
 import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
 
 export default function Approvals() {
@@ -40,12 +41,15 @@ export function ApprovalDetail() {
   const [comment, setComment] = useState("");
   const [editing, setEditing] = useState(false);
   const [viewVersion, setViewVersion] = useState<any>(null);
+  const [okUnsafe, setOkUnsafe] = useState(false);
   if (isLoading || !data) return <Loading />;
   const { article: art, version: v } = data;
   const refresh = () => { qc.invalidateQueries(); };
   const act = (path: string, body: any = {}) => a.run(async () => { await post(path, body); refresh(); });
   const canApprove = can(u, "approve");
   const inReview = ["awaiting_approval", "needs_human_decision"].includes(art.state);
+  const danger = (data.unsafe_links || []).filter((x: any) => x.level === "opasno");
+  const toReview = (data.unsafe_links || []).filter((x: any) => x.level !== "opasno");
   const working = ["writing", "qc_review", "revision", "visuals", "social_prep"].includes(art.state);
   const primary = data.assets.find((x: any) => x.active && x.is_primary) || data.assets.find((x: any) => x.active);
   const review = data.reviews[0];
@@ -72,15 +76,7 @@ export function ApprovalDetail() {
               md={(text, k) => <div key={k} className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />}
               onRemove={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
                 ? (assetId) => confirm("Ukloniti ovu sliku iz teksta?") && act(`/api/articles/${id}/assets/${assetId}/remove`) : undefined} /></div>
-            {art.kind === "article" && (extra.products?.length > 0 || extra.link_check?.length > 0) && <div className="mt-6 rounded-xl border border-[var(--color-line)] p-4 text-sm">
-              <div className="kicker mb-2">Brendovi i proizvodi u tekstu</div>
-              <ul className="space-y-1">{(extra.products || []).map((p: any, i: number) => <li key={i}>
-                <b>{p.brand}</b> {p.name}{p.price ? ` · ${p.price}` : ""}{p.shop ? ` · ${p.shop}` : ""} · {p.url
-                  ? <a href={p.url} target="_blank" rel="noreferrer" className="underline">link</a>
-                  : <span className="text-[var(--color-warn)]">bez linka</span>}</li>)}</ul>
-              {extra.link_check?.length > 0 && <div className="mt-3 text-xs text-[var(--color-muted)]">Studio je otvorio svaki link i uklonio one koji ne rade:
-                <ul className="list-disc ml-5 mt-1">{extra.link_check.map((n: string, i: number) => <li key={i}>{n}</li>)}</ul></div>}
-            </div>}
+            {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
@@ -97,6 +93,7 @@ export function ApprovalDetail() {
               <dt className="text-[var(--color-muted)]">Tagovi</dt><dd>{(v.tags || []).map((x: string) => <span key={x} className="badge mr-1">{x}</span>)}</dd>
               <dt className="text-[var(--color-muted)]">Izvori</dt><dd>{(v.sources || []).length === 0 ? "—" : <ul className="space-y-1">{v.sources.map((s: any, i: number) =>
                 <li key={i}><a href={s.url} target="_blank" rel="noreferrer noopener" className="underline">{s.title || s.url}</a> <span className="text-xs text-[var(--color-muted)]">{s.publication} {s.published_at?.slice(0, 10)}</span></li>)}</ul>}</dd>
+              {art.kind === "article" && <><dt className="text-[var(--color-muted)]">Citati iz pretrage</dt><dd><Citations art={art} v={v} /></dd></>}
               <dt className="text-[var(--color-muted)]">Interni linkovi</dt><dd>{(v.internal_links || []).map((l: any, i: number) => <div key={i}>{l.title}</div>)}{!v.internal_links?.length && "—"}</dd>
               <dt className="text-[var(--color-muted)]">Vizuelni brif</dt><dd>{v.visual_brief}</dd>
               <dt className="text-[var(--color-muted)]">Ugao za mreže</dt><dd>{v.social_angle}</dd>
@@ -107,6 +104,7 @@ export function ApprovalDetail() {
               {art.meta?.qc_warning && <><dt className="text-[var(--color-err)]">Upozorenje kontrole</dt><dd className="text-[var(--color-err)]">{art.meta.qc_warning}</dd></>}
               {art.meta?.visual_note && <><dt className="text-[var(--color-warn)]">Slike</dt><dd className="text-[var(--color-warn)]">{art.meta.visual_note}</dd></>}
               {art.meta?.qc_note && <><dt className="text-[var(--color-warn)]">Napomena kontrole</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_note}</dd></>}
+              {art.meta?.qc_link_note && <><dt className="text-[var(--color-warn)]">Linkovi proizvoda</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_link_note}</dd></>}
             </dl>
           </Card>}
           {tab === "qc" && <div className="space-y-4">{data.reviews.length === 0 ? <Empty /> : data.reviews.map((r: any) => (
@@ -131,12 +129,20 @@ export function ApprovalDetail() {
         <aside className="space-y-4 lg:sticky lg:top-4 self-start">
           {canApprove && inReview && <Card title="Odluka">
             {data.origin && <p className={`text-xs mb-3 ${data.origin.by === "user" || data.origin.by === "schedule" ? "text-[var(--color-muted)]" : "text-[var(--color-err)]"}`}>{data.origin.label}</p>}
+            {danger.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328] px-3 py-2">
+              <b>Link sa tajnim podatkom ili privatnom adresom ne sme na portal.</b> Ukloni tajni deo ili zameni link kroz „Izmeni tekst“; original ostaje u zaštićenoj istoriji verzija. Do tada odobrenje nije moguće.
+              <ul className="list-disc ml-4 mt-1">{danger.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul></div>}
+            {toReview.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
+              <b>Linkovi koje treba pogledati pre objave.</b> Mogu sadržati tajni podatak; Studio ih nije menjao.
+              <ul className="list-disc ml-4 mt-1">{toReview.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul>
+              <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okUnsafe} onChange={e => setOkUnsafe(e.target.checked)} />
+                <span>Pogledala sam ove linkove: nema tajnih podataka.</span></label></div>}
             <label className="label">Termin objave na sajtu</label>
             <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
             <div className="grid gap-2">
-              <button className="btn btn-primary justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
-              <button className="btn btn-gold justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment })}>{t("publishNow")}</button>
-              <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/approve`, { comment })}>Samo odobri (zakaži kasnije)</button>
+              <button className="btn btn-primary justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { scheduled_for: new Date(when).toISOString(), comment, confirm_link_review: okUnsafe })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+              <button className="btn btn-gold justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, confirm_link_review: okUnsafe })}>{t("publishNow")}</button>
+              <button className="btn btn-ghost justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { comment, confirm_link_review: okUnsafe })}>Samo odobri (zakaži kasnije)</button>
             </div>
             <textarea className="input mt-4" rows={3} placeholder="Komentar ili uputstvo za izmene…" value={comment} onChange={e => setComment(e.target.value)} />
             <div className="grid grid-cols-2 gap-2 mt-2">

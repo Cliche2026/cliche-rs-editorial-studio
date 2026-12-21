@@ -1,6 +1,8 @@
 """Deterministic quality checks that run before (and independent of) the QC model, and again after human edits."""
 import re
 
+from .products import STATUS_LABEL, WARN_STATUSES, checked_from_extra, unsafe_links
+
 CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 AI_PHRASES = ["u današnjem brzom svetu", "nije tajna da", "zaronimo", "u svetu u kojem", "game changer", "igra menja",
               "neizostavan deo", "u eri digitalizacije", "bez sumnje,", "hajde da", "kao što svi znamo", "ključno je napomenuti"]
@@ -85,10 +87,21 @@ def run(v: dict, kind: str = "article") -> list[dict]:
         extra = v.get("extra") or {}
         # product and brand pages the Studio opened and found working when the text was written (owner 2026-12-15)
         src_urls |= set(extra.get("verified_links") or [])
-        src_urls |= {p.get("url") for p in extra.get("products") or [] if isinstance(p, dict) and p.get("url")}
+        src_urls |= {p.get(k) for p in extra.get("products") or [] if isinstance(p, dict) for k in ("url", "shop_url") if p.get(k)}
         links = re.findall(r"\]\((https?://[^)]+)\)", body)
         foreign = [l for l in links if l not in src_urls and "cliche.rs" not in l]
         out.append(_c("unknown_links", not foreign, "medium", f"Linkovi koji nisu iz izvora: {', '.join(foreign[:3])}" if foreign else "OK"))
+        # owner 2026-12-18: product link statuses are a warning for the owner only (low: never blocks, never revises)
+        prods = [p for p in extra.get("products") or [] if isinstance(p, dict) and p.get("status")]
+        bad = [f"{(p.get('brand') or '')} {(p.get('name') or '')}".strip() + f": {STATUS_LABEL.get(p['status'], p['status'])}"
+               for p in prods if p["status"] in WARN_STATUSES or (p["status"] == "bez_linka" and p.get("unreported"))]
+        out.append(_c("product_links", not bad, "low", ("Linkovi proizvoda za proveru: " + "; ".join(bad[:5])) if bad else "OK"))
+        # owner 2026-12-19: a dangerous link (secret, private address) blocks approval until removed; one that may hold
+        # a secret waits for her look. Here it is only shown (low: never a paid revision, never a change to the text)
+        risky = unsafe_links(v.get("subtitle") or "", v.get("intro") or "", body, checked=checked_from_extra(extra))
+        out.append(_c("unsafe_links", not risky, "low",
+                      ("Linkovi pre objave: " + "; ".join(f"{u['text']} ({u['level']}: {', '.join(u['reasons'])})" for u in risky[:3]))
+                      if risky else "OK"))
         if v.get("section_slug") == "cliche-people":
             out.append(_c("interview_material", bool((v.get("extra") or {}).get("transcript_ref")), "high",
                           "Cliché People: intervju mora imati stvaran transkript ili verifikovan materijal."))

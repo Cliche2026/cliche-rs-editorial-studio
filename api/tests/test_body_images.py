@@ -293,12 +293,20 @@ def test_seed_upgrades_designer_once():
                select a.id, 99, 'staro', v.provider, v.model, '{"type":"object"}', 'test: stara verzija'
                from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
     db.exec("update agents set active_version_id = (select id from agent_versions where change_note = 'test: stara verzija') where key = 'designer'")
+    # an existing server that never had these upgrades: none of them is recorded as applied there
+    db.exec("delete from settings where key = 'agent_upgrades_applied'")
     seed()   # existing server with an old designer: upgraded once, model settings kept
     seed()
     v = db.one("""select v.* from agents a join agent_versions v on v.id = a.active_version_id where a.key = 'designer'""")
     assert "body_images" in v["output_schema"]["properties"] and v["version_no"] == 100 and "image_prompt" in v["instructions"]
+    # PR "linkovi proizvoda" (owner 2026-12-19): the one new version carries the note of the LATEST designer upgrade (the
+    # file it was made from); the older entries are recorded as applied without a version of their own
+    from app.seed import AGENT_UPGRADES
+    last = [n for k, n in AGENT_UPGRADES if k == "designer"][-1]
     assert db.val("""select count(*) from agent_versions v join agents a on a.id = v.agent_id
-                     where a.key = 'designer' and v.change_note like 'Slike u tekstu%%'""") == 1
+                     where a.key = 'designer' and v.change_note = %s""", [last]) == 1
+    assert db.val("""select count(*) from agent_versions v join agents a on a.id = v.agent_id
+                     where a.key = 'designer' and v.version_no > 99""") == 1
 
 
 def test_owner_removes_a_photo_and_upload_keeps_text_photos():

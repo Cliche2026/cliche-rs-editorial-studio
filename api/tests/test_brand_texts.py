@@ -138,7 +138,8 @@ def test_writer_checks_links_and_keeps_products(monkeypatch):
         seen.update(kw)
         return runtime.RunResult(run_id, out, False, 0.1, "openai", "gpt-6.2-sol")
     monkeypatch.setattr(h, "run_agent", fake_run)
-    monkeypatch.setattr(products, "check", fake)
+    # links are opened through products.open_link (it also gives the page to read); same answers as before
+    monkeypatch.setattr(products, "open_link", lambda url, limit=0, stats=None, **kw: products._as_result(fake(url), url))
     monkeypatch.setattr(h.images, "media_hosts", lambda: {"vogue.com"})
     tk = db.one("""insert into tasks(agent_key, kind, brief, priority, assigned_by, due_at)
                    values ('content_writer', 'article', '{"brief": "balzami"}', 1, 'owner', now()) returning id""")

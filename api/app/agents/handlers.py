@@ -328,13 +328,17 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     found = set((o.get("_web") or {}).get("sources") or [])
     found_n = {products.norm(u) for u in found}
     keep = {s.get("url") for s in external if isinstance(s, dict) and s.get("url")} | {x["url"] for x in links}
+    report: dict = {}
     if res.simulated:   # test mode never opens outside pages
-        body, prods, kept, link_notes = o["body_md"], o.get("products") or [], [], []
+        body, prods, kept, link_notes = o["body_md"], products.offline(o.get("products") or []), [], []
     else:
         body, prods, kept, link_notes = products.verify(o["body_md"], o.get("products") or [], keep=keep, found=found,
-                                                        media=images.media_hosts())
+                                                        media=images.media_hosts(), report=report)
+    # owner 2026-12-18/19: the search's citations stay in the text; their source, context and check are kept beside it
+    cites = products.citations(body, report.get("links"))
     extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
-             "web_searches": (o.get("_web") or {}).get("searches", 0)}
+             "web_searches": (o.get("_web") or {}).get("searches", 0), "citations": cites,
+             "link_summary": products.summary(prods, cites), "link_network": report.get("network")}
     with db.tx() as c:
         if not article:
             article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
@@ -523,6 +527,142 @@ def produce_horoscope(period: str, day: date, *, task_id: str | None = None, tri
 
 
 # ======================================================================== 05 QC
+LINK_ISSUE_TYPES = {"link", "linkovi", "link proizvoda", "linkovi proizvoda", "product_link", "product link"}
+# words of a link problem: the page, its address, what it answers, which product or variant it shows
+LINK_WORDS = ("link", "url", "adres", "stranic", "404", "410", "403", "429", "preusmer", "ne otvara", "ne radi",
+              "nedostup", "varijant", "nijans", "prodavnic", "naslovn", "kategorij", "vodi na", "otvara")
+# words that make a "link" issue look like a factual, health, price or legal claim in the TEXT (owner 2026-12-19:
+# in doubt the recommendation stays as Dušan gave it; it is never softened quietly)
+CLAIM_WORDS = ("zdrav", "leci", "lecenj", "lek ", "lekov", "terap", "bolest", "ekcem", "akn", "dermat", "klinick",
+               "istrazivanj", "studij", "netacn", "tvrdnj", "tvrdi", "cena", "cene", "cenu", "popust", "akcij", "dostupn",
+               "ovlasc", "distribut", "partner", "sastav", "sadrz", "procen", "citat", "izjav", "garant", "kleveta",
+               "sponzor", "placen", "health", "cure", "claim", "price", "discount")
+
+
+def _row_key(it: dict) -> str:
+    return products.norm(products.mask(str(it.get("link") or ""))) if it.get("link") else ""
+
+
+def link_review(prods: list, qc_items: list, reviewed_at: str = "") -> list[dict]:
+    """One row per LINK (official page, shop) and one per product without a link: Studio's status, Dušan's status and
+    note, and the status shown, always the lower of the two (owner 2026-12-18/19). Dušan's rating is tied to a link by
+    its address; a rating without an address is used only when the product has exactly one link and one rating.
+    A rating that fits no link is kept as its own row and never shows better than "nije_provereno"."""
+    items = [it for it in qc_items if isinstance(it, dict) and it.get("product")]
+    used: set[int] = set()
+    rows: list[dict] = []
+
+    def named(it: dict, keys: set[str]) -> bool:
+        k = product_match.fold(it["product"])
+        return bool(k) and (k in keys or any(x and (x in k or k in x) for x in keys))
+
+    def row(label: str, rec: dict | None, studio: str, it: dict | None) -> dict:
+        dusan = it.get("status") if it and it.get("status") in products.LINK_STATUSES else ""
+        return {"product": label, "role": (rec or {}).get("role", ""), "url": (rec or {}).get("url", ""), "studio": studio,
+                "title": str((rec or {}).get("title") or "")[:160],
+                "dusan": dusan, "dusan_note": str((it or {}).get("note") or "")[:300], "reviewed_at": reviewed_at,
+                "shown": products.lower(studio, dusan) if dusan else studio}
+
+    for p in prods:
+        if not isinstance(p, dict):
+            continue
+        label = f"{p.get('brand') or ''} {p.get('name') or ''}".strip()
+        keys = {product_match.fold(label), product_match.fold(p.get("name") or "")}
+        mine = [i for i, it in enumerate(items) if i not in used and named(it, keys)]
+        recs = [r for r in p.get("links") or [] if isinstance(r, dict)]
+        if not recs:
+            i = mine[0] if mine else None
+            if i is not None:
+                used.add(i)
+            rows.append(row(label, None, p.get("status") or "bez_linka", items[i] if i is not None else None))
+            continue
+        for rec in recs:
+            key = products.norm(rec.get("url") or "")
+            i = next((i for i in mine if i not in used and _row_key(items[i]) == key), None)
+            if i is None and len(recs) == 1:
+                i = next((i for i in mine if i not in used and not items[i].get("link")), None)
+            if i is not None:
+                used.add(i)
+            rows.append(row(label, rec, rec.get("status") or "nije_provereno", items[i] if i is not None else None))
+    for i, it in enumerate(items):
+        if i not in used and it.get("status") in products.LINK_STATUSES:
+            rows.append({**row(str(it["product"])[:120], {"url": products.mask(str(it.get("link") or ""))}, "", it),
+                         "unmatched": True, "shown": products.lower("nije_provereno", it["status"])})
+    return rows
+
+
+# The only words a purely technical link problem needs (folded: no accents). Owner 2026-12-19, second review: a "link"
+# issue becomes a warning instead of a paid revision ONLY when every word of it is one of these, a word of the product's
+# name (Milica's record) or of the site's name. Never words of the outside page (title, address path). Any other word ("izaziva osip", "kaže da leči") means
+# Studio cannot be sure it is only a technical link problem, and Dušan's recommendation stays.
+TECH_WORDS = set("""
+link linka linku linkom linkovi linkova linkove url urla adresa adresu adrese adresi stranica stranicu stranice stranici
+strana stranu vodi vode vodio odvodi na ka za je su se ne nije nisu i ili a da u o sa s od do iz po pre posle kod uz
+ovaj ova ovo ovu ovog ovom taj ta to tu tog tom koji koja koje koju kojoj kao bez samo umesto vec jos tek
+drugu drugi druga drugo drugom drugog drugoj drugacij drugaciju drugaciji drugacija drugacije pogresan pogresnu pogresna
+pogresno pogresnog pogresnom pogresne proizvod proizvoda proizvodu proizvodom proizvode varijanta varijantu varijante
+varijanti nijansa nijansu nijanse nijansi velicina velicinu zapremina zapreminu pakovanje verzija verziju verzije model
+modela modelu prodavnica prodavnicu prodavnice prodavnici zvanicna zvanicnu zvanicni zvanicnoj zvanican brend brenda
+naslovnu naslovna naslovnoj pocetnu pocetna kategoriju kategorija kategoriji preusmerava preusmeren preusmerena
+preusmerenje otvara otvori otvoriti otvaraju radi rade postoji postoje nedostupan nedostupna nedostupno nedostupnu
+nepotvrdjena nepotvrdjen nepotvrdjeno potvrdjena potvrdjen potvrdjeno potvrditi potvrdi potvrdjuje proveren provereno
+proveriti proveri proverava proverena zameni zameniti zamenite zamenu ukloni ukloniti uklonite dodaj dodati dodajte
+staviti stavi ispravan ispravnu ispravna ispravno tacan tacnu tacna tacno odgovarajuci odgovarajucu direktan direktnu
+direktno greska greske gresku http https www html prikazuje prikazana pokazuje navodi naveden navedena navedenu
+srbiju srbija srbiji globalnu globalna regionalnu regionalna mora treba trebalo moze bi bio bila nadjen nadjena pronadjen
+pronadjena nema ima imaju error not found ok status ga njega njim njemu stranicom zvanicnom prodavnicom adresom
+naslovnom kategorijom varijantom nijansom isti ista isto istu istom iste neki neka neku nekom novi nova novu novom
+ispravnim ispravnom tacnim tacnom direktnim direktnom linkom vise manje sada sad
+""".split())
+
+
+STUDIO_BROKEN = ("nedostupan_link", "pogresan_proizvod")   # Studio's OWN check found the link technically wrong
+
+
+def link_issue_decision(issues: list, rows: list[dict]) -> tuple[str, list[str]]:
+    """("hold", []) or ("keep", reasons). Owner 2026-12-19, round 4: Dušan's recommendation is NEVER changed from his
+    words. "hold" only means the paid revision is not started by itself: Dušan's "revise" stays recorded and shown, and
+    the owner decides. It needs Studio's own evidence: EVERY medium/high issue is typed "link" AND points (by the
+    product's name from Milica's record or the site's name) to a link that Studio's own check found unavailable or
+    leading to another product. Words can only ADD doubt (a claim, a word that is not technical): never remove it.
+    Anything else ("keep"): the existing control decides, the paid revision runs as before."""
+    serious = [i for i in issues if isinstance(i, dict) and i.get("severity") in ("medium", "high")]
+    if not serious:
+        return "keep", []
+    broken = [r for r in rows if r.get("role") and r.get("studio") in STUDIO_BROKEN]
+    bad = {n for n in (product_match.fold(r["product"]) for r in broken) if len(n) >= 3}
+    hosts = {(r.get("url") or "").split("/")[2].removeprefix("www.") for r in broken if (r.get("url") or "").count("/") >= 2}
+    # only Studio's own words count: the product's name from Milica's record and the site's name (host). The page title
+    # and the address path come from the outside page, so they are never proof that a remark is only technical
+    known = set(TECH_WORDS)
+    for r in broken:
+        known |= set(product_match.fold(str(r["product"])).split())
+    for h in hosts:
+        known |= set(product_match.fold(h.replace(".", " ").replace("-", " ")).split())
+    doubts: list[str] = []
+    for i in serious:
+        raw = " ".join(str(i.get(k) or "") for k in ("location", "problem", "suggestion"))
+        about = " " + product_match.fold(raw) + " "
+        if product_match.fold(str(i.get("type") or "")) not in LINK_ISSUE_TYPES:
+            return "keep", []          # an ordinary serious problem (also in a mixed list): the existing control decides
+        claim = [w.strip() for w in CLAIM_WORDS if re.search(r"(?<![a-z0-9])" + re.escape(w), about)] + (["%"] if "%" in raw else [])
+        words = set(product_match.fold(re.sub(r"https?://\S+", " ", raw)).split())
+        other = sorted(w for w in words if w not in known and not w.isdigit() and len(w) > 1)
+        if not (any(n in about for n in bad) or any(h and h in raw.lower() for h in hosts)):
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali se ne odnosi na link koji je Studio sam utvrdio kao "
+                          f"neispravan")
+        elif claim:
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali pominje tvrdnju u tekstu ({', '.join(claim[:3])})")
+        elif not any(re.search(r"(?<![a-z0-9])" + re.escape(w), about) for w in LINK_WORDS):
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali ne opisuje problem linka")
+        elif other:
+            doubts.append(f"„{raw[:120]}“ je označeno kao link, ali sadrži opis koji nije samo tehnički ({', '.join(other[:4])})")
+    return ("keep", doubts) if doubts else ("hold", [])
+
+
+def only_link_issues(issues: list, review_items: list) -> bool:
+    return link_issue_decision(issues, review_items)[0] == "hold"
+
 def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, deterministic_only: bool = False,
            execution_id: str | None = None) -> dict:
     a = db.one("select * from articles where id = %s", [article_id])
@@ -543,6 +683,14 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     qc_cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else None
     payload["internal_link_candidates"] = internal_link_candidates((topic or {}).get("headline") or v["headline"], qc_cat)
     payload["sources_with_excerpts"] = with_source_excerpts(v["sources"] or [])
+    if a["kind"] == "article":
+        # owner 2026-12-18: Dušan sees each product's links and what Studio found on their pages, and the citations
+        ex = v["extra"] or {}
+        payload["product_checks"] = [{k: p.get(k) for k in ("brand", "name", "product_type", "variant", "link_kind",
+                                                             "link_status", "no_link_reason", "status", "links") if p.get(k)}
+                                     for p in ex.get("products") or [] if isinstance(p, dict)]
+        payload["citations"] = [{k: c[k] for k in ("domain", "url", "sentence", "paragraph", "maybe_redundant")}
+                                for c in ex.get("citations") or []]
     note = ("Ocene daj na skali 0–100. Interni linkovi smeju biti samo iz internal_link_candidates; "
             "ako lista postoji a tekst nema link, predloži konkretan link iz nje.")
     if a["kind"] == "horoscope" and (v["extra"] or {}).get("period") == "weekly":
@@ -565,13 +713,38 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     rec = o["recommendation"]
     if checks.blocking(det) and rec == "pass":
         rec = "revise"
+    link_meta = {}
+    hold = False
+    if a["kind"] == "article":
+        now = datetime.now(timezone.utc).isoformat()
+        review_items = link_review((v["extra"] or {}).get("products") or [], o.get("product_review") or [], now)
+        link_meta["product_review"] = {"version_id": str(v["id"]), "reviewed_at": now, "items": review_items}
+        # owner 2026-12-19: a problem with a product link alone never starts a paid revision; any other medium or high
+        # problem (facts, health claims, invented quotes, legal, unlabelled paid content, language) still does, and in
+        # doubt Dušan's recommendation stays as he gave it, with the reason shown to the owner
+        if rec == "revise" and not checks.blocking(det):
+            decision, doubts = link_issue_decision(o.get("issues") or [], review_items)
+            if decision == "hold":
+                hold = True
+                link_meta["qc_link_note"] = ("Dušan preporučuje doradu (revise) i ta preporuka ostaje. Svi njegovi ozbiljni "
+                                             "nalazi odnose se na linkove koje je i Studio utvrdio kao neispravne, pa plaćena "
+                                             "dorada nije pokrenuta sama (pravilo vlasnika); odluka je tvoja: „Traži izmene“ "
+                                             "ili ispravka kroz „Izmeni tekst“. Pogledaj „Brendovi i proizvodi u tekstu“.")
+            elif doubts:
+                link_meta["qc_link_note"] = ("Preporuka kontrole je zadržana i dorada ide: " + "; ".join(doubts[:3]) + ".")
     max_rev = int(db.setting("qc_max_revisions", 2))
     with db.tx() as c:
         c.execute("""insert into quality_reviews(article_version_id, run_id, scores, issues, deterministic_checks, risk_level,
                      recommendation, blocking, summary) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                   [v["id"], res.run_id, _j(o.get("scores", {})), _j(o.get("issues", [])), _j(det), o["risk_level"], rec,
                    blocking, o.get("summary", "")])
+        if link_meta:
+            c.execute("update articles set meta = (meta - 'qc_link_note') || %s where id = %s", [_j(link_meta), article_id])
         if rec == "pass":
+            c.execute("update articles set state = 'visuals' where id = %s", [article_id])
+            nxt = "visuals"
+        elif rec == "revise" and hold:
+            # Dušan's "revise" is recorded unchanged; only the paid revision waits for the owner (note above)
             c.execute("update articles set state = 'visuals' where id = %s", [article_id])
             nxt = "visuals"
         elif rec == "revise" and a["revision_count"] < max_rev:

@@ -11,7 +11,7 @@ from ..adapters import notify
 from ..adapters import tiktok as tiktok_ad
 from ..adapters import wordpress as wp_ad
 from ..adapters.base import DefiniteFailure, EndpointNotAllowed, UnknownOutcome, is_live
-from . import checks
+from . import checks, products
 
 
 class ApprovalError(Exception):
@@ -41,7 +41,29 @@ def _mode(channel: str) -> str:
     return "live" if is_live(_integration(channel)) else "simulated"
 
 
-def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None) -> dict:
+def unsafe_links_of(version: dict | None) -> list[dict]:
+    """Visible links of a version that must not reach the portal as they are (products.unsafe_links): level "opasno"
+    (secret, credentials, private/local address) or "provera" (may hold a secret). Studio never removes them."""
+    if not version:
+        return []
+    # every field that goes to the portal (round 4): not only the text, also title, SEO fields, slug and tags
+    fields = [version.get(k) or "" for k in ("headline", "subtitle", "intro", "body_md", "seo_title", "meta_description", "slug")]
+    return products.unsafe_links(*fields, *(version.get("tags") or []),
+                                 checked=products.checked_from_extra(version.get("extra") or {}))
+
+
+PUBLISHED_FIELDS = "headline, subtitle, intro, body_md, seo_title, meta_description, slug, tags, extra"
+
+
+def _list(found: list[dict]) -> str:
+    return "; ".join(f"„{u['text']}“ ({', '.join(u['reasons'])})" for u in found[:3])
+
+
+def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None,
+                    confirm_link_review: bool = False) -> dict:
+    """Owner 2026-12-19, round 3: a dangerous link (secret, credentials, private address) is never approved, whatever
+    is ticked: it must be removed or replaced through "Izmeni tekst" (a new version; the original stays in the
+    immutable history). A link that only may hold a secret needs her explicit confirmation after a look."""
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
@@ -49,13 +71,27 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
             raise NotFound("Tekst ne postoji.")
         if a["state"] != "awaiting_approval":
             raise ApprovalError(f"Tekst nije u stanju za odobrenje (trenutno: {a['state']}).")
+        v = c.execute(f"select {PUBLISHED_FIELDS} from article_versions where id = %s", [a["current_version_id"]]).fetchone()
+        unsafe = unsafe_links_of(v)
+        danger = [u for u in unsafe if u["level"] == products.DANGEROUS] + products.dangerous_in(c.execute(
+            """select credit, caption, alt_text, source_url, source_page_url from visual_assets where article_id = %s and active
+               and social_post_id is null and format in ('web_featured', 'web_inline', 'web_embed')""", [article_id]).fetchall())
+        review = [u for u in unsafe if u["level"] != products.DANGEROUS]
+        if danger:
+            raise ApprovalError("Tekst ima link sa tajnim podatkom ili privatnom adresom, koji ne sme na portal: "
+                                + _list(danger) + ". Ukloni tajni deo ili zameni link kroz „Izmeni tekst“ "
+                                "(original ostaje u istoriji verzija), pa odobri ponovo.")
+        if review and not confirm_link_review:
+            raise ApprovalError("Tekst ima linkove koje treba pogledati pre objave: " + _list(review)
+                                + ". Pogledaj ih i potvrdi, ili ih izmeni kroz „Izmeni tekst“.")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision,
                           comment, approver_id, scheduled_for) values ('article', %s, %s, 'website', %s, 'approved', %s, %s, %s)
                           returning *""", [article_id, a["current_version_id"], h, comment, user["id"], scheduled_for]).fetchone()
         c.execute("update articles set state = 'approved' where id = %s", [article_id])
         db.audit("user", str(user["id"]), "article.approved", "article", article_id,
-                 {"version_id": str(a["current_version_id"]), "hash": h}, c)
+                 {"version_id": str(a["current_version_id"]), "hash": h,
+                  **({"confirmed_link_review": review} if review else {})}, c)
     out = {"approval_id": str(ap["id"]), "content_hash": h}
     if scheduled_for:
         out["job"] = schedule_article(article_id, user, scheduled_for)
@@ -201,6 +237,11 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
             raise NotFound("Objava ne postoji.")
         if s["state"] not in ("awaiting_approval", "draft"):
             raise ApprovalError(f"Objava nije u stanju za odobrenje ({s['state']}).")
+        danger = products.dangerous_in({"caption": s["caption"], "hashtags": s["hashtags"], "slides": s["slides"],
+                                        "link_url": s["link_url"]})
+        if danger:   # round 4: the same rule for social posts (single, "Odobri sve" and scheduled all pass here)
+            raise ApprovalError("Objava ima link sa tajnim podatkom ili privatnom adresom: " + _list(danger)
+                                + ". Izmeni objavu, pa je odobri ponovo.")
         h = c.execute("select social_post_hash(%s) h", [post_id]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, social_post_id, social_version_no, channel, content_hash,
                           decision, comment, approver_id, scheduled_for) values ('social_post', %s, %s, %s, %s, %s, 'approved', %s, %s, %s)
@@ -289,6 +330,14 @@ def process_job(job_id: str, worker: str = "api") -> dict:
     if not gate["ok"]:
         return gate
     job = db.one("select * from publication_jobs where id = %s", [job_id])
+    # rounds 3-4: last line of defence, on exactly what would be sent (every field of the payload, article or social
+    # post): a dangerous address stops the publication before anything leaves the server. The text is not changed.
+    danger = products.dangerous_in(gate["payload"] or {}, skip=("path", "idempotency_key", "hash", "sources"))  # sources: never sent
+    if danger:
+        db.exec("select fail_publication_job(%s, %s, true)", [job_id, ("nebezbedan link: " + _list(danger))[:500]])
+        notify.send("Objava zaustavljena", "Sadržaj ima link sa tajnim podatkom ili privatnom adresom. Izmeni ga i "
+                    "odobri ponovo.", "error", "/approvals")
+        return {"ok": False, "reason": "unsafe_link", "error": _list(danger)}
     # configuration problems are found BEFORE the job counts as sent: nothing left the server, so the outcome is a
     # definite failure that can be retried after the fix, never an "unknown" that needs reconciling (review 3)
     try:
