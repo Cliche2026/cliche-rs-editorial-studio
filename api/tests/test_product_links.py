@@ -1007,12 +1007,13 @@ def test_addresses_in_json_keys_are_masked_and_checked():
 def test_api_answer_masks_addresses_in_keys_for_every_role(owner):
     aid = _qc_article()
     db.exec("update articles set meta = meta || %s where id = %s",
-            [Jsonb({"link_recheck": {"links": {"https://a.rs/token/abc": {"kind": "ok"}}}}), aid])
+            [Jsonb({"link_recheck": {"links": {"https://a.rs/token/tajnaQZ7": {"kind": "ok"}}}}), aid])
     for email, role in (("owner-r5@test.rs", "owner"), ("editor@test.rs", "editor"), ("admin@test.rs", "admin")):
         c, hdr = _login(email, role)
         r = c.get(f"/api/articles/{aid}", headers=hdr)
-        assert r.status_code == 200 and "abc" not in r.text and "a.rs/token/" in r.text, role
-    assert "token/abc" in json.dumps(db.val("select meta from articles where id = %s", [aid]))   # stored as it was
+        # a secret that cannot occur by chance in the answer (a random id may contain "abc")
+        assert r.status_code == 200 and "tajnaQZ7" not in r.text and "a.rs/token/" in r.text, role
+    assert "token/tajnaQZ7" in json.dumps(db.val("select meta from articles where id = %s", [aid]))   # stored as it was
 
 
 def test_social_post_with_an_address_as_key_is_never_approved_nor_published(owner):
