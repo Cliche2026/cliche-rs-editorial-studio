@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from PIL import Image
 
 from .. import db
-from . import (brand_library, brand_store, cover, images, page_images, photo_checks, product_match, product_sources, renderer,
+from . import (brand_library, brand_store, cover, images, page_images, photo_checks, product_match, product_sources,
                storage)
 
 MAX_PRODUCTS = 8
@@ -294,12 +294,13 @@ def _data_uri(img: bytes) -> str:
 
 
 def _cover_trial(article_id: str, v: dict, results: list[dict]) -> dict:
-    """What Nina's cover composition would look like for this text, made from the test's own candidates: per product
-    the best candidate that names it (relevant first, then potential), 2–5 products. Nothing is saved to the article:
-    the composition and the featured card (drawn by the internal renderer, as when Canva is off) live only in this
-    report — and the report itself is kept (the last test of the article, tests/photo/<id>.json, replaced by the next
-    one). The candidates are UNCONFIRMED (no paid look at them): in production Nina's own picks are used."""
-    parts, photos, left_out = [], [], []
+    """What Nina's portal cover would look like for this text (owner 2026-12-22: a clean 1600 × 900 visual, no text),
+    made from the test's own candidates: per product the best candidate that names it (relevant first, then potential),
+    up to 5 products — her automatic choice and, beside it, the other styles that are possible (P1, P2, P3). Nothing
+    is saved to the article: the covers live only in this report — and the report itself is kept (the last test of
+    the article, tests/photo/<id>.json, replaced by the next one). Drawn with Pillow here, never sent to Canva. The
+    candidates are UNCONFIRMED (no paid look at them): in production Nina's own picks are used."""
+    entries, parts, left_out = [], [], []
     for r in results:
         trial = r.pop("_trial", [])
         if len(parts) >= cover.MAX_PARTS:
@@ -320,37 +321,33 @@ def _cover_trial(article_id: str, v: dict, results: list[dict]) -> dict:
             left_out.append(f"{part['product']}: {why}")
             continue
         parts.append(part)
-        photos.append(data)
+        entries.append((data, part))
     out = {"made": False, "parts": parts, "left_out": left_out, "candidates_note": (
-        "Probni kolaž je od nepotvrđenih kandidata iz ovog testa (bez plaćenog pregleda). U produkciji Nina koristi "
+        "Probna naslovna je od nepotvrđenih kandidata iz ovog testa (bez plaćenog pregleda). U produkciji Nina koristi "
         "fotografije koje je sama pregledala i izabrala za tekst."),
         "saved_note": ("Članak se ne menja: tekst, slike, naslovna i objave ostaju isti. Poslednji probni izveštaj, zajedno "
-                       "sa ovim kolažem i karticom, čuva se na serveru da bi mogao ponovo da se otvori; sledeći test ga zamenjuje."),
-        "card_note": ("Kartica je nacrtana internim crtačem sa postojećom šablonom „Sajt — naslovna slika članka“ (fotografija levo, "
-                      "kategorija i naslov desno). Sa Canvom izgleda isto, uz sitne razlike u slovima."),
-        "clean_note": ("Na portal danas ide cela kartica, sa naslovom (WordPress „featured image“). Čist vizual bez naslova "
-                       "postoji samo kao sam kolaž iznad; postojeće šablone nemaju verziju bez teksta za portal.")}
-    if len(parts) < cover.MIN_PARTS:
-        out["reason"] = (f"za kolaž trebaju bar {cover.MIN_PARTS} proizvoda sa odgovarajućim kandidatom; "
-                         f"ima ih {len(parts)}") + ("; Nina bi koristila jednu fotografiju." if parts else "; naslovna bi nedostajala.")
+                       "sa ovim naslovnim, čuva se na serveru da bi mogao ponovo da se otvori; sledeći test ga zamenjuje."),
+        "clean_note": "Naslovna za portal je čist vizual 1600 × 900, bez naslova, kategorije i teksta preko fotografije."}
+    if not parts:
+        out["reason"] = "nijedan proizvod nema odgovarajućeg kandidata; naslovna bi nedostajala i Nina bi to prijavila."
         return out
-    art = db.one("select design_spec, category_id, section_id from articles where id = %s", [article_id]) or {}
-    palette = (art.get("design_spec") or {}).get("palette") or "ivory"
+    art = db.one("select category_id, section_id from articles where id = %s", [article_id]) or {}
     try:
-        img, processing = cover.compose(photos, palette)
-        desc = cover.describe(parts, processing, palette, trial=True)
-        cid = art.get("section_id") or art.get("category_id")
-        cat = db.val("select name_sr from categories where id = %s", [cid]) if cid else None
-        tpl = db.one("select * from design_templates where key = 'web_featured'")
-        card = renderer.render(tpl, {"kicker": cat or "Cliché", "title": (v.get("headline") or "").replace("[TEST] ", ""),
-                                     "palette": palette}, img)
-        buf = io.BytesIO()
-        Image.open(io.BytesIO(card)).convert("RGB").save(buf, "JPEG", quality=85)
+        ids = [i for i in (art.get("section_id"), art.get("category_id")) if i]
+        cats = " ".join(x["name_sr"] for x in db.all("select name_sr from categories where id = any(%s)", [ids])).lower() if ids else ""
+        names = " ".join(f"{p.get('brand', '')} {p.get('name', '')}" for p in ((v.get("extra") or {}).get("products") or [])
+                         if isinstance(p, dict))
+        made = cover.variants(entries, theme=f"{v.get('headline') or ''} {names}", category=cats, key=str(article_id),
+                              styles=("auto", "p1", "p2", "p3"), trial=True)
     except Exception as e:  # noqa: BLE001 - the test report is never lost because of the trial cover
-        out["reason"] = f"kolaž nije napravljen: {str(e)[:120]}"
+        out["reason"] = f"probna naslovna nije napravljena: {str(e)[:120]}"
         return out
-    return {**out, **{k: desc[k] for k in ("layout", "palette", "rights_ok", "unconfirmed", "rights_note")}, "parts": desc["parts"],
-            "made": True, "composition": _data_uri(img), "card": _data_uri(buf.getvalue())}
+    _, img, desc = made[0]
+    return {**out, **{k: desc[k] for k in ("layout", "style", "style_label", "style_why", "palette", "rights_ok", "unconfirmed",
+                                           "rights_note", "processing_note")},
+            "parts": desc["parts"], "made": True, "composition": _data_uri(img),
+            "others": [{"style": d["style"], "style_label": d["style_label"], "style_why": d["style_why"],
+                        "processing_note": d["processing_note"], "image": _data_uri(im)} for _, im, d in made[1:]]}
 
 
 # ------------------------------------------------------------------ the test

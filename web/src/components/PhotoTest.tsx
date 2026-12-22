@@ -137,22 +137,21 @@ function Product({ p }: { p: any }) {
     </div>);
 }
 
-/** Owner 2026-12-21: the trial cover — the composition itself (a clean visual, no text) and the featured card as the
- *  portal would get it, made from this test's candidates; nothing is saved to the article. */
+/** Owner 2026-12-22: the trial cover — a clean 1600 × 900 visual without text, Nina's automatic choice and the other
+ *  possible styles beside it, made from this test's candidates; nothing is saved to the article. */
 function CoverTrial({ t }: { t: any }) {
   return <div className="rounded-lg border border-[var(--color-line)] bg-[var(--color-ivory-2)] p-3">
-    <div className="kicker mb-2">Probna naslovna: kompozicija od originalnih fotografija</div>
+    <div className="kicker mb-2">Probna naslovna od originalnih fotografija</div>
     {!t.made ? <p className="text-sm">{t.reason}</p> : <>
-      <div className="grid md:grid-cols-[2fr_3fr] gap-3 items-start">
-        <figure><img src={t.composition} alt="Probni kolaž" className="w-full rounded-lg border border-[var(--color-line)]" />
-          <figcaption className="text-xs text-[var(--color-muted)] mt-1">Sam kolaž, bez teksta (čist vizual)</figcaption></figure>
-        <figure><img src={t.card} alt="Probna kartica naslovne" className="w-full rounded-lg border border-[var(--color-line)]" />
-          <figcaption className="text-xs text-[var(--color-muted)] mt-1">Kartica naslovne za portal (postojeća šablona)</figcaption></figure>
-      </div>
+      <figure><img src={t.composition} alt="Probna naslovna" className="w-full rounded-lg border border-[var(--color-line)]" />
+        <figcaption className="text-xs text-[var(--color-muted)] mt-1">Ninin izbor: {t.style_label} — {t.style_why}</figcaption></figure>
+      {t.others?.length > 0 && <div className="grid md:grid-cols-2 gap-3 mt-3">{t.others.map((o: any) =>
+        <figure key={o.style}><img src={o.image} alt={o.style_label} className="w-full rounded-lg border border-[var(--color-line)]" />
+          <figcaption className="text-xs text-[var(--color-muted)] mt-1">{o.style_label}</figcaption></figure>)}</div>}
       <CompositionParts c={{ ...t, trial: true }} /></>}
     {t.left_out?.length > 0 && <p className="text-xs mt-2">Izostavljeno zbog prava: {t.left_out.join("; ")}</p>}
     <ul className="text-xs text-[var(--color-muted)] list-disc ml-5 mt-2">
-      {[t.candidates_note, t.saved_note, t.card_note, t.clean_note].filter(Boolean).map((x: string) => <li key={x}>{x}</li>)}</ul>
+      {[t.candidates_note, t.saved_note, t.clean_note].filter(Boolean).map((x: string) => <li key={x}>{x}</li>)}</ul>
   </div>;
 }
 

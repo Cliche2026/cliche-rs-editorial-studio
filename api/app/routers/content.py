@@ -366,6 +366,24 @@ def regenerate_visuals(aid: str, user: dict = Depends(require("edit_content"))):
     return {"ok": True}
 
 
+class NewCoverBody(BaseModel):
+    style: str = "auto"
+
+
+@router.post("/articles/{aid}/new-cover")
+def new_cover(aid: str, body: NewCoverBody, user: dict = Depends(require("edit_content"))):
+    """„Napravi novu naslovnu“ (owner 2026-12-22): only the cover is made again, from the photos already kept with the
+    text; free (no agent, no AI, nothing downloaded), the text and its photos stay."""
+    try:
+        return {"ok": True, **h.new_cover(aid, body.style, user_id=user["id"])}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except LookupError as e:
+        raise HTTPException(404 if str(e) == "article_not_found" else 409, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+
+
 @router.post("/articles/{aid}/photo-test")
 def run_photo_test(aid: str, user: dict = Depends(require("edit_content"))):
     """Owner 2026-12-17: Nina's photo search on this article as a test. Reads the product pages and photos; changes

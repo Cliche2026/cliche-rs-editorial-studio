@@ -111,6 +111,7 @@ export function ApprovalDetail() {
               {art.meta?.stuck_reason && <><dt className="text-[var(--color-err)]">Nije urađeno</dt><dd className="text-[var(--color-err)]">{art.meta.stuck_reason}</dd></>}
               {art.meta?.qc_warning && <><dt className="text-[var(--color-err)]">Upozorenje kontrole</dt><dd className="text-[var(--color-err)]">{art.meta.qc_warning}</dd></>}
               {art.meta?.visual_note && <><dt className="text-[var(--color-warn)]">Slike</dt><dd className="text-[var(--color-warn)]">{art.meta.visual_note}</dd></>}
+              {art.meta?.cover_note && <><dt className="text-[var(--color-warn)]">Nova naslovna</dt><dd className="text-[var(--color-warn)]">{art.meta.cover_note}</dd></>}
               {art.meta?.qc_note && <><dt className="text-[var(--color-warn)]">Napomena kontrole</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_note}</dd></>}
               {art.meta?.qc_link_note && <><dt className="text-[var(--color-warn)]">Linkovi proizvoda</dt><dd className="text-[var(--color-warn)]">{art.meta.qc_link_note}</dd></>}
             </dl>
@@ -149,7 +150,7 @@ export function ApprovalDetail() {
               <b>Tuđe fotografije: dozvola nije potvrđena.</b> Biblioteka brendova beleži izvore, a ne dozvolu za konkretnu fotografiju. Izvori su uz svaku fotografiju u pregledu.
               <ul className="list-disc ml-4 mt-1">{photoRights.map((x: any) => <li key={x.id}>{x.label}</li>)}</ul>
               <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okPhotos} onChange={e => setOkPhotosFor(e.target.checked ? photosKey : "")} />
-                <span>Proverila sam stvarnu dozvolu za baš ove fotografije: za objavu na portalu{photoRights.some((x: any) => x.composition) ? " i u kompoziciji" : ""}.</span></label></div>}
+                <span>Proverila sam stvarnu dozvolu za baš ove fotografije: za objavu na portalu{photoRights.some((x: any) => x.composition) ? " i za obradu u naslovnoj (kompozicija, izdvajanje iz pozadine, senke)" : ""}.</span></label></div>}
             <label className="label">Termin objave na sajtu</label>
             <input type="datetime-local" className="input mb-3" value={when} onChange={e => setWhen(e.target.value)} />
             <div className="grid gap-2">
@@ -173,6 +174,7 @@ export function ApprovalDetail() {
             <div className="grid gap-2">
               <button className="btn btn-ghost justify-center" onClick={() => setEditing(true)}>{t("edit")} tekst</button>
               {inReview && <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/regenerate-visuals`)}>Nove vizuale</button>}
+              {art.kind === "article" && <NewCover id={id!} onDone={refresh} />}
               <UploadImage id={id!} onDone={refresh} />
             </div></Card>}
           {can(u, "edit_content") && art.kind === "article" && <Card title="Nina · test fotografija">
@@ -273,4 +275,27 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
       </div>
     </div>
   );
+}
+
+/** Owner 2026-12-22: „Napravi novu naslovnu“ — only the cover, from the photos already kept with the text. Free: no
+ *  agent, no AI, nothing downloaded; the text, its photos and the social posts stay as they are. */
+function NewCover({ id, onDone }: { id: string; onDone: () => void }) {
+  const [style, setStyle] = useState("auto");
+  const [msg, setMsg] = useState("");
+  const a = useAsync();
+  return <div className="rounded-lg border border-[var(--color-line)] p-2">
+    <div className="flex gap-2">
+      <select className="input !py-1 flex-1" value={style} onChange={e => setStyle(e.target.value)} aria-label="Stil naslovne">
+        <option value="auto">Automatski (Nina bira)</option>
+        <option value="p1">P1 · topla studijska scena</option>
+        <option value="p2">P2 · tematska kompozicija</option>
+        <option value="p3">P3 · editorial mozaik</option>
+      </select>
+      <button className="btn btn-ghost btn-sm" disabled={a.busy} onClick={() => a.run(async () => {
+        const r = await post(`/api/articles/${id}/new-cover`, { style }); setMsg(`${r.style_label}: ${r.why}`); onDone(); })}>
+        Napravi novu naslovnu</button></div>
+    <p className="text-[11px] text-[var(--color-muted)] mt-1">Besplatno: od već sačuvanih fotografija proizvoda. Tekst, slike u tekstu i objave za mreže se ne menjaju. Nova naslovna traži ponovnu potvrdu dozvola.</p>
+    {msg && <p className="text-xs mt-1">{msg}</p>}
+    <ErrorBox error={a.error} />
+  </div>;
 }

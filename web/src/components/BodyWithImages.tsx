@@ -7,23 +7,36 @@ export type Part = { md?: string; asset?: any };
 
 function host(u?: string) { try { return u ? new URL(u).hostname.replace(/^www\./, "") : ""; } catch { return ""; } }
 
-/** Owner 2026-12-21: a cover composed of 2–5 original product photos — every part with its source, rights and what was
- *  done to it. Unconfirmed rights are never shown as cleared. */
+/** Owner 2026-12-21 / 2026-12-22: the portal cover made from original photos (an editorial photo, or a P1/P2/P3
+ *  composition of the products) — every part with its source, rights and exactly what was done to it. Unconfirmed
+ *  rights are never shown as cleared. */
+function done(pr: any): string {
+  if (!pr) return "";
+  const x = [`${pr.original_size?.join("×")} → ${pr.placed_size?.join("×")} px`];
+  if (pr.background_removed) x.push("izdvojen iz pozadine");
+  if (pr.removed_graphics) x.push("uklonjen prateći element (npr. bedž)");
+  if (pr.shadow) x.push(pr.reflection ? "senka i odraz" : "senka");
+  if (pr.margin_trimmed) x.push("skraćen prazan rub");
+  if (pr.cropped) x.push("ambijent skraćen");
+  return x.join(", ");
+}
+
 export function CompositionParts({ c }: { c: any }) {
   if (!c?.parts?.length) return null;
   return <div className="mt-2 text-xs rounded-lg border border-[var(--color-line)] bg-white px-3 py-2">
     <div className="flex flex-wrap items-center gap-1.5 mb-1">
-      <b>Kompozicija od {c.parts.length} originalnih fotografija ({c.layout})</b>
+      <b>{c.style_label ? `Naslovna: ${c.style_label}` : `Kompozicija od ${c.parts.length} originalnih fotografija (${c.layout})`}</b>
       {c.trial && <span className="badge">probna</span>}
       {/* owner's review of PR 37: never green from the library — a source's record is not a permission for this photo */}
       <span className="badge badge-gold">dozvole nisu potvrđene · nije odobreno za objavu</span></div>
-    <p className="text-[var(--color-muted)] mb-1">Svaka fotografija je samo smanjena i postavljena na pozadinu palete: bez isecanja, uvećanja, retuša, AI-ja i uklanjanja pozadine.</p>
+    {c.style_why && <p className="text-[var(--color-muted)] mb-1">Zašto ovaj stil: {c.style_why}.</p>}
+    <p className="text-[var(--color-muted)] mb-1">{c.processing_note || "Svaka fotografija je samo smanjena i postavljena na pozadinu palete: bez isecanja, uvećanja, retuša, AI-ja i uklanjanja pozadine."}</p>
     <ol className="list-decimal ml-4 space-y-0.5">{c.parts.map((p: any, i: number) => <li key={i}>
       <b>{p.product}</b> · {p.publisher || p.host}
       {p.page_url && <> · <a className="underline" href={p.page_url} target="_blank" rel="noreferrer noopener">izvor: {host(p.page_url)}</a></>}
       {" · "}<span className="text-[#8A6516]">dozvola: {p.rights?.label || "nije potvrđena"}</span>
       {p.rights?.source_label && <span className="text-[var(--color-muted)]"> · biblioteka (samo podatak o izvoru): {p.rights.source_label}</span>}
-      {p.processing && <span className="text-[var(--color-muted)]"> · {p.processing.original_size?.join("×")} → {p.processing.placed_size?.join("×")} px</span>}
+      {p.processing && <span className="text-[var(--color-muted)]"> · {done(p.processing)}</span>}
       {p.relevance_label && <span className="text-[var(--color-muted)]"> · {p.relevance === "relevantan" ? "relevantan kandidat" : "potencijalni kandidat"}</span>}
     </li>)}</ol>
     {c.rights_note && <p className="mt-1">{c.rights_note}</p>}
