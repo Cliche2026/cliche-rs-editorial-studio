@@ -55,14 +55,37 @@ def _scene(w=1600, h=900, seed=1) -> bytes:
     return b.getvalue()
 
 
-def test_a_clean_packshot_is_cut_and_a_badge_beside_it_is_left_out():
-    p = cover_art.prepare(_packshot(badge=True), "Bočica")
+def test_a_clean_packshot_is_cut_and_its_label_inside_stays():
+    p = cover_art.prepare(_packshot(), "Bočica")
     assert p.plain == (255, 255, 255) and p.cut is not None and not p.cut_refused
-    assert p.info["removed_graphics"] == 1                   # the badge: an accompanying graphic, recorded
-    assert p.cut.size[0] < 300                                # the bottle only (240 px wide), not the badge
+    assert p.cut.size[0] < 300                                # the bottle (240 px wide) and nothing else
     # the white label INSIDE the product is never taken for background (only what the frame reaches is removed)
     lab = p.cut.getpixel((p.cut.width // 2, 300))
     assert lab[3] == 255 and lab[:3] == (250, 250, 250)
+
+
+def _with(piece) -> bytes:
+    im = Image.open(io.BytesIO(_packshot())).convert("RGB")
+    piece(ImageDraw.Draw(im))
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    return b.getvalue()
+
+
+@pytest.mark.parametrize("what,piece", [
+    ("bedž", lambda d: d.ellipse((680, 700, 800, 820), fill=(60, 160, 230))),
+    ("aplikator", lambda d: d.rectangle((700, 300, 712, 800), fill=(90, 90, 90))),
+    ("vodeni žig", lambda d: d.text((40, 950), "(c) Foto Autor 2026", fill=(150, 150, 150))),
+    ("deo proizvoda", lambda d: d.rectangle((700, 760, 860, 860), fill=(40, 90, 200)))])
+def test_a_separate_piece_beside_the_product_is_never_removed(what, piece):
+    """Astra's review of PR 39, point 3: a badge, an applicator, a watermark or a part of the product can't be told
+    apart, so the photo stays whole: no cut, and the cover shows it untouched (P3), the piece included."""
+    p = cover_art.prepare(_with(piece), what)
+    assert p.cut is None and "odvojen element" in p.cut_refused, what
+    img, recs, info = cover_art.render([p, cover_art.prepare(_packshot(color=(200, 60, 60)), "Druga")], requested="p2")
+    assert info["used"] == [1] and what in info["why"]                       # asked P2: shown only where it is whole
+    img, recs, info = cover_art.render([p], requested="p2")
+    assert info["style"] == "p3" and not recs[0]["background_removed"] and recs[0]["product_changed"] is False
 
 
 def test_a_cut_that_would_damage_the_packaging_is_refused():
@@ -144,11 +167,44 @@ def test_style_follows_the_topic_and_category():
 
 
 def test_the_record_says_exactly_what_was_done():
-    parts = [cover_art.prepare(_packshot(badge=True), "A")]
+    parts = [cover_art.prepare(_packshot(), "A")]
     _, recs, _ = cover_art.render(parts, requested="p2")
     note = cover_art.processing_summary(recs)
-    assert "pozadina uklonjena" in note and "senka" in note and "bedž" in note and "nijedna uvećana" in note
-    assert "bez AI-ja" in note
+    assert "pozadina uklonjena" in note and "senka i odraz" in note and "nijedna uvećana" in note and "bez AI-ja" in note
+    _, recs, _ = cover_art.render(parts, requested="p3")
+    assert "odraz" not in cover_art.processing_summary(recs)
+
+
+def _hero_key(n: int) -> str:
+    return next(k for k in (f"k{i}" for i in range(200)) if ["linija", "stepenasto", "heroj"][cover_art._seed(k) % 3] == "heroj")
+
+
+def test_hero_arrangement_keeps_every_record_with_its_own_product():
+    """Astra's review of PR 39, point 2: the hero (the product that can stand tallest) moves to the middle; each
+    product's record of what was done still belongs to that product, and so do its source and rights."""
+    sizes = [(800, 800, (380, 300, 620, 700)), (1000, 1000, (380, 100, 620, 900)), (900, 900, (380, 250, 620, 700))]
+    data = [_packshot(w, h_, color=c, box=b) for (w, h_, b), c in zip(sizes, [(40, 90, 200), (200, 60, 60), (30, 140, 90)])]
+    entries = [(d, {"product": f"Proizvod {i}", "page_url": f"https://p{i}.test/", "image_url": "", "host": f"p{i}.test",
+                    "publisher": "", "credit": "", "rights": {"label": f"prava {i}", "source_label": "x"}}) for i, d in enumerate(data)]
+    key = _hero_key(3)
+    parts = [cover_art.prepare(d, f"Proizvod {i}") for i, d in enumerate(data)]
+    _, recs, info = cover_art.render(parts, key=key, requested="p2")
+    assert info["arrangement"] == "heroj"
+    xs = [r["position"][0] for r in recs]
+    assert xs.index(sorted(xs)[1]) == 1                      # the hero, part 1, stands in the middle …
+    assert [r["part_index"] for r in recs] == [0, 1, 2]       # … and the records are still in the parts' order
+    for r, p in zip(recs, parts):
+        assert r["original_size"] == p.info["original_size"]
+        assert abs(r["placed_size"][1] / r["placed_size"][0] - p.cut.height / p.cut.width) < 0.02   # its own shape
+    _, desc = cover.build(entries, key=key, requested="p2")
+    for i, part in enumerate(desc["parts"]):
+        assert part["product"] == f"Proizvod {i}" and part["page_url"] == f"https://p{i}.test/" and part["rights"]["label"] == f"prava {i}"
+        assert part["processing"]["original_size"] == [sizes[i][0], sizes[i][1]] and part["processing"]["part_index"] == i
+
+
+def test_a_record_that_does_not_match_its_part_is_refused():
+    with pytest.raises(ValueError, match="ne odgovara"):
+        cover.describe([{"product": "A"}, {"product": "B"}], [{"part_index": 1}, {"part_index": 0}], {"style": "p2", "style_label": "P2"})
 
 
 def test_real_transparency_becomes_white_not_black():
@@ -583,6 +639,26 @@ def test_new_cover_needs_a_new_confirmation_and_is_refused_after_publishing(web,
     db.exec("update articles set state = 'publishing' where id = %s", [aid])
     with pytest.raises(PermissionError):
         h.new_cover(aid, "auto")
+
+
+def test_a_failed_new_cover_leaves_the_old_one_active(web, monkeypatch):
+    """Astra's review of PR 39, point 1: switching the old cover off and recording the new one is one transaction."""
+    aid = _prepared(web, monkeypatch)
+    old = _composed(aid)
+    files = {p.name for p in storage.resolve(old["storage_path"]).parent.iterdir()}
+    real = h._save_cover
+
+    def broken(*a, **k):
+        real(*a, **k)                       # the new row is written inside the transaction …
+        raise RuntimeError("disk full")     # … and then something fails
+    monkeypatch.setattr(h, "_save_cover", broken)
+    with pytest.raises(RuntimeError):
+        h.new_cover(aid, "p3")
+    assert _composed(aid)["id"] == old["id"]                                  # the old cover is still the active one
+    assert db.val("""select count(*) from visual_assets where article_id = %s and format = 'web_featured' and active""", [aid]) == 1
+    assert db.val("select meta->>'cover_note' from articles where id = %s", [aid]) is None
+    assert not db.val("select count(*) from audit_logs where action = 'cover.new' and entity_id = %s", [aid])
+    assert {p.name for p in storage.resolve(old["storage_path"]).parent.iterdir()} == files   # no stray file
 
 
 def test_new_cover_respects_refused_sources_and_reports_no_photos(web, monkeypatch):

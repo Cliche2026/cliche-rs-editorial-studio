@@ -127,8 +127,8 @@ def _area(mask: Image.Image) -> int:
 
 
 COMP_SIDE = 320               # components are found on a small copy of the mask
-EXTRA_SHARE = 0.4            # a separate piece smaller than this share of the product is an accompanying graphic
-SPECK_SHARE = 0.004          # smaller still: JPEG noise
+SPECK_SHARE = 0.0015         # separate pixels below this share of the foreground (and SEPARATE_MIN_PX) are JPEG noise
+SEPARATE_MIN_PX = 60
 
 
 def _components(mask: Image.Image) -> tuple[Image.Image, list[tuple[int, int, tuple]]]:
@@ -155,11 +155,12 @@ def _components(mask: Image.Image) -> tuple[Image.Image, list[tuple[int, int, tu
 def try_cut(p: Part) -> None:
     """Cut the product from a plain background, or say why not.
 
-    The product is the largest piece of the foreground; a much smaller separate piece next to it (a badge, a sticker,
-    a drawn bubble) is an accompanying graphic and is left out, and recorded. Refused when the product's outline is
-    ambiguous (it moves when the tolerance changes: part of the packaging has the background's colour, e.g. a white
-    cap on a white background), when the product touches the frame (the photo itself cuts it) or when it is
-    implausibly small or large."""
+    Astra's review of PR 39, point 3: a separate piece beside the product (a badge, but just as well an applicator, a
+    part of the product, a watermark or an author's mark) can't be told apart reliably, so it is never removed: when
+    there is one, the photo stays whole (no cut; P3 shows it untouched, with the piece). Also refused when the
+    product's outline is ambiguous (it moves when the tolerance changes: part of the packaging has the background's
+    colour, e.g. a white cap on a white background), when the product touches the frame (the photo itself cuts it)
+    or when it is implausibly small or large."""
     if p.plain is None:
         p.cut_refused = "fotografija nema jednobojnu pozadinu"
         return
@@ -169,12 +170,14 @@ def try_cut(p: Part) -> None:
         p.cut_refused = "na fotografiji nije nađen proizvod"
         return
     labels, comps = _components(lo)
-    main = comps[0][1]
-    keep = [c for c in comps if c[1] >= main * EXTRA_SHARE]
-    extra = [c for c in comps if main * SPECK_SHARE <= c[1] < main * EXTRA_SHARE]
-    keep_ids = {c[0] for c in keep}
-    kept = labels.point(lambda v: 255 if v in keep_ids else 0).filter(ImageFilter.MaxFilter(3))
-    kept = kept.resize(p.img.size, Image.NEAREST)
+    kept = labels.point(lambda v: 255 if v == comps[0][0] else 0).filter(ImageFilter.MaxFilter(3))
+    kept = kept.resize(p.img.size, Image.NEAREST).filter(ImageFilter.MaxFilter(9))
+    # everything of the foreground away from the product, at full size (small letters of a watermark count too)
+    outside = _area(ImageChops.subtract(lo, kept))
+    if outside >= max(SEPARATE_MIN_PX, _area(lo) * SPECK_SHARE):
+        p.cut_refused = ("pored proizvoda je odvojen element (možda aplikator, deo proizvoda, vodeni žig ili oznaka "
+                         "autorstva); fotografija ostaje cela")
+        return
     lo = ImageChops.multiply(lo, kept)
     hi = ImageChops.multiply(hi, kept)
     a_lo = _area(lo)
@@ -197,7 +200,6 @@ def try_cut(p: Part) -> None:
     rgba.putalpha(alpha)
     p.cut_box = box
     p.cut = rgba.crop(box)
-    p.info["removed_graphics"] = len(extra)
 
 
 def prepare(data: bytes, label: str = "", *, cut: bool = True) -> Part:
@@ -316,22 +318,23 @@ def _reflection(base: Image.Image, im: Image.Image, x, ybase, strength) -> None:
     base.alpha_composite(r, (int(x), int(ybase)))
 
 
-def _arrange(parts: list[Part], seed: int) -> tuple[list[tuple[Part, float, bool]], str]:
-    """Per part: target height and whether it stands back; the arrangement differs from text to text. Nothing is ever
-    enlarged, so a hero is the product whose photo can stand tallest."""
+def _arrange(parts: list[Part], seed: int) -> tuple[list[tuple[int, Part, float, bool]], str]:
+    """Per part, left to right: its index in `parts`, the part, target height and whether it stands back; the
+    arrangement differs from text to text. Nothing is ever enlarged, so a hero is the product whose photo can stand
+    tallest. The index travels with the part so its record is never mixed up with another product's (Astra, PR 39)."""
     n = len(parts)
     target = {1: 0.84, 2: 0.8, 3: 0.78, 4: 0.7, 5: 0.64}[n] * H
     kinds = ["linija", "stepenasto", "heroj"] if n >= 3 else (["linija", "stepenasto"] if n == 2 else ["heroj"])
     kind = kinds[seed % len(kinds)]
-    out = []
     if kind == "heroj" and n >= 3:
         hero = max(range(n), key=lambda i: parts[i].cut.height)
-        rest = [parts[i] for i in range(n) if i != hero]
-        order = rest[: (n - 1) // 2] + [parts[hero]] + rest[(n - 1) // 2:]
-        return [(p, target * (1.0 if p is parts[hero] else 0.88), False) for p in order], kind
+        rest = [i for i in range(n) if i != hero]
+        order = rest[: (n - 1) // 2] + [hero] + rest[(n - 1) // 2:]
+        return [(i, parts[i], target * (1.0 if i == hero else 0.88), False) for i in order], kind
+    out = []
     for i, p in enumerate(parts):
         back = kind == "stepenasto" and i % 2 == 0 and n > 1
-        out.append((p, target * (0.88 if back else 1.0), back))
+        out.append((i, p, target * (0.88 if back else 1.0), back))
     return out, kind
 
 
@@ -357,16 +360,16 @@ def _studio(parts: list[Part], style: str, theme: str, seed: int) -> tuple[Image
     plan, kind = _arrange(parts, seed)
     # sizes: never above the photo's own size (cut taken from an image already made smaller only if it was huge)
     sized = []
-    for p, th, back in plan:
+    for idx, p, th, back in plan:
         cw, ch = p.cut.size
         s = min(1.0, th / ch) * p.scale0          # relative to the ORIGINAL photo, for the record
         s_local = min(1.0, th / ch)
-        sized.append([p, s_local, back, s])
+        sized.append([p, s_local, back, s, idx])
     gap = 46
     avail = W - 2 * 90
 
     def widths():
-        return [p.cut.width * sl for p, sl, _, _ in sized]
+        return [p.cut.width * sl for p, sl, _, _, _ in sized]
     total = sum(widths()) + gap * (len(sized) - 1)
     if total > avail:                               # too wide: everything a little smaller, same proportions
         f = (avail - gap * (len(sized) - 1)) / sum(widths())
@@ -380,23 +383,24 @@ def _studio(parts: list[Part], style: str, theme: str, seed: int) -> tuple[Image
         x = (W - total) / 2
     front_base, back_base = H * 0.88, H * 0.88 - 44
     layers, records = [], []
-    for p, sl, back, s_orig in sized:
+    for p, sl, back, s_orig, idx in sized:
         im = p.cut.resize((max(1, round(p.cut.width * sl)), max(1, round(p.cut.height * sl))), Image.LANCZOS) if sl < 1 else p.cut
         yb = back_base if back else front_base
         if yb - im.height < 8:                     # never cut by the top edge
             yb = im.height + 8
         layers.append((back, im, x, yb))
-        records.append({"original_size": p.info["original_size"], "placed_size": [im.width, im.height],
+        records.append({"part_index": idx, "original_size": p.info["original_size"], "placed_size": [im.width, im.height],
                         "position": [int(x), int(yb - im.height)], "scale": round(s_orig, 3), "enlarged": False,
                         "background_removed": True, "edge": "spoljna ivica omekšana 2 px (bez oreola stare pozadine)",
                         "margin_trimmed": False, "cropped": False, "shadow": True, "reflection": True,
-                        "removed_graphics": p.info.get("removed_graphics", 0), "retouched": False, "product_changed": False,
+                        "retouched": False, "product_changed": False,
                         "background": f"jednobojna pozadina fotografije uklonjena; proizvod na sceni {STYLE_LABEL[style]}"})
         x += im.width + gap
     for back, im, x0, yb in sorted(layers, key=lambda t: not t[0]):   # back row first
         _shadow(base, x0, im.width, yb, sh_c, sh_a)
         _reflection(base, im, x0, yb, refl)
         base.alpha_composite(im, (int(x0), int(yb - im.height)))
+    records.sort(key=lambda r: r["part_index"])   # back in the order of `parts`: record i belongs to part i
     return base.convert("RGB"), records, {"arrangement": kind, "palette": palette}
 
 
@@ -446,9 +450,9 @@ def _mosaic(parts: list[Part], theme: str, seed: int) -> tuple[Image.Image, list
     base = Image.new("RGB", (W, H), (250, 248, 244))
     records = []
     for i, (p, (x, y, cw, ch)) in enumerate(zip(parts, _cells(len(parts), [_weight(q) for q in parts]))):
-        rec = {"original_size": p.info["original_size"], "position": [x, y], "enlarged": False, "background_removed": False,
+        rec = {"part_index": i, "original_size": p.info["original_size"], "position": [x, y], "enlarged": False, "background_removed": False,
                "margin_trimmed": False, "cropped": False, "shadow": False, "reflection": False,
-               "removed_graphics": 0, "retouched": False, "product_changed": False}
+               "retouched": False, "product_changed": False}
         if p.cut is not None:
             tone = tones[(i + seed) % len(tones)]
             panel = _gradient(_mix(tone, (255, 255, 255), 0.3), tone, int(ch * 0.78), _mix(tone, (0, 0, 0), 0.04),
@@ -461,7 +465,7 @@ def _mosaic(parts: list[Part], theme: str, seed: int) -> tuple[Image.Image, list
             panel.alpha_composite(im, (px, yb - im.height))
             base.paste(panel.convert("RGB"), (x, y))
             rec.update({"placed_size": [im.width, im.height], "scale": round(s * p.scale0, 3), "background_removed": True,
-                        "shadow": True, "removed_graphics": p.info.get("removed_graphics", 0),
+                        "shadow": True,
                         "edge": "spoljna ivica omekšana 2 px (bez oreola stare pozadine)",
                         "background": "jednobojna pozadina fotografije uklonjena; proizvod na tonskom panelu"})
             records.append(rec)
@@ -503,7 +507,7 @@ def _foto(p: Part) -> tuple[Image.Image, list[dict], dict]:
     big = im.resize((max(W, round(im.width * cs)), max(H, round(im.height * cs))), Image.LANCZOS)
     ox, oy = (big.width - W) // 2, (big.height - H) // 2
     out = big.crop((ox, oy, ox + W, oy + H))
-    rec = {"original_size": list(orig), "placed_size": [W, H], "position": [0, 0], "scale": round(cs * s, 3), "enlarged": False,
+    rec = {"part_index": 0, "original_size": list(orig), "placed_size": [W, H], "position": [0, 0], "scale": round(cs * s, 3), "enlarged": False,
            "background_removed": False, "margin_trimmed": False, "cropped": (big.width, big.height) != (W, H),
            "shadow": False, "reflection": False, "retouched": False, "product_changed": False,
            "background": "originalna fotografija; samo skraćena na 16:9" if (big.width, big.height) != (W, H) else "originalna fotografija"}
@@ -539,9 +543,6 @@ def processing_summary(recs: list[dict]) -> str:
     done = ["smanjene (nijedna uvećana)"]
     if any(r.get("background_removed") for r in recs):
         done.append("jednobojna pozadina uklonjena kod " + str(sum(1 for r in recs if r.get("background_removed"))))
-    if any(r.get("removed_graphics") for r in recs):
-        done.append("uklonjeni prateći grafički elementi pored proizvoda (npr. bedž) kod "
-                    + str(sum(1 for r in recs if r.get("removed_graphics"))))
     if any(r.get("shadow") for r in recs):
         done.append("dodata diskretna senka" + (" i odraz" if any(r.get("reflection") for r in recs) else ""))
     if any(r.get("margin_trimmed") for r in recs):

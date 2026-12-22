@@ -1273,17 +1273,19 @@ def _cover_theme(article_id: str, v: dict, cat_names: str) -> dict:
     return {"text": f"{v.get('headline') or ''} {names}", "category": cat_names, "key": str(article_id)}
 
 
-def _save_cover(article_id: str, img: bytes, composition: dict, alt: str, *, run_id: str | None = None) -> dict:
+def _save_cover(article_id: str, img: bytes, composition: dict, alt: str, *, run_id: str | None = None,
+                conn=None, stored: tuple[str, str] | None = None) -> dict:
     """The clean portal cover (owner 2026-12-22): the photo itself, 1600 × 900, no title, category or text. Drawn here
-    with Pillow and never sent to Canva (third-party photos whose permission she has not confirmed)."""
-    tpl = db.one("select * from design_templates where key = 'web_featured'")
+    with Pillow and never sent to Canva (third-party photos whose permission she has not confirmed). With conn: inside
+    the caller's transaction (the old cover is switched off in the same one)."""
+    tpl = db.one("select * from design_templates where key = 'web_featured'", conn=conn)
     composition = {**composition, "rendered_by": "interni crtač Studija (Canvi nije poslato)"}
-    path, h = storage.save(f"assets/{article_id}/cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", img)
+    path, h = stored or storage.save(f"assets/{article_id}/cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", img)
     return db.one("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, mime, origin, license,
                      credit, alt_text, content_hash, is_primary, run_id, third_party, composition)
                      values (%s,%s,'web_featured',%s,%s,%s,'image/jpeg','source_image',%s,%s,%s,%s,true,%s,true,%s) returning *""",
                   [article_id, tpl["id"] if tpl else None, cover_art.W, cover_art.H, path, cover.license_text(composition),
-                   cover.credit(composition), alt, h, run_id, _j(composition)])
+                   cover.credit(composition), alt, h, run_id, _j(composition)], conn=conn)
 
 
 def new_cover(article_id: str, style: str = "auto", *, user_id: str | None = None) -> dict:
@@ -1331,14 +1333,24 @@ def new_cover(article_id: str, style: str = "auto", *, user_id: str | None = Non
         raise LookupError("Tekst nema sačuvane fotografije proizvoda od kojih bi se napravila naslovna; dodaj fotografiju.")
     theme = _cover_theme(article_id, v, names)
     img, desc = cover.build(entries, theme=theme["text"], category=theme["category"], key=theme["key"], requested=style)
-    db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active and format = 'web_featured'",
-            [article_id])
-    asset = _save_cover(article_id, img, desc, v.get("headline") or "", run_id=None)
+    note = " ".join(notes + [f"Naslovna: {desc['style_label']} ({desc['style_why']}).", desc["rights_note"]])
+    # Astra's review of PR 39, point 1: the old cover is switched off in the SAME transaction that records the new one;
+    # if anything fails, nothing changes (the old cover stays active) and the new file is removed again
+    stored = storage.save(f"assets/{article_id}/cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", img)
+    try:
+        with db.tx() as c:
+            c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
+                         and format = 'web_featured'""", [article_id])
+            asset = _save_cover(article_id, img, desc, v.get("headline") or "", run_id=None, conn=c, stored=stored)
+            c.execute("update articles set meta = meta || %s where id = %s", [_j({"cover_note": note}), article_id])
+            db.audit("user", user_id, "cover.new", "article", article_id,
+                     {"style": style, "made": desc["style"], "asset_id": str(asset["id"])}, conn=c)
+    except Exception:
+        if f := storage.resolve(stored[0]):
+            f.unlink()
+        raise
     if old := storage.resolve(f"assets/{article_id}/photo.png"):   # social cards never take a brand's photo (PR 10)
         old.unlink()
-    note = " ".join(notes + [f"Naslovna: {desc['style_label']} ({desc['style_why']}).", desc["rights_note"]])
-    db.exec("update articles set meta = meta || %s where id = %s", [_j({"cover_note": note}), article_id])
-    db.audit("user", user_id, "cover.new", "article", article_id, {"style": style, "made": desc["style"], "asset_id": str(asset["id"])})
     return {"asset_id": str(asset["id"]), "style": desc["style"], "style_label": desc["style_label"], "why": desc["style_why"],
             "parts": len(desc["parts"]), "note": note}
 

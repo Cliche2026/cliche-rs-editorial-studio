@@ -14,7 +14,6 @@ function done(pr: any): string {
   if (!pr) return "";
   const x = [`${pr.original_size?.join("×")} → ${pr.placed_size?.join("×")} px`];
   if (pr.background_removed) x.push("izdvojen iz pozadine");
-  if (pr.removed_graphics) x.push("uklonjen prateći element (npr. bedž)");
   if (pr.shadow) x.push(pr.reflection ? "senka i odraz" : "senka");
   if (pr.margin_trimmed) x.push("skraćen prazan rub");
   if (pr.cropped) x.push("ambijent skraćen");

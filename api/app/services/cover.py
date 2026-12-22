@@ -6,7 +6,7 @@ of up to 5 of its own product photos (P1 warm studio, P2 thematic, P3 mosaic), o
 
 * a real product is never generated, enlarged, retouched, recoloured or reshaped; its logo, name and label stay;
 * every part keeps where it came from, its rights and exactly what was done to it (cut from a plain background,
-  shadow, reflection, an accompanying badge left out, an empty margin trimmed, an ambience cropped to fill);
+  shadow, reflection, an empty margin trimmed, an ambience cropped to fill);
 * rights are never cleared here: the brand library's record of a SOURCE is only information, and the owner confirms
   the real permission for this photo, the portal and this processing at approval (services/publishing.approve_article);
 * no AI, no new service: Pillow only; an unconfirmed composition is never sent to Canva (agents/handlers._render_asset).
@@ -98,6 +98,8 @@ def variants(entries: list[tuple[bytes, dict]], *, theme: str = "", category: st
 
 def describe(parts: list[dict], processing: list[dict], info: dict, *, trial: bool = False) -> dict:
     """The record kept with the cover (visual_assets.composition): every part with its source, rights and processing."""
+    if len(parts) != len(processing) or any(pr.get("part_index", i) != i for i, pr in enumerate(processing)):
+        raise ValueError("zapis obrade ne odgovara delovima naslovne")   # never a product with another one's record
     full = [{**p, "processing": pr} for p, pr in zip(parts, processing)]
     unconfirmed = [p["product"] for p in full]   # never cleared by the library (owner's review of PR 37, point 1)
     n = len(full)
