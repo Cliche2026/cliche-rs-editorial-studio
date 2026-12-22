@@ -296,6 +296,8 @@ function ReadyCover({ id, onDone }: { id: string; onDone: () => void }) {
       placeholder="Šta je urađeno sa fotografijama (npr. pozadina uklonjena, bedž odsečen, dodata senka)" />
     <button className="btn btn-ghost btn-sm" disabled={a.busy || !file} onClick={() => a.run(async () => {
       const parts = rows.split("\n").map(l => l.split("|").map(x => x.trim())).filter(x => x.join("")).map(([brand, product, page_url]) => ({ brand, product, page_url }));
+      const bad = parts.findIndex(p => !p.brand || !p.product || !p.page_url);
+      if (bad >= 0) throw new Error(`Red ${bad + 1}: upiši brend, naziv proizvoda i adresu stranice (Brend | Naziv | https://…).`);
       const fd = new FormData(); fd.append("file", file!); fd.append("parts", JSON.stringify(parts)); fd.append("processing", processing);
       await api(`/api/articles/${id}/ready-cover`, { method: "POST", form: fd }); setOpen(false); onDone(); })}>Postavi</button>
     <p className="text-[11px] text-[var(--color-muted)]">Besplatno. Menja samo naslovnu; ne ide na društvene mreže ni u Canvu. Izvori se beleže po proizvodu, a dozvole ostaju nepotvrđene dok ih ne potvrdiš pri odobravanju.</p>

@@ -19,7 +19,7 @@ PARTS = [{"brand": "La Roche-Posay", "product": "Hyalu B5 serum", "page_url": "h
 NOTE = "pozadina uklonjena, bedž odsečen, dodata senka"
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(autouse=True)
 def _keep_daily_limits():
     """Nina's runs made here must not use up today's limit of the tests that follow (as in test_newsroom)."""
     start = db.val("select now()")
@@ -51,7 +51,8 @@ def test_ready_cover_replaces_only_the_cover_with_sources_per_product(web, monke
     assert "tajna123" not in json.dumps(c) and "tajna123" not in new["license"]              # secrets masked
     assert "Vichy" in new["credit"] and "vichy.rs" in new["license"]
     assert _snapshot(aid) == before                          # text, photos in the text, social posts, AI runs, costs: same
-    assert storage.resolve(f"assets/{aid}/photo.png") is None   # a brand's photo never reaches the social cards
+    # Astra's review of PR 40, point 2: Cliché's own photo for the social cards stays, the brand cover never goes there
+    assert storage.read(f"assets/{aid}/photo.png") == _jpg(10, 10)
     assert "nije odobrena" in db.val("select meta->>'cover_note' from articles where id = %s", [aid])
     assert db.val("select count(*) from audit_logs where action = 'cover.ready' and entity_id = %s", [aid]) == 1
 
@@ -75,6 +76,9 @@ def test_ready_cover_needs_her_confirmation_and_is_refused_after_publishing(web,
     (_jpg(), [], NOTE, "proizvoda"),
     (_jpg(), [{"brand": "Vichy", "product": "Minéral 89", "page_url": "vichy.rs"}], NOTE, "adresa"),
     (_jpg(), [{"brand": "Vichy", "product": "", "page_url": "https://www.vichy.rs/x"}], NOTE, "naziv"),
+    (_jpg(), [{"brand": "", "product": "Minéral 89", "page_url": "https://www.vichy.rs/x"}], NOTE, "brend"),   # PR 40, point 1
+    (_jpg(), [{"product": "Minéral 89", "page_url": "https://www.vichy.rs/x"}], NOTE, "brend"),
+    (_jpg(), [{"brand": "  ", "product": "Minéral 89", "page_url": "https://www.vichy.rs/x"}], NOTE, "brend"),
 ])
 def test_ready_cover_refuses_bad_input_and_changes_nothing(web, monkeypatch, data, parts, note, msg):
     aid = _prepared(web, monkeypatch)
@@ -128,3 +132,37 @@ def test_ready_cover_endpoint(web, monkeypatch):
     assert r.status_code == 200 and r.json()["parts"] == 3
     assert c.post(f"/api/articles/{aid}/ready-cover", files=files, data={**form, "parts": "x"}, headers=hdr).status_code == 400
     assert c.post(f"/api/articles/{aid}/ready-cover", files=files, data=form).status_code == 401
+
+
+@pytest.mark.parametrize("brand", ["Vichi", "L'Oréal", "Nepoznat"])
+@pytest.mark.parametrize("state,extra", [("odbijeno", {}), ("potvrdjeno", {"edit_restrictions": "bez izmena"})])
+def test_a_differently_typed_brand_never_skips_a_recorded_limit(web, monkeypatch, brand, state, extra):
+    """Astra's review of PR 40, point 1: rights are looked up by brand, so a wrong brand name must not skip the limit."""
+    aid = _prepared(web, monkeypatch)
+    old = _composed(aid)
+    _source("vichy.rs", "Vichy", "", state, {**CONFIRMED, **extra} if extra else None)
+    try:
+        rows = [{**PARTS[1], "brand": brand}]
+        with pytest.raises(PermissionError, match="ograničenje"):
+            h.ready_cover(aid, _jpg(), rows, NOTE)
+        assert _composed(aid)["id"] == old["id"]
+        h.ready_cover(aid, _jpg(), [PARTS[0], PARTS[2]], NOTE)   # other brands' pages are not affected
+    finally:
+        db.exec("delete from brand_sources where host = 'vichy.rs'")
+
+
+def test_a_limit_on_another_path_of_the_host_does_not_refuse_this_page(web, monkeypatch):
+    aid = _prepared(web, monkeypatch)
+    _source("vichy.rs", "Vichy", "/Kosa/", "odbijeno")
+    try:
+        assert h.ready_cover(aid, _jpg(), [{**PARTS[1], "brand": "Vichi"}], NOTE)["parts"] == 1
+    finally:
+        db.exec("delete from brand_sources where host = 'vichy.rs'")
+
+
+def test_new_cover_keeps_the_own_photo_for_social_cards(web, monkeypatch):
+    """Astra's review of PR 40, point 2, for „Napravi novu naslovnu“ too."""
+    aid = _prepared(web, monkeypatch)
+    storage.save(f"assets/{aid}/photo.png", _jpg(10, 10))
+    h.new_cover(aid, "p3")
+    assert storage.read(f"assets/{aid}/photo.png") == _jpg(10, 10)

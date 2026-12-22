@@ -1343,8 +1343,9 @@ def new_cover(article_id: str, style: str = "auto", *, user_id: str | None = Non
 def _replace_cover(article_id: str, img: bytes, desc: dict, alt: str, note: str, *, user_id: str | None, action: str,
                    details: dict) -> dict:
     """Astra's review of PR 39, point 1: the old cover is switched off in the SAME transaction that records the new one;
-    if anything fails, nothing changes (the old cover stays active) and the new file is removed again. A brand's photo
-    never reaches the social cards (PR 10): Cliché's own photo kept for them is removed."""
+    if anything fails, nothing changes (the old cover stays active) and the new file is removed again. Astra's review of
+    PR 40, point 2: Cliché's own photo kept for the social cards (photo.png: only an own AI, uploaded or stock photo is
+    ever saved there) stays; the new cover is never written there, so a brand's photo still never reaches the social cards."""
     stored = storage.save(f"assets/{article_id}/cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", img)
     try:
         with db.tx() as c:
@@ -1357,12 +1358,27 @@ def _replace_cover(article_id: str, img: bytes, desc: dict, alt: str, note: str,
         if f := storage.resolve(stored[0]):
             f.unlink()
         raise
-    if old := storage.resolve(f"assets/{article_id}/photo.png"):
-        old.unlink()
     return asset
 
 
 READY_MAX_PARTS = 8
+
+
+def _limited_sources_on(host: str, page: str) -> list[str]:
+    """Brands whose library source for this page (host and path) is refused, expired or has edit limits."""
+    from urllib.parse import urlsplit
+    from ..services import brand_library
+    path = urlsplit(page).path or "/"
+    rows = db.all("""select s.path_prefix, s.rights_status, s.rights, b.name from brand_sources s join brands b on b.id = s.brand_id
+                     where s.host = %s""", [host]) if host else []
+    out = []
+    for r in rows:
+        if r["path_prefix"] and not path.startswith(r["path_prefix"]):
+            continue
+        st = brand_library.rights_state(r["rights_status"], r["rights"] or {})
+        if not cover.eligible({"source_state": st, "source_label": st, "edit_restrictions": str((r["rights"] or {}).get("edit_restrictions") or "").strip()})[0]:
+            out.append(r["name"])
+    return sorted(set(out))
 
 
 def ready_cover(article_id: str, data: bytes, parts: list[dict], processing: str, *, user_id: str | None = None) -> dict:
@@ -1403,13 +1419,18 @@ def ready_cover(article_id: str, data: bytes, parts: list[dict], processing: str
     full = []
     for i, p in enumerate(parts):
         product, page, brand = (p.get("product") or "").strip(), (p.get("page_url") or "").strip(), (p.get("brand") or "").strip()
-        if not product or not page.startswith("https://"):
-            raise ValueError(f"red {i + 1}: treba naziv proizvoda i adresa stranice (https://…)")
+        if not brand or not product or not page.startswith("https://"):
+            raise ValueError(f"red {i + 1}: treba brend, naziv proizvoda i adresa stranice (https://…)")
         rights = cover.source_rights(page, brand)
         ok, why = cover.eligible(rights)
         if not ok:
             raise PermissionError(f"{product}: {why} — ta fotografija ne sme na naslovnu")
         host = brand_library_host(page)
+        if rights["source_id"] is None and (limited := _limited_sources_on(host, page)):
+            # Astra's review of PR 40, point 1: a brand name typed differently must never skip a recorded limit of the
+            # page's source; until the name matches the library, a limited source of any brand on that page refuses it
+            raise PermissionError(f"{product}: brend „{brand}” se ne poklapa sa bibliotekom, a izvor ove stranice "
+                                  f"({', '.join(limited)}) ima evidentirano ograničenje — upiši brend kao u biblioteci")
         full.append({"product": product, "image_url": "", "page_url": photo_checks.safe_url(page) or "", "host": host,
                      "publisher": brand, "credit": brand or host, "rights": rights,
                      "processing": {"part_index": i, "manual": True, "note": processing[:500]}})
