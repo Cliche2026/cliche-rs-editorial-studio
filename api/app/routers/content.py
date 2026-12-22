@@ -1,7 +1,8 @@
 """Editorial content: overview, topics, plans, calendar, articles, approvals, social posts, publishing jobs, visuals."""
+import json
 from datetime import date, datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
@@ -380,6 +381,29 @@ def new_cover(aid: str, body: NewCoverBody, user: dict = Depends(require("edit_c
         raise HTTPException(400, str(e))
     except LookupError as e:
         raise HTTPException(404 if str(e) == "article_not_found" else 409, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+
+
+@router.post("/articles/{aid}/ready-cover")
+async def ready_cover(aid: str, file: UploadFile = File(...), parts: str = Form(...), processing: str = Form(...),
+                      user: dict = Depends(require("edit_content"))):
+    """„Postavi gotovu naslovnu“ (owner 2026-12-22): a finished clean cover she chose, with every product's source page;
+    free, never on the social cards, never to Canva, rights stay unconfirmed until she confirms them at approval."""
+    data = await file.read()
+    if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
+        raise HTTPException(400, "bad_image")
+    try:
+        rows = json.loads(parts)
+        assert isinstance(rows, list) and all(isinstance(r, dict) for r in rows)
+    except Exception:
+        raise HTTPException(400, "parts: lista proizvoda nije ispravna")
+    try:
+        return {"ok": True, **h.ready_cover(aid, data, rows, processing, user_id=user["id"])}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except LookupError as e:
+        raise HTTPException(404, str(e))
     except PermissionError as e:
         raise HTTPException(409, str(e))
 

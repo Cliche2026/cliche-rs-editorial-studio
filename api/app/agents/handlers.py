@@ -1334,25 +1334,120 @@ def new_cover(article_id: str, style: str = "auto", *, user_id: str | None = Non
     theme = _cover_theme(article_id, v, names)
     img, desc = cover.build(entries, theme=theme["text"], category=theme["category"], key=theme["key"], requested=style)
     note = " ".join(notes + [f"Naslovna: {desc['style_label']} ({desc['style_why']}).", desc["rights_note"]])
-    # Astra's review of PR 39, point 1: the old cover is switched off in the SAME transaction that records the new one;
-    # if anything fails, nothing changes (the old cover stays active) and the new file is removed again
+    asset = _replace_cover(article_id, img, desc, v.get("headline") or "", note, user_id=user_id, action="cover.new",
+                           details={"style": style, "made": desc["style"]})
+    return {"asset_id": str(asset["id"]), "style": desc["style"], "style_label": desc["style_label"], "why": desc["style_why"],
+            "parts": len(desc["parts"]), "note": note}
+
+
+def _replace_cover(article_id: str, img: bytes, desc: dict, alt: str, note: str, *, user_id: str | None, action: str,
+                   details: dict) -> dict:
+    """Astra's review of PR 39, point 1: the old cover is switched off in the SAME transaction that records the new one;
+    if anything fails, nothing changes (the old cover stays active) and the new file is removed again. Astra's review of
+    PR 40, point 2: Cliché's own photo kept for the social cards (photo.png: only an own AI, uploaded or stock photo is
+    ever saved there) stays; the new cover is never written there, so a brand's photo still never reaches the social cards."""
     stored = storage.save(f"assets/{article_id}/cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", img)
     try:
         with db.tx() as c:
             c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
                          and format = 'web_featured'""", [article_id])
-            asset = _save_cover(article_id, img, desc, v.get("headline") or "", run_id=None, conn=c, stored=stored)
+            asset = _save_cover(article_id, img, desc, alt, run_id=None, conn=c, stored=stored)
             c.execute("update articles set meta = meta || %s where id = %s", [_j({"cover_note": note}), article_id])
-            db.audit("user", user_id, "cover.new", "article", article_id,
-                     {"style": style, "made": desc["style"], "asset_id": str(asset["id"])}, conn=c)
+            db.audit("user", user_id, action, "article", article_id, {**details, "asset_id": str(asset["id"])}, conn=c)
     except Exception:
         if f := storage.resolve(stored[0]):
             f.unlink()
         raise
-    if old := storage.resolve(f"assets/{article_id}/photo.png"):   # social cards never take a brand's photo (PR 10)
-        old.unlink()
-    return {"asset_id": str(asset["id"]), "style": desc["style"], "style_label": desc["style_label"], "why": desc["style_why"],
-            "parts": len(desc["parts"]), "note": note}
+    return asset
+
+
+READY_MAX_PARTS = 8
+
+
+def _limited_sources_on(host: str, page: str) -> list[str]:
+    """Brands whose library source for this page (host and path) is refused, expired or has edit limits."""
+    from urllib.parse import urlsplit
+    from ..services import brand_library
+    path = urlsplit(page).path or "/"
+    rows = db.all("""select s.path_prefix, s.rights_status, s.rights, b.name from brand_sources s join brands b on b.id = s.brand_id
+                     where s.host = %s""", [host]) if host else []
+    out = []
+    for r in rows:
+        if r["path_prefix"] and not path.startswith(r["path_prefix"]):
+            continue
+        st = brand_library.rights_state(r["rights_status"], r["rights"] or {})
+        if not cover.eligible({"source_state": st, "source_label": st, "edit_restrictions": str((r["rights"] or {}).get("edit_restrictions") or "").strip()})[0]:
+            out.append(r["name"])
+    return sorted(set(out))
+
+
+def ready_cover(article_id: str, data: bytes, parts: list[dict], processing: str, *, user_id: str | None = None) -> dict:
+    """„Postavi gotovu naslovnu“ (owner 2026-12-22): a finished clean cover she chose (e.g. a P2 made outside the
+    production run) becomes the portal cover — the photo itself, no title, category or text; never on the social cards,
+    never sent to Canva. She names every product shown with the page its photo came from and says what was done to
+    the photos; each part gets the source information of its brand's library entry, a refused or expired source or one
+    with recorded edit limits is refused, and the rights stay NOT confirmed until she confirms them at approval.
+    Free: no agent, no AI, nothing downloaded; the text and its photos stay."""
+    from io import BytesIO
+    from PIL import Image
+    a = db.one("select * from articles where id = %s", [article_id])
+    if not a:
+        raise LookupError("article_not_found")
+    if a["state"] in ("publishing", "published"):
+        raise PermissionError("Objavljen tekst se ne menja.")
+    processing = (processing or "").strip()
+    if not processing:
+        raise ValueError("Napiši šta je urađeno sa fotografijama (npr. pozadina uklonjena, bedž odsečen, dodata senka).")
+    if not 1 <= len(parts) <= READY_MAX_PARTS:
+        raise ValueError(f"Navedi 1–{READY_MAX_PARTS} proizvoda sa adresom stranice sa koje je fotografija.")
+    try:
+        im = Image.open(BytesIO(data))
+        w, h = im.size   # header only, before decoding
+        if w * h > 40_000_000:
+            raise ValueError(f"slika je prevelika ({w}x{h})")
+        im = images.flatten(im)
+    except ValueError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"nije ispravna slika: {str(e)[:80]}") from e
+    if w < cover_art.W or h < cover_art.H or abs(w / h - 16 / 9) > 0.01:
+        raise ValueError(f"naslovna mora biti 16:9 i najmanje {cover_art.W}×{cover_art.H} (ova je {w}×{h}); ne uvećava se")
+    if (w, h) != (cover_art.W, cover_art.H):
+        im = im.resize((cover_art.W, cover_art.H), Image.LANCZOS)
+    buf = BytesIO()
+    im.save(buf, "JPEG", quality=92, optimize=True, progressive=True)
+    full = []
+    for i, p in enumerate(parts):
+        product, page, brand = (p.get("product") or "").strip(), (p.get("page_url") or "").strip(), (p.get("brand") or "").strip()
+        if not brand or not product or not page.startswith("https://"):
+            raise ValueError(f"red {i + 1}: treba brend, naziv proizvoda i adresa stranice (https://…)")
+        rights = cover.source_rights(page, brand)
+        ok, why = cover.eligible(rights)
+        if not ok:
+            raise PermissionError(f"{product}: {why} — ta fotografija ne sme na naslovnu")
+        host = brand_library_host(page)
+        if rights["source_id"] is None and (limited := _limited_sources_on(host, page)):
+            # Astra's review of PR 40, point 1: a brand name typed differently must never skip a recorded limit of the
+            # page's source; until the name matches the library, a limited source of any brand on that page refuses it
+            raise PermissionError(f"{product}: brend „{brand}” se ne poklapa sa bibliotekom, a izvor ove stranice "
+                                  f"({', '.join(limited)}) ima evidentirano ograničenje — upiši brend kao u biblioteci")
+        full.append({"product": product, "image_url": "", "page_url": photo_checks.safe_url(page) or "", "host": host,
+                     "publisher": brand, "credit": brand or host, "rights": rights,
+                     "processing": {"part_index": i, "manual": True, "note": processing[:500]}})
+    n = len(full)
+    desc = {"kind": "gotova", "trial": False, "style": "gotova", "style_label": "gotova naslovna (postavila vlasnica)",
+            "style_why": "izbor vlasnice", "arrangement": "", "palette": "", "layout": f"gotova naslovna, {n} proizvoda",
+            "size": [cover_art.W, cover_art.H], "clean": True, "parts": full, "rights_ok": False,
+            "unconfirmed": [x["product"] for x in full], "processing_note": "Obrada (po navodu vlasnice): " + processing[:500],
+            "card_note": "Naslovna za portal je čist vizual 1600 × 900, bez naslova, kategorije i teksta preko fotografije.",
+            "rights_note": (f"Dozvola nije potvrđena ni za {'jednu fotografiju' if n == 1 else f'jedan od {n} delova'} (za "
+                            "konkretnu fotografiju, portal i ovu obradu). Naslovna nije odobrena za objavljivanje dok ne "
+                            "proveriš stvarne dozvole i to ne potvrdiš pri odobravanju.")}
+    note = f"Naslovna: gotova naslovna koju je postavila vlasnica ({n} proizvoda). " + desc["rights_note"]
+    v = db.one("select headline from article_versions where id = %s", [a["current_version_id"]]) or {}
+    asset = _replace_cover(article_id, buf.getvalue(), desc, v.get("headline") or "", note, user_id=user_id,
+                           action="cover.ready", details={"parts": [x["product"] for x in full]})
+    return {"asset_id": str(asset["id"]), "parts": n, "note": note}
 
 
 def brand_library_host(url: str) -> str:

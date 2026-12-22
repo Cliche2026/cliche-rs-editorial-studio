@@ -175,6 +175,7 @@ export function ApprovalDetail() {
               <button className="btn btn-ghost justify-center" onClick={() => setEditing(true)}>{t("edit")} tekst</button>
               {inReview && <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/regenerate-visuals`)}>Nove vizuale</button>}
               {art.kind === "article" && <NewCover id={id!} onDone={refresh} />}
+              {art.kind === "article" && <ReadyCover id={id!} onDone={refresh} />}
               <UploadImage id={id!} onDone={refresh} />
             </div></Card>}
           {can(u, "edit_content") && art.kind === "article" && <Card title="Nina · test fotografija">
@@ -279,6 +280,30 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
 
 /** Owner 2026-12-22: „Napravi novu naslovnu“ — only the cover, from the photos already kept with the text. Free: no
  *  agent, no AI, nothing downloaded; the text, its photos and the social posts stay as they are. */
+function ReadyCover({ id, onDone }: { id: string; onDone: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [rows, setRows] = useState("");
+  const [processing, setProcessing] = useState("");
+  const a = useAsync();
+  if (!open) return <button className="btn btn-ghost btn-sm" onClick={() => setOpen(true)}>Postavi gotovu naslovnu</button>;
+  return <div className="rounded-lg border border-[var(--color-line)] p-2 grid gap-1.5 text-xs">
+    <b>Gotova naslovna (čist vizual 16:9, najmanje 1600 × 900, bez teksta)</b>
+    <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
+    <textarea className="input text-xs" rows={4} value={rows} onChange={e => setRows(e.target.value)}
+      placeholder={"Jedan proizvod po redu: Brend | Naziv proizvoda | https://stranica-sa-koje-je-fotografija"} />
+    <input className="input text-xs" value={processing} onChange={e => setProcessing(e.target.value)}
+      placeholder="Šta je urađeno sa fotografijama (npr. pozadina uklonjena, bedž odsečen, dodata senka)" />
+    <button className="btn btn-ghost btn-sm" disabled={a.busy || !file} onClick={() => a.run(async () => {
+      const parts = rows.split("\n").map(l => l.split("|").map(x => x.trim())).filter(x => x.join("")).map(([brand, product, page_url]) => ({ brand, product, page_url }));
+      const bad = parts.findIndex(p => !p.brand || !p.product || !p.page_url);
+      if (bad >= 0) throw new Error(`Red ${bad + 1}: upiši brend, naziv proizvoda i adresu stranice (Brend | Naziv | https://…).`);
+      const fd = new FormData(); fd.append("file", file!); fd.append("parts", JSON.stringify(parts)); fd.append("processing", processing);
+      await api(`/api/articles/${id}/ready-cover`, { method: "POST", form: fd }); setOpen(false); onDone(); })}>Postavi</button>
+    <p className="text-[11px] text-[var(--color-muted)]">Besplatno. Menja samo naslovnu; ne ide na društvene mreže ni u Canvu. Izvori se beleže po proizvodu, a dozvole ostaju nepotvrđene dok ih ne potvrdiš pri odobravanju.</p>
+    <ErrorBox error={a.error} /></div>;
+}
+
 function NewCover({ id, onDone }: { id: string; onDone: () => void }) {
   const [style, setStyle] = useState("auto");
   const [msg, setMsg] = useState("");
