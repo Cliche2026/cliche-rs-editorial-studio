@@ -9,7 +9,7 @@ from .. import db
 from ..adapters import canva as canva_ad
 from ..adapters import notify
 from ..adapters.base import is_live
-from ..services import (brand_store, budget, checks, cover, dedupe, ephemeris, images, photo_checks, product_match, product_sources,
+from ..services import (brand_store, budget, checks, cover, cover_art, dedupe, ephemeris, images, photo_checks, product_match, product_sources,
                        products, renderer, rss, storage)
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
@@ -1204,15 +1204,20 @@ def _missing_bodies(bodies: list[dict], headings: list[str], base_prompt: str, n
     return extra
 
 
-def _cover_composition(slots: list[dict], picks: dict, by_id: dict, palette: str, notes: list[str]) -> tuple[bytes | None, dict | None]:
-    """Owner 2026-12-21: the featured photo of a product text as a composition of 2–5 of its products, from the photos
-    Nina already picked for them (her paid look at the previews confirmed each one; nothing new is searched or
-    downloaded). One photo per product, in the text's order. A product whose source was refused, whose permission
-    expired or whose recorded terms limit editing stays out. Fewer than 2 usable: (None, None) and the single featured
-    photo is chosen as before. Switch: Podešavanja → production.cover_composition (on unless set to false)."""
+COVER_STYLES = ("auto", "p1", "p2", "p3")
+
+
+def _cover_composition(slots: list[dict], picks: dict, by_id: dict, theme: dict, notes: list[str],
+                       requested: str = "auto") -> tuple[bytes | None, dict | None]:
+    """Owner 2026-12-21 / 2026-12-22: the portal cover of a product text is a clean 1600 × 900 visual (services/cover_art)
+    from the photos Nina already picked for it (her paid look at the previews confirmed each one; nothing new is
+    searched or downloaded): her pick for the featured photo when it is a good editorial / campaign photo, otherwise a
+    composition of up to 5 of the text's products (one photo per product, in the text's order) or one dominant
+    product. A product whose source was refused, whose permission expired or whose recorded terms limit editing stays
+    out. Nothing usable: (None, None) and the caller reports it. Switch: Podešavanja → production.cover_composition."""
     if db.setting("production", {}).get("cover_composition", True) is False:
         return None, None
-    parts, photos, left_out, seen = [], [], [], set()
+    entries, left_out, seen = [], [], set()
     for s in slots:
         if s["slot"] == "featured" or s.get("source") != "product":
             continue
@@ -1230,23 +1235,129 @@ def _cover_composition(slots: list[dict], picks: dict, by_id: dict, palette: str
         except Exception:  # noqa: BLE001 - that product simply stays out of the cover
             continue
         seen.add(label)
-        parts.append(cover.part_of(c, label, rights))
-        photos.append(data)
-        if len(parts) == cover.MAX_PARTS:
+        entries.append((data, cover.part_of(c, label, rights)))
+        if len(entries) == cover.MAX_PARTS:
             break
+    editorial = None
+    fc = by_id.get(picks.get("featured", ""))
+    if fc and fc.get("kind") == "image" and not fc.get("refused_rights"):
+        rights = fc.get("rights") or cover.source_rights(fc.get("page_url") or "", fc.get("product_brand") or "")
+        if cover.eligible(rights)[0]:
+            try:
+                data, _, _ = _materialize(fc)
+                editorial = (data, cover.part_of(fc, fc.get("alt") or "Fotografija brenda", rights))
+            except Exception:  # noqa: BLE001 - the products make the cover then
+                editorial = None
     if left_out:
-        notes.append("Naslovna kompozicija: izostavljeno — " + "; ".join(left_out) + ".")
-    if len(parts) < cover.MIN_PARTS:
+        notes.append("Naslovna: izostavljeno — " + "; ".join(left_out) + ".")
+    if not entries and editorial:   # only the featured photo: it is the one dominant photo
+        entries = [editorial]
+    if not entries:
         return None, None
     try:
-        img, processing = cover.compose(photos, palette)
-    except Exception as e:  # noqa: BLE001 - never without a cover because of the composition: the single photo follows
+        img, desc = cover.build(entries, theme=theme.get("text", ""), category=theme.get("category", ""),
+                                key=theme.get("key", ""), requested=requested, editorial=editorial)
+    except Exception as e:  # noqa: BLE001 - never without a cover because of the drawing: the single photo follows
         notes.append(f"Naslovna kompozicija nije napravljena ({str(e)[:100]}); korišćena je jedna fotografija.")
         return None, None
-    desc = cover.describe(parts, processing, palette)
+    notes.append(f"Naslovna: {desc['style_label']} ({desc['style_why']}).")
     if not desc["rights_ok"]:
-        notes.append("Naslovna je kompozicija tuđih fotografija: " + desc["rights_note"])
+        notes.append("Naslovna je od tuđih fotografija: " + desc["rights_note"])
     return img, desc
+
+
+def _cover_theme(article_id: str, v: dict, cat_names: str) -> dict:
+    """What the cover's colours and arrangement follow: the headline, the category and the products' names."""
+    names = " ".join(f"{p.get('brand', '')} {p.get('name', '')}" for p in ((v.get("extra") or {}).get("products") or [])
+                     if isinstance(p, dict))
+    return {"text": f"{v.get('headline') or ''} {names}", "category": cat_names, "key": str(article_id)}
+
+
+def _save_cover(article_id: str, img: bytes, composition: dict, alt: str, *, run_id: str | None = None,
+                conn=None, stored: tuple[str, str] | None = None) -> dict:
+    """The clean portal cover (owner 2026-12-22): the photo itself, 1600 × 900, no title, category or text. Drawn here
+    with Pillow and never sent to Canva (third-party photos whose permission she has not confirmed). With conn: inside
+    the caller's transaction (the old cover is switched off in the same one)."""
+    tpl = db.one("select * from design_templates where key = 'web_featured'", conn=conn)
+    composition = {**composition, "rendered_by": "interni crtač Studija (Canvi nije poslato)"}
+    path, h = stored or storage.save(f"assets/{article_id}/cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", img)
+    return db.one("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, mime, origin, license,
+                     credit, alt_text, content_hash, is_primary, run_id, third_party, composition)
+                     values (%s,%s,'web_featured',%s,%s,%s,'image/jpeg','source_image',%s,%s,%s,%s,true,%s,true,%s) returning *""",
+                  [article_id, tpl["id"] if tpl else None, cover_art.W, cover_art.H, path, cover.license_text(composition),
+                   cover.credit(composition), alt, h, run_id, _j(composition)], conn=conn)
+
+
+def new_cover(article_id: str, style: str = "auto", *, user_id: str | None = None) -> dict:
+    """„Napravi novu naslovnu“ (owner 2026-12-22): a new clean cover for a text that is already prepared, from the product
+    photos already found and kept with it (its active photos in the text). Free: no agent runs, nothing is searched or
+    downloaded, the text, the photos in the text and the social posts stay as they are; only the cover is replaced.
+    A changed cover invalidates an approval (database trigger) and needs her rights confirmation again."""
+    if style not in COVER_STYLES:
+        raise ValueError(f"nepoznat stil naslovne: {style}")
+    a = db.one("select * from articles where id = %s", [article_id])
+    if not a:
+        raise LookupError("article_not_found")
+    if a["state"] in ("publishing", "published"):
+        raise PermissionError("Objavljen tekst se ne menja.")
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    names = " ".join(x["name_sr"] for x in db.all("select name_sr from categories where id = any(%s)",
+                                                     [[i for i in (a["section_id"], a["category_id"]) if i]])).lower()
+    products = [p for p in ((v.get("extra") or {}).get("products") or []) if isinstance(p, dict)]
+    rows = db.all("""select * from visual_assets where article_id = %s and social_post_id is null and active and format = 'web_inline'
+                     and origin = 'source_image' order by sort, created_at""", [article_id])
+    entries, left_out, notes = [], [], []
+    for r in rows:
+        if len(entries) == cover.MAX_PARTS:
+            break
+        label = r["alt_text"] or r["caption"] or ""
+        host = brand_library_host(r["source_page_url"] or "")
+        fl = images._fold(label)
+        brand = next((p.get("brand") or "" for p in products if p.get("brand") and images._fold(p["brand"]) in fl), "") or \
+            next((p.get("brand") or "" for p in products if p.get("url") and brand_library_host(p["url"]) == host), "")
+        rights = cover.source_rights(r["source_page_url"] or "", brand)
+        ok, why = cover.eligible(rights)
+        if not ok:
+            left_out.append(f"{label} ({why})")
+            continue
+        try:
+            data = storage.read(r["storage_path"])
+        except FileNotFoundError:
+            continue
+        part = {"product": label, "image_url": r["source_url"] or "", "page_url": r["source_page_url"] or "", "host": host,
+                "publisher": "", "credit": (r["credit"] or "").removeprefix("Foto: "), "rights": rights}
+        entries.append((data, part))
+    if left_out:
+        notes.append("Naslovna: izostavljeno — " + "; ".join(left_out) + ".")
+    if not entries:
+        raise LookupError("Tekst nema sačuvane fotografije proizvoda od kojih bi se napravila naslovna; dodaj fotografiju.")
+    theme = _cover_theme(article_id, v, names)
+    img, desc = cover.build(entries, theme=theme["text"], category=theme["category"], key=theme["key"], requested=style)
+    note = " ".join(notes + [f"Naslovna: {desc['style_label']} ({desc['style_why']}).", desc["rights_note"]])
+    # Astra's review of PR 39, point 1: the old cover is switched off in the SAME transaction that records the new one;
+    # if anything fails, nothing changes (the old cover stays active) and the new file is removed again
+    stored = storage.save(f"assets/{article_id}/cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", img)
+    try:
+        with db.tx() as c:
+            c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
+                         and format = 'web_featured'""", [article_id])
+            asset = _save_cover(article_id, img, desc, v.get("headline") or "", run_id=None, conn=c, stored=stored)
+            c.execute("update articles set meta = meta || %s where id = %s", [_j({"cover_note": note}), article_id])
+            db.audit("user", user_id, "cover.new", "article", article_id,
+                     {"style": style, "made": desc["style"], "asset_id": str(asset["id"])}, conn=c)
+    except Exception:
+        if f := storage.resolve(stored[0]):
+            f.unlink()
+        raise
+    if old := storage.resolve(f"assets/{article_id}/photo.png"):   # social cards never take a brand's photo (PR 10)
+        old.unlink()
+    return {"asset_id": str(asset["id"]), "style": desc["style"], "style_label": desc["style_label"], "why": desc["style_why"],
+            "parts": len(desc["parts"]), "note": note}
+
+
+def brand_library_host(url: str) -> str:
+    from ..services import brand_library
+    return brand_library.host_of(url or "") or ""
 
 
 def _materialize(c: dict) -> tuple[bytes, int, int]:
@@ -1312,8 +1423,8 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
 
     photo, photo_origin, photo_source, composition = None, None, None, None
     product_text = a["kind"] == "article" and _is_product_text(v)
-    if product_text:   # owner 2026-12-21: 2–5 of the text's own product photos, as Nina picked them, make the cover
-        photo, composition = _cover_composition(slots, picks, by_id, o.get("palette") or "ivory", notes)
+    if product_text:   # owner 2026-12-22: a clean cover from the text's own photos, as Nina picked them
+        photo, composition = _cover_composition(slots, picks, by_id, _cover_theme(article_id, v, cat_names), notes)
         if composition:
             photo_source = {"composition": True}
     if a["kind"] == "article" and photo is None:
@@ -1346,9 +1457,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [article_id])
     content = {"kicker": o.get("kicker"), "title": o.get("overlay_title") or v["headline"].replace("[TEST] ", ""),
                "palette": o.get("palette", "ivory")}
-    asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
-                          primary=True, origin_photo=photo_origin, photo_source=None if composition else photo_source,
-                          composition=composition)
+    if composition:
+        asset = _save_cover(article_id, photo, composition, o.get("alt_text", ""), run_id=res.run_id)
+    else:
+        asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
+                              primary=True, origin_photo=photo_origin, photo_source=photo_source)
 
     inline: list[dict] = []
     for s in slots:
@@ -1403,6 +1516,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             c.execute("update articles set design_spec = %s, state = 'social_prep' where id = %s", [_j(spec), article_id])
         else:
             c.execute("update articles set design_spec = %s where id = %s", [_j(spec), article_id])
+        c.execute("update articles set meta = meta - 'cover_note' where id = %s", [article_id])   # an older new-cover note
         if note:
             c.execute("update articles set meta = meta || %s where id = %s", [_j({"visual_note": note}), article_id])
         else:

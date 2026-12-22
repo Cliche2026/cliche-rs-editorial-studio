@@ -1,51 +1,35 @@
-"""Nina's cover from original product photos (owner 2026-12-21).
+"""Nina's cover from original photos (owner 2026-12-21, new look 2026-12-22).
 
-A text about products gets, as its featured photo, a magazine composition of 2–5 photos of its own products, each
-taken from that product's page exactly as found. The rules the owner set:
+A text about products gets, as its portal cover, a clean 1600 × 900 photographic visual with no title, category or
+text on it (services/cover_art draws it): the topic's editorial photo when a good one exists, otherwise a composition
+of up to 5 of its own product photos (P1 warm studio, P2 thematic, P3 mosaic), or one dominant product. The rules:
 
-* a real product is never generated or changed: every photo is only scaled DOWN and moved, never cropped, never
-  enlarged, never retouched; its own background stays as it is (a white background is never taken for transparent and
-  nothing is cut out);
-* every part keeps where it came from and what was done to it, with the rights the owner recorded for its source in
-  the brand library; unknown rights stay unknown and a composition without confirmed rights is never shown as cleared
-  (approval asks for the owner's explicit confirmation, services/publishing.approve_article);
-* no AI, no new service: Pillow only. The composition goes into the existing featured template (Canva or the internal
-  renderer) as its one photo, so the template itself is unchanged.
+* a real product is never generated, enlarged, retouched, recoloured or reshaped; its logo, name and label stay;
+* every part keeps where it came from, its rights and exactly what was done to it (cut from a plain background,
+  shadow, reflection, an empty margin trimmed, an ambience cropped to fill);
+* rights are never cleared here: the brand library's record of a SOURCE is only information, and the owner confirms
+  the real permission for this photo, the portal and this processing at approval (services/publishing.approve_article);
+* no AI, no new service: Pillow only; an unconfirmed composition is never sent to Canva (agents/handlers._render_asset).
 """
 from __future__ import annotations
 
-import io
 from urllib.parse import urlsplit
 
-from PIL import Image
 
 from .. import db
-from . import brand_library, images, photo_checks, renderer
+from . import brand_library, cover_art, images, photo_checks
 
-MIN_PARTS, MAX_PARTS = 2, 5
-SIZE = 1200                 # square, like the featured photo (the card shows it in its near-square panel)
-MARGIN = 0.07               # palette mat around the parts: the card's panel crop (≈3 %) never reaches a product
-GAP = 0.035
+MIN_PARTS, MAX_PARTS = 1, 5
 # Owner's review of PR 37 (2026-12-21, point 1): what the brand library records is the rights of a SOURCE (a site or a
 # section of it), never a permission for one photo, for the portal or for a composition. So no part of a composition is
 # ever shown as cleared from the library: each one stays "not confirmed" until the owner checks the real permission and
 # confirms it at approval. The source's record is shown only as information, and only the source of the product's OWN
 # brand counts (several brands can sit on one domain: a shop, a group site).
 PART_STATE = "nepotvrdjeno"
-PART_LABEL = "nije potvrđeno za ovu fotografiju, portal i kompoziciju"
+PART_LABEL = "nije potvrđeno za ovu fotografiju, portal i ovu obradu"
 SOURCE_TEXT = {"potvrdjeno": "izvor ima zabeležena prava", "uskoro_istice": "izvor ima zabeležena prava koja uskoro ističu",
                "u_proveri": "prava izvora su u proveri", "nepoznato": "prava izvora nisu upisana",
                "isteklo": "prava izvora su istekla", "odbijeno": "izvor je odbijen"}
-BACKGROUND = "originalna pozadina fotografije, nepromenjena (ništa nije isečeno ni uklonjeno)"
-
-
-def rows_for(n: int) -> list[int]:
-    """How many parts in each row: 2 → [2], 3 → [3], 4 → [2, 2], 5 → [3, 2]."""
-    return {2: [2], 3: [3], 4: [2, 2], 5: [3, 2]}[n]
-
-
-def layout_label(n: int) -> str:
-    return {2: "dve kolone", 3: "tri kolone", 4: "mreža 2 × 2", 5: "tri gore, dve dole"}[n]
 
 
 def source_rights(page_url: str, brand: str = "", conn=None) -> dict:
@@ -87,76 +71,47 @@ def eligible(rights: dict) -> tuple[bool, str]:
     return True, ""
 
 
-def _fit(w: int, h: int, bw: int, bh: int) -> tuple[int, int, float]:
-    """Whole photo inside the box, only ever made smaller (scale ≤ 1)."""
-    s = min(bw / w, bh / h, 1.0)
-    return max(1, int(w * s)), max(1, int(h * s)), s
+def build(entries: list[tuple[bytes, dict]], *, theme: str = "", category: str = "", key: str = "",
+          requested: str = "auto", editorial: tuple[bytes, dict] | None = None, trial: bool = False) -> tuple[bytes, dict]:
+    """The cover (JPEG 1600 × 900) and its record, from (photo, part) pairs already checked with eligible(). The
+    editorial photo, when given, wins in the automatic choice if it is good enough to fill the cover by itself."""
+    return variants(entries, theme=theme, category=category, key=key, styles=(requested,), editorial=editorial, trial=trial)[0][1:]
 
 
-def compose(photos: list[bytes], palette: str = "ivory", size: int = SIZE) -> tuple[bytes, list[dict]]:
-    """The composition (JPEG) and, per photo in order, what was done to it. 2–5 photos."""
-    n = len(photos)
-    if not MIN_PARTS <= n <= MAX_PARTS:
-        raise ValueError(f"kompozicija ima {MIN_PARTS}–{MAX_PARTS} delova, ne {n}")
-    pal = renderer.PALETTES.get(palette or "ivory", renderer.PALETTES["ivory"])
-    canvas = Image.new("RGB", (size, size), renderer._hex(pal["bg"]))
-    m, g = int(size * MARGIN), int(size * GAP)
-    rows = rows_for(n)
-    row_h = (size - 2 * m - g * (len(rows) - 1)) // len(rows)
-    opened = []
-    for d in photos:
-        im = Image.open(io.BytesIO(d))
-        im.load()
-        opened.append(im)
-    # one height for every part (the lowest any of them may have in its place), so the parts read as one set; a part is
-    # never enlarged to reach it, and one wide photo never shrinks the others below about half a row
-    cells, k = [], 0
-    for cols in rows:
-        cell_w = (size - 2 * m - g * (cols - 1)) // cols
-        cells += [cell_w] * cols
-    common = max(min(_fit(*im.size, cw, row_h)[1] for im, cw in zip(opened, cells)), int(row_h * 0.55))
-    placed, k = [], 0          # per row: (image, original size, placed size, scale)
-    for cols in rows:
-        row = []
-        for img in opened[k:k + cols]:
-            ow, oh = img.size
-            s = min(common / oh, _fit(ow, oh, cells[k], row_h)[2])
-            row.append((img, ow, oh, max(1, round(ow * s)), max(1, round(oh * s)), s))
-            k += 1
-        placed.append(row)
-    # the set sits in the middle: rows centred across, the block of rows centred top to bottom, equal gaps
-    heights = [max(p[4] for p in row) for row in placed]
-    y = (size - sum(heights) - g * (len(rows) - 1)) // 2
-    out = []
-    for row, rh in zip(placed, heights):
-        x = (size - sum(p[3] for p in row) - g * (len(row) - 1)) // 2
-        for img, ow, oh, w, h, s in row:
-            if img.mode != "RGB":
-                img = images.flatten(img)
-            if (w, h) != (ow, oh):
-                img = img.resize((w, h), Image.LANCZOS)
-            py = y + (rh - h) // 2
-            canvas.paste(img, (x, py))
-            out.append({"original_size": [ow, oh], "placed_size": [w, h], "position": [x, py], "scale": round(s, 3),
-                        "cropped": False, "enlarged": False, "background": BACKGROUND, "retouched": False})
-            x += w + g
-        y += rh + g
-    buf = io.BytesIO()
-    canvas.save(buf, "JPEG", quality=90)
-    return buf.getvalue(), out
+def variants(entries: list[tuple[bytes, dict]], *, theme: str = "", category: str = "", key: str = "",
+             styles: tuple[str, ...] = ("auto",), editorial: tuple[bytes, dict] | None = None,
+             trial: bool = False) -> list[tuple[str, bytes, dict]]:
+    """One cover per asked style (the photos are prepared once): [(asked, JPEG, record)]. An asked style that ends up
+    the same as an earlier one (P1/P2 not possible → P3) is not repeated."""
+    parts = [cover_art.prepare(d, p.get("product") or "") for d, p in entries]
+    ed = cover_art.prepare(editorial[0], editorial[1].get("product") or "", cut=False) if editorial else None
+    out, made = [], set()
+    for st in styles:
+        img, processing, info = cover_art.render(parts, theme=theme, category=category, key=key, requested=st, editorial=ed)
+        if info["style"] in made:
+            continue
+        made.add(info["style"])
+        used = [editorial[1]] if info["style"] == "foto" else [entries[i][1] for i in info["used"]]
+        out.append((st, img, describe(used, processing, info, trial=trial)))
+    return out
 
 
-def describe(parts: list[dict], processing: list[dict], palette: str, *, trial: bool = False) -> dict:
+def describe(parts: list[dict], processing: list[dict], info: dict, *, trial: bool = False) -> dict:
     """The record kept with the cover (visual_assets.composition): every part with its source, rights and processing."""
+    if len(parts) != len(processing) or any(pr.get("part_index", i) != i for i, pr in enumerate(processing)):
+        raise ValueError("zapis obrade ne odgovara delovima naslovne")   # never a product with another one's record
     full = [{**p, "processing": pr} for p, pr in zip(parts, processing)]
-    unconfirmed = [p["product"] for p in full]   # never cleared by the library (owner's review, point 1)
-    return {"kind": "kompozicija", "trial": trial, "layout": layout_label(len(full)), "size": [SIZE, SIZE], "palette": palette,
-            "parts": full, "rights_ok": not unconfirmed, "unconfirmed": unconfirmed,
-            "card_note": ("U kartici naslovne kompozicija stoji u levom delu (oko 58 % širine) i seče se samo po rubu "
-                          "pozadine; proizvodi su unutar margine."),
-            "rights_note": (f"Dozvola nije potvrđena ni za jedan od {len(full)} delova (za konkretnu fotografiju, portal i "
-                            "kompoziciju). Kompozicija nije odobrena za objavljivanje dok ne proveriš stvarne dozvole i to "
-                            "ne potvrdiš pri odobravanju.")}
+    unconfirmed = [p["product"] for p in full]   # never cleared by the library (owner's review of PR 37, point 1)
+    n = len(full)
+    return {"kind": "naslovna", "trial": trial, "style": info["style"], "style_label": info["style_label"],
+            "style_why": info.get("why", ""), "arrangement": info.get("arrangement", ""), "palette": info.get("palette", ""),
+            "layout": info["style_label"] + (f", {n} {'proizvod' if n == 1 else 'proizvoda'}" if info["style"] != "foto" else ""),
+            "size": [cover_art.W, cover_art.H], "clean": True, "parts": full, "rights_ok": not unconfirmed,
+            "unconfirmed": unconfirmed, "processing_note": cover_art.processing_summary(processing),
+            "card_note": "Naslovna za portal je čist vizual 1600 × 900, bez naslova, kategorije i teksta preko fotografije.",
+            "rights_note": (f"Dozvola nije potvrđena ni za {'jednu fotografiju' if n == 1 else f'jedan od {n} delova'} (za "
+                            "konkretnu fotografiju, portal i ovu obradu). Naslovna nije odobrena za objavljivanje dok ne "
+                            "proveriš stvarne dozvole i to ne potvrdiš pri odobravanju.")}
 
 
 def part_of(c: dict, product: str, rights: dict) -> dict:
@@ -168,12 +123,13 @@ def part_of(c: dict, product: str, rights: dict) -> dict:
 
 def credit(desc: dict) -> str:
     names = list(dict.fromkeys(p["publisher"] or p["host"] for p in desc["parts"] if p["publisher"] or p["host"]))
-    return "Foto: " + ", ".join(names) + "; kompozicija Cliché"
+    return "Foto: " + ", ".join(names) + ("" if desc.get("style") == "foto" else "; kompozicija Cliché")
 
 
 def license_text(desc: dict) -> str:
-    lines = [f"Kompozicija Cliché od {len(desc['parts'])} tuđih fotografija ({desc['layout']}). Svaka fotografija je samo "
-             "smanjena i postavljena na pozadinu Cliché palete: bez isecanja, uvećanja, retuša, AI-ja i uklanjanja pozadine."]
+    n = len(desc["parts"])
+    lines = [f"Naslovna Cliché ({desc['layout']}) od {n} {'tuđe fotografije' if n == 1 else 'tuđih fotografija'}. "
+             + desc["processing_note"]]
     for p in desc["parts"]:
         lines.append(f"• {p['product']}: izvor {p['page_url']}; dozvola: {p['rights']['label']} "
                      f"(biblioteka: {p['rights']['source_label']}).")
