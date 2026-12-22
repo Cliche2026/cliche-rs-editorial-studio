@@ -11,7 +11,7 @@ function host(u?: string) { try { return u ? new URL(u).hostname.replace(/^www\.
  *  composition of the products) — every part with its source, rights and exactly what was done to it. Unconfirmed
  *  rights are never shown as cleared. */
 function done(pr: any): string {
-  if (!pr) return "";
+  if (!pr || pr.manual) return "";   // a finished cover she set: her own note on the processing is shown above
   const x = [`${pr.original_size?.join("×")} → ${pr.placed_size?.join("×")} px`];
   if (pr.background_removed) x.push("izdvojen iz pozadine");
   if (pr.shadow) x.push(pr.reflection ? "senka i odraz" : "senka");
