@@ -91,7 +91,7 @@ def variants(entries: list[tuple[bytes, dict]], *, theme: str = "", category: st
         if info["style"] in made:
             continue
         made.add(info["style"])
-        used = [editorial[1]] if info["style"] == "foto" else [p for _, p in entries]
+        used = [editorial[1]] if info["style"] == "foto" else [entries[i][1] for i in info["used"]]
         out.append((st, img, describe(used, processing, info, trial=trial)))
     return out
 

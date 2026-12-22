@@ -246,26 +246,31 @@ def _product_tint(parts: list[Part]) -> tuple[int, int, int] | None:
     return c if max(c) - min(c) > 25 else None
 
 
-def choose(parts: list[Part], theme: str, category: str = "", requested: str = "auto") -> tuple[str, str]:
-    """The style and why. Asked P1/P2 is honoured only when every product could be cut cleanly; otherwise P3 (a cut
-    that damages the packaging is never used)."""
-    all_cut = all(p.cut is not None for p in parts)
+def choose(parts: list[Part], theme: str, category: str = "", requested: str = "auto") -> tuple[str, str, list[int]]:
+    """The style, why, and which parts it uses. Asked P1/P2: the products that can be cut cleanly (a cut that would
+    damage the packaging, or a photo of a scene, is never cut); the others are left out and named — a product is
+    never shown damaged. None can be cut: P3. Automatic: P3 as soon as one photo can't join a common background."""
+    everyone = list(range(len(parts)))
+    cuttable = [i for i, p in enumerate(parts) if p.cut is not None]
     if requested in ("p1", "p2"):
-        if all_cut:
-            return requested, "stil koji je izabrala vlasnica"
-        bad = next(p for p in parts if p.cut is None)
-        return "p3", f"{STYLE_LABEL[requested]} nije moguć: „{bad.label}“ — {bad.cut_refused}; korišćen je mozaik"
+        if len(cuttable) == len(parts):
+            return requested, "stil koji je izabrala vlasnica", everyone
+        out = [parts[i] for i in everyone if i not in cuttable]
+        names = "; ".join(f"„{p.label}“ ({p.cut_refused})" for p in out)
+        if cuttable:
+            return requested, f"stil koji je izabrala vlasnica; izostavljeno jer se ne može izdvojiti bez oštećenja: {names}", cuttable
+        return "p3", f"{STYLE_LABEL[requested]} nije moguć: {names}; korišćen je mozaik", everyone
     if requested == "p3":
-        return "p3", "stil koji je izabrala vlasnica"
-    if not all_cut:
+        return "p3", "stil koji je izabrala vlasnica", everyone
+    if len(cuttable) < len(parts):
         bad = next(p for p in parts if p.cut is None)
-        return "p3", f"fotografije se ne mogu skladno objediniti („{bad.label}“: {bad.cut_refused})"
+        return "p3", f"fotografije se ne mogu skladno objediniti („{bad.label}“: {bad.cut_refused})", everyone
     t = f"{theme} {category}".lower()
     if any(w in t for w in BEAUTY):
-        return "p2", "beauty proizvodi: tematska kompozicija"
+        return "p2", "beauty proizvodi: tematska kompozicija", everyone
     if any(w in t for w in STUDIO):
-        return "p1", "studijska scena za ovu vrstu proizvoda"
-    return "p2", "tematska kompozicija"
+        return "p1", "studijska scena za ovu vrstu proizvoda", everyone
+    return "p2", "tematska kompozicija", everyone
 
 
 # ------------------------------------------------------------------------------------------------------ drawing
@@ -513,14 +518,17 @@ def render(parts: list[Part], *, theme: str = "", category: str = "", key: str =
     if editorial is not None and requested == "auto" and editorial_fit(editorial):
         img, recs, extra = _foto(editorial)
         style, why = "foto", "kvalitetna originalna editorial fotografija teme"
+        extra["used"] = []
     else:
         if not parts:
             raise ValueError("nema fotografija za naslovnu")
-        style, why = choose(parts, theme, category, requested)
+        style, why, used = choose(parts, theme, category, requested)
+        chosen = [parts[i] for i in used]
         if style in ("p1", "p2"):
-            img, recs, extra = _studio(parts, style, f"{theme} {category}", seed)
+            img, recs, extra = _studio(chosen, style, f"{theme} {category}", seed)
         else:
-            img, recs, extra = _mosaic(parts, f"{theme} {category}", seed)
+            img, recs, extra = _mosaic(chosen, f"{theme} {category}", seed)
+        extra["used"] = used
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=90, optimize=True, progressive=True)
     return buf.getvalue(), recs, {"style": style, "style_label": STYLE_LABEL[style], "why": why, **extra}

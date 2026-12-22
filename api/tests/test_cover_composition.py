@@ -100,12 +100,17 @@ def test_studio_styles_never_enlarge_overlap_or_recolour_a_product(n, style):
         assert r["scale"] == 1.0 and max(abs(a - b) for a, b in zip(out.getpixel((x + w // 2, y + h_ - 60)), colors[0])) <= 6
 
 
-def test_asked_studio_style_falls_back_to_the_mosaic_when_a_cut_would_damage_a_product():
-    parts = [cover_art.prepare(_packshot(), "Dobra"), cover_art.prepare(_packshot(cap=(252, 252, 252)), "Bela kapica")]
-    img, recs, info = cover_art.render(parts, requested="p2")
-    assert info["style"] == "p3" and "Bela kapica" in info["why"] and "nije moguć" in info["why"]
-    assert recs[0]["background_removed"] and not recs[1]["background_removed"]   # the damaged one stays whole
+def test_asked_studio_style_never_shows_a_damaged_cut():
+    """Asked P2: the cleanly cut products make it and the one that can't be cut is left out and named; when none can
+    be cut, the mosaic keeps every photo whole. Automatic: the mosaic as soon as one photo can't join."""
+    good, bad = cover_art.prepare(_packshot(), "Dobra"), cover_art.prepare(_packshot(cap=(252, 252, 252)), "Bela kapica")
+    img, recs, info = cover_art.render([good, bad], requested="p2")
+    assert info["style"] == "p2" and info["used"] == [0] and len(recs) == 1 and "Bela kapica" in info["why"]
     assert Image.open(io.BytesIO(img)).size == (1600, 900)
+    img, recs, info = cover_art.render([bad], requested="p2")
+    assert info["style"] == "p3" and "nije moguć" in info["why"] and not recs[0]["background_removed"]
+    img, recs, info = cover_art.render([good, bad])
+    assert info["style"] == "p3" and recs[0]["background_removed"] and not recs[1]["background_removed"]
 
 
 def test_mosaic_keeps_scenes_and_uncuttable_packshots_whole_and_never_enlarges():
@@ -131,7 +136,7 @@ def test_a_good_editorial_photo_wins_and_a_small_one_does_not():
 
 def test_style_follows_the_topic_and_category():
     parts = [cover_art.prepare(_packshot(), "A"), cover_art.prepare(_packshot(color=(200, 60, 60)), "B")]
-    assert cover_art.choose(parts, "Pet seruma za zimsku hidrataciju", "Lepota")[0] == "p2"
+    assert cover_art.choose(parts, "Pet seruma za zimsku hidrataciju", "Lepota")[:1] == ("p2",)
     assert cover_art.choose(parts, "Idealan porodični automobil", "Auto")[0] == "p1"
     a = cover_art.render(parts, theme="Pet seruma za hidrataciju", key="x")[2]
     b = cover_art.render(parts, theme="Pet maskara za jesen", key="x")[2]
