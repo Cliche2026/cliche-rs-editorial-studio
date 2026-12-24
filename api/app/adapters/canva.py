@@ -2,9 +2,10 @@
 
 Checked 2026-12-10 on canva.dev: Autofill and brand templates are available on Canva Pro, Teams and Enterprise
 (the account needs MFA). Flow used here:
-  brand template (in the owner's Canva folder "Cliché Studio šabloni"; IDs in seed.CANVA_BRAND_TEMPLATES;
-  data fields KICKER, TITLE, IMAGE and, on text-heavy formats, BODY)
-  -> POST /autofills (fills the fields)  -> POST /exports (PNG)  -> download and store as a visual asset.
+  master design (owner's folder "CLICHÉ — Social Media Templates"; IDs only in services/canva_masters.py;
+  data fields IMAGE, TITLE, KICKER, …) -> POST /autofills type create_from_design (a NEW design; the master is
+  never changed) -> POST /exports (PNG pages or MP4) -> download and store as a visual asset.
+  The older brand templates (folder "Cliché Studio šabloni") are no longer used (owner 2026-12-24).
 Images are uploaded first with POST /asset-uploads. Capabilities are read from GET /users/me/capabilities.
 OAuth uses authorization code + PKCE; refresh tokens rotate on every use, so the newest one is written to the
 Studio's secrets directory (never to the database).
@@ -158,11 +159,6 @@ def _require_agent(agent: str) -> None:
         raise CanvaNotAllowed(f"canva_not_allowed_for_agent:{agent}")
 
 
-def template_fields(brand_template_id: str, *, agent: str) -> dict:
-    _require_agent(agent)
-    return _req("GET", f"/brand-templates/{brand_template_id}/dataset").get("dataset", {})
-
-
 def upload_asset(name: str, data: bytes, *, agent: str) -> str:
     _require_agent(agent)
     meta = json.dumps({"name_base64": base64.b64encode(name.encode()).decode()})
@@ -172,25 +168,47 @@ def upload_asset(name: str, data: bytes, *, agent: str) -> str:
     return done["asset"]["id"]
 
 
-def autofill_and_export(brand_template_id: str, fields: dict, title: str, image: bytes | None = None,
-                        width: int | None = None, height: int | None = None, *, agent: str) -> bytes:
-    """fields: {DATA_FIELD_NAME: text}. If the template has an image field named IMAGE, `image` fills it."""
+def export_design(design_id: str, kind: str = "png", width: int | None = None, height: int | None = None, *,
+                  agent: str) -> list[bytes]:
+    """Exports a design: one file per page (PNG), or one MP4 for a video design."""
     _require_agent(agent)
-    # Send only the fields this template has: Canva rejects unknown data fields (e.g. BODY on a title-only layout).
-    available = template_fields(brand_template_id, agent=agent)
-    data = {k: {"type": "text", "text": v} for k, v in fields.items()
-            if v and (not available or available.get(k, {}).get("type") == "text")}
-    if image is not None and (not available or "IMAGE" in available):
-        data["IMAGE"] = {"type": "image", "asset_id": upload_asset(f"{title[:40]}.png", image, agent=agent)}
-    job = _req("POST", "/autofills", json={"brand_template_id": brand_template_id, "title": title[:250], "data": data})["job"]
-    done = _poll(f"/autofills/{job['id']}")
-    design_id = done["result"]["design"]["id"]
-    fmt: dict = {"type": "png"}
-    if width and height:
+    fmt: dict = {"type": kind}
+    if kind == "mp4":
+        fmt["quality"] = "vertical_1080p" if (height or 0) > (width or 0) else "horizontal_1080p"
+    elif width and height:
         fmt.update(width=width, height=height)
     ex = _req("POST", "/exports", json={"design_id": design_id, "format": fmt})["job"]
-    exd = _poll(f"/exports/{ex['id']}")
-    url = exd["urls"][0]
-    img = httpx.get(url, timeout=60)
-    img.raise_for_status()
-    return img.content
+    exd = _poll(f"/exports/{ex['id']}", tries=90 if kind == "mp4" else 30)
+    out = []
+    for url in exd["urls"]:
+        r = httpx.get(url, timeout=120)
+        r.raise_for_status()
+        out.append(r.content)
+    return out
+
+
+def design_dataset(design_id: str, *, agent: str) -> dict:
+    """The autofill data fields of an existing design (Get design dataset API, GA since 2026-08-25)."""
+    _require_agent(agent)
+    return _req("GET", f"/designs/{design_id}/dataset").get("dataset", {})
+
+
+def fill_master(design_id: str, texts: dict, media: dict, title: str, *, export: str = "png", width: int | None = None,
+                height: int | None = None, agent: str) -> tuple[list[bytes], str]:
+    """Owner 2026-12-24: a NEW design from a master (autofill "create_from_design"); the master itself is never
+    changed. texts: {FIELD: text}; media: {FIELD: (bytes, "image"|"video", name)}. Only fields the master really has
+    are sent; a missing photo/video field is an error, never silently dropped. Returns the exported files and the new
+    design's ID."""
+    _require_agent(agent)
+    available = design_dataset(design_id, agent=agent)
+    missing = [k for k in media if available.get(k, {}).get("type") != "image"]
+    if missing:
+        raise DefiniteFailure(f"canva master {design_id} nema polje za fotografiju/video: {', '.join(missing)}")
+    data: dict = {k: {"type": "text", "text": v} for k, v in texts.items() if v and available.get(k, {}).get("type") == "text"}
+    for k, (blob, kind, name) in media.items():
+        data[k] = {"type": kind, "asset_id": upload_asset(name, blob, agent=agent)}
+    job = _req("POST", "/autofills", json={"type": "create_from_design", "design_id": design_id, "title": title[:250],
+                                          "data": data})["job"]
+    done = _poll(f"/autofills/{job['id']}", tries=60)
+    new_id = done["result"]["design"]["id"]
+    return export_design(new_id, export, width, height, agent=agent), new_id

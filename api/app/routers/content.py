@@ -10,7 +10,7 @@ from .. import db
 from ..adapters import notify
 from ..agents import handlers as h
 from ..security import media_url, require
-from ..services import budget, images, photo_test, products, publishing, renderer, storage
+from ..services import budget, images, master_look, photo_checks, photo_test, products, publishing, renderer, storage
 
 router = APIRouter(prefix="/api", tags=["content"])
 
@@ -242,7 +242,9 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
             "current_hash": current_hash, "topic": topic, "origin": article_origin(a),
             "unsafe_links": publishing.unsafe_links_of(v) if a["kind"] == "article" else [],
             "photo_rights": publishing.photos_needing_rights(aid),
-            "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None}
+            "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None,
+            "videos": {k: media_url(x["path"]) for k in ("reels_video", "tiktok_video")
+                       if isinstance(x := (a.get("meta") or {}).get(k), dict) and x.get("path")}}
 
 
 ASSIGNERS = {"owner": "vlasnik", "agent": "agent (Vesna, automatski izbor)", "quality_control": "kontrola kvaliteta (revizija)"}
@@ -367,6 +369,80 @@ def regenerate_visuals(aid: str, user: dict = Depends(require("edit_content"))):
     return {"ok": True}
 
 
+class RegenerateBody(BaseModel):
+    title: str | None = None
+
+
+@router.post("/visual-assets/{asset_id}/regenerate")
+def regenerate_visual(asset_id: str, body: RegenerateBody | None = None, user: dict = Depends(require("edit_content"))):
+    """Owner 2026-12-24: one social visual made again (optionally with a new title), without the whole package: no agent,
+    no AI text. The post then needs approval again."""
+    try:
+        return {"ok": True, **h.regenerate_asset(asset_id, title=(body.title if body else None), user_id=user["id"])}
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+MAX_VIDEO_BYTES = 200 * 1024 * 1024
+
+
+@router.post("/articles/{aid}/clean-video")
+async def clean_video(aid: str, target: str = Form("reels_video"), file: UploadFile = File(...),
+                      user: dict = Depends(require("edit_content"))):
+    """Owner 2026-12-24: Reels/TikTok video from the CLICHÉ master. She uploads a CLEAN clip (no text in the picture);
+    Canva puts it into a new copy of the master with the article's title, category and logo, and exports MP4 for review.
+    Only with Canva live: the Studio makes no video itself, so nothing is simulated."""
+    from ..adapters.base import is_live
+    from ..services import canva_masters
+    if target not in ("reels_video", "tiktok_video"):
+        raise HTTPException(400, "target: reels_video ili tiktok_video")
+    a = db.one("select a.*, c.name_sr category from articles a left join categories c on c.id = a.category_id where a.id = %s", [aid])
+    if not a:
+        raise HTTPException(404, "article_not_found")
+    if a["state"] in ("publishing", "published"):
+        raise HTTPException(409, "Objavljen tekst se ne menja.")
+    if not is_live("canva"):
+        raise HTTPException(409, "Video pravi Canva, a Canva nije uključena (Integracije → Canva → Uživo).")
+    data = await file.read(MAX_VIDEO_BYTES + 1)
+    if len(data) > MAX_VIDEO_BYTES:
+        raise HTTPException(400, "Video je veći od 200 MB.")
+    if data[4:8] != b"ftyp":
+        raise HTTPException(400, "Pošalji MP4 ili MOV snimak (bez teksta u slici).")
+    m = canva_masters.master_for(target)
+    if not canva_masters.text_in_safe_zone(m):
+        raise HTTPException(409, "Tekst u masteru je u zoni koju pokrivaju kontrole aplikacije; popravi master.")
+    if not canva_masters.allowed():
+        raise HTTPException(429, "Dnevni limit za Canvu je dostignut (Podešavanja → canva_limits).")
+    v = db.one("select headline from article_versions where id = %s", [a["current_version_id"]])
+    spec = a["design_spec"] or {}
+    content = {"title": spec.get("overlay_title") or v["headline"].replace("[TEST] ", ""), "category": a["category"] or ""}
+    texts = canva_masters.fields(target, content)
+    try:
+        files, new_id = h.canva_ad.fill_master(m["design_id"], texts, {"IMAGE": (data, "video", f"{target}.mp4")},
+                                               content["title"], export="mp4", width=1080, height=1920, agent="designer")
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Canva nije napravila video: {str(e)[:200]}")
+    canva_masters.record_use(target, m["design_id"], new_id, 1)
+    tpl = db.one("select * from design_templates where key = %s", [target])
+    path, hsh = storage.save(f"assets/{aid}/{target}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.mp4", files[0])
+    with db.tx() as c:
+        c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
+                     and format = %s""", [aid, target])
+        row = c.execute("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, mime, origin,
+                           license, credit, alt_text, content_hash, render_report)
+                           values (%s,%s,%s,1080,1920,%s,'video/mp4','canva','Cliché (snimak vlasnika)','Cliché',%s,%s,%s)
+                           returning id""",
+                        [aid, tpl["id"] if tpl else None, target, path, content["title"], hsh,
+                         Jsonb({"master": m["design_id"], "canva_design": new_id, "texts": sorted(texts)})]).fetchone()
+        c.execute("update articles set meta = meta || %s where id = %s",
+                  [Jsonb({target: {"path": path, "asset_id": str(row["id"])}}), aid])
+    return {"ok": True, "asset_id": str(row["id"]), "url": media_url(path)}
+
+
 class NewCoverBody(BaseModel):
     style: str = "auto"
 
@@ -474,8 +550,17 @@ MAX_UPLOAD_PIXELS = 40_000_000
 
 
 @router.post("/articles/{aid}/assets")
-async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", credit: str = "",
-                       user: dict = Depends(require("edit_content"))):
+async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", credit: str = "", ownership: str = "own",
+                       source_page: str = "", user: dict = Depends(require("edit_content"))):
+    """„Postavi svoju fotografiju“: the photo becomes the portal cover AS IT IS — cropped to a clean 1600×900, no panel,
+    title or logo (owner 2026-12-22/24). ownership: "own" (Cliché's photo: may also go on the social cards) or
+    "third_party" (someone else's: its source page is required, the owner confirms the permission at approval, and it
+    never reaches the social cards)."""
+    if ownership not in ("own", "third_party"):
+        raise HTTPException(400, "ownership: own ili third_party")
+    page = source_page.strip()
+    if ownership == "third_party" and not page.lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Za tuđu fotografiju upiši adresu stranice sa koje je (izvor).")
     data = await file.read()
     if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
         raise HTTPException(400, "bad_image")
@@ -489,25 +574,51 @@ async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", cr
         w, h_ = img.size  # read from the header, before decoding: a huge image must not fill the VPS memory
         if w * h_ > MAX_UPLOAD_PIXELS or max(w, h_) > 12_000:
             raise HTTPException(400, f"image_too_large: {w}x{h_} (najviše {MAX_UPLOAD_PIXELS // 1_000_000} MP)")
-        img = img.convert("RGB")
+        from PIL import ImageOps
+        img = ImageOps.exif_transpose(img).convert("RGB")
     except HTTPException:
         raise
     except Image.DecompressionBombError:
         raise HTTPException(400, "image_too_large")
     except Exception:
         raise HTTPException(400, "bad_image")
+    if a["state"] in ("publishing", "published"):
+        raise HTTPException(409, "Objavljen tekst se ne menja.")
     tpl = db.one("select * from design_templates where key = 'web_featured'")
-    spec = a["design_spec"] or {}
-    png = renderer.render(tpl, {"kicker": spec.get("kicker"), "title": spec.get("overlay_title") or a["title"].replace("[TEST] ", ""),
-                                "palette": spec.get("palette", "ivory")}, _to_png(img))
-    storage.save(f"assets/{aid}/photo.png", _to_png(img))
-    # the owner's photo replaces the featured image only; the photos in the text stay
-    db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active and format = 'web_featured'", [aid])
-    path, hsh = storage.save(f"assets/{aid}/owner-{datetime.now().strftime('%Y%m%d%H%M%S')}.png", png)
-    db.exec("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, origin, license, credit, alt_text,
-               content_hash, is_primary) values (%s,%s,'web_featured',%s,%s,%s,'owner_upload','vlasnik',%s,%s,%s,true)""",
-            [aid, tpl["id"], tpl["width"], tpl["height"], path, credit, alt, hsh])
-    return {"ok": True}
+    W, H = tpl["width"], tpl["height"]
+    if img.width * H < img.height * W and img.width < W or img.width * H >= img.height * W and img.height < H:
+        raise HTTPException(400, f"Fotografija je premala ({img.width}×{img.height}); za naslovnu treba najmanje {W}×{H} "
+                                 "posle kropa 16:9, a fotografija se ne uvećava.")
+    clean = master_look.clean_cover(_to_png(img), W, H)
+    third = ownership == "third_party"
+    if not credit.strip():
+        from urllib.parse import urlsplit
+        credit = f"Foto: {(urlsplit(page).hostname or '').removeprefix('www.')}" if third else "Cliché"
+    path, hsh = storage.save(f"assets/{aid}/owner-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", clean)
+    try:
+        with db.tx() as c:   # the old cover goes off in the same transaction that records the new one
+            c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
+                         and format = 'web_featured'""", [aid])
+            c.execute("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, mime, origin,
+                         license, credit, alt_text, content_hash, is_primary, third_party, source_page_url)
+                         values (%s,%s,'web_featured',%s,%s,%s,'image/jpeg','owner_upload',%s,%s,%s,%s,true,%s,%s)""",
+                      [aid, tpl["id"], W, H, path, "tuđa fotografija — dozvolu potvrđuje vlasnik" if third else "vlasnik",
+                       credit, alt, hsh, third, photo_checks.safe_url(page) or None])
+            c.execute("update articles set meta = meta || %s where id = %s",
+                      [Jsonb({"social_photo": {"own": not third, "from": "owner_upload"}}), aid])
+            db.audit("user", str(user["id"]), "cover.owner_upload", "article", aid, {"third_party": third}, conn=c)
+    except Exception:
+        if f := storage.resolve(path):
+            f.unlink()
+        raise
+    # social cards take only Cliché's own photo: someone else's is never copied there, and an older one is removed
+    if third:
+        if old := storage.resolve(f"assets/{aid}/photo.png"):
+            old.unlink()
+    else:
+        img.thumbnail((2400, 2400))   # enough for every social format (at most 1080 × 1920)
+        storage.save(f"assets/{aid}/photo.png", _to_png(img))
+    return {"ok": True, "third_party": third}
 
 
 @router.post("/articles/{aid}/assets/{asset_id}/remove")
@@ -622,7 +733,14 @@ def visuals(limit: int = 60, user: dict = Depends(require("read"))):
 
 @router.get("/templates")
 def templates(user: dict = Depends(require("read"))):
-    return db.all("select * from design_templates order by key")
+    """Templates with the owner's Canva master each social format is made from (services/canva_masters; IDs can be
+    changed in Podešavanja → canva_masters without touching Nina's logic)."""
+    from ..services import canva_masters
+    out = []
+    for t in db.all("select * from design_templates order by key"):
+        m = canva_masters.master_for(t["key"])
+        out.append({**t, "canva_master": {"design_id": m["design_id"], "name": m["name"]} if m else None})
+    return out
 
 
 class TemplatePatch(BaseModel):
@@ -658,7 +776,11 @@ def preview_template(key: str, body: Preview, user: dict = Depends(require("read
     t = db.one("select * from design_templates where key = %s", [key])
     if not t:
         raise HTTPException(404)
-    png = renderer.render(t, body.model_dump())
+    from ..services import canva_masters, master_look
+    if canva_masters.master_for(key):   # the owner's master layout, as the Studio draws it (no Canva call)
+        png = master_look.render_local(key, canva_masters.fields(key, {**body.model_dump(), "category": body.kicker}), {})[0]
+    else:
+        png = renderer.render(t, body.model_dump())
     path, _ = storage.save(f"previews/{key}.png", png)
     return {"url": media_url(path)}
 

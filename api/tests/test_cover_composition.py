@@ -518,10 +518,10 @@ def _canva_live(monkeypatch) -> list:
     real = h.is_live
     monkeypatch.setattr(h, "is_live", lambda key: True if key == "canva" else real(key))
 
-    def autofill(tid, fields, title, image=None, w=0, h_=0, agent=""):
-        sent.append({"template": tid, "image": image})
-        return _img(1600, 900, fmt="PNG")
-    monkeypatch.setattr(canva_ad, "autofill_and_export", autofill)
+    def fill(design_id, texts, media, title, *, export="png", width=None, height=None, agent=""):
+        sent.append({"template": design_id, "image": media.get("IMAGE"), "texts": texts})
+        return [_img(width or 1080, height or 1350, fmt="PNG")], "DCOPY000001"
+    monkeypatch.setattr(canva_ad, "fill_master", fill)
     monkeypatch.setattr(canva_ad, "upload_asset", lambda *a, **k: sent.append({"upload": a}) or "asset-x")
     return sent
 
@@ -529,17 +529,15 @@ def _canva_live(monkeypatch) -> list:
 def test_unconfirmed_composition_is_drawn_locally_and_never_sent_to_canva(web, monkeypatch, products_only):
     _research(monkeypatch)
     sent = _canva_live(monkeypatch)
-    assert db.val("select engine from design_templates where key = 'web_featured'") == "canva"
     aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
     h.design(aid, move_state=False)
     feat = _composed(aid)
     assert feat["composition"] and feat["origin"] == "source_image" and not sent
     assert "Canvi nije poslato" in feat["composition"]["rendered_by"]
-    # no other step of the package sends a part of it either: social cards get no brand photo, and a Canva call they
-    # make carries no image at all
+    # no other step of the package sends a part of it either: social cards get no brand photo, so nothing goes to Canva
     h.prepare_social(aid)
     assert db.val("select count(*) from social_posts where article_id = %s", [aid]) > 0
-    assert all(x.get("image") is None for x in sent if "image" in x) and not any("upload" in x for x in sent)
+    assert not sent
 
 
 def test_a_single_brand_photo_is_not_sent_to_canva_either(web, monkeypatch):
@@ -552,17 +550,22 @@ def test_a_single_brand_photo_is_not_sent_to_canva_either(web, monkeypatch):
     assert len(feat["composition"]["parts"]) == 1 and feat["third_party"] and feat["origin"] == "source_image" and not sent
 
 
-def test_own_photo_cover_keeps_its_canva_path(monkeypatch):
-    """Unchanged: a cover with Cliché's own (here the test-mode) photo still goes through Canva when it is live."""
+def test_own_photo_cover_is_clean_and_its_social_cards_use_the_canva_master(monkeypatch):
+    """Owner 2026-12-24: the portal cover is the photo alone (no Canva, no panel); Cliché's own photo still goes to the
+    social cards through a NEW copy of her CLICHÉ master when Canva is live."""
     sent = _canva_live(monkeypatch)
-    a = db.one("insert into articles(kind, title, state) values ('article', 'Zima u gradu', 'writing') returning id")
+    monkeypatch.setattr(h.canva_masters, "record_use", lambda *a, **k: None)
+    a = db.one("insert into articles(kind, title, state) values ('article', 'Zima u gradu', 'social_prep') returning id")
     vid = db.val("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description)
                     values (%s, 0, 'agent', 'Zima u gradu', 'Uvod.\n\n## Prvi deo\n\nTekst.', %s, 'S', 'M') returning id""",
                  [a["id"], "zima-grad-" + str(a["id"])[:8]])
     db.exec("update articles set current_version_id = %s where id = %s", [vid, a["id"]])
     h.design(str(a["id"]), move_state=False)
     feat = _composed(str(a["id"]))
-    assert not feat["third_party"] and feat["origin"] == "canva" and sent and sent[0]["image"]
+    assert not feat["third_party"] and feat["origin"] != "canva" and feat["mime"] == "image/jpeg" and not sent
+    h.prepare_social(str(a["id"]))
+    assert sent and sent[0]["template"] == "DAHerL2_MB0" and sent[0]["image"][1] == "image"
+    db.exec("update articles set state = 'rejected' where id = %s", [a["id"]])   # out of the pipeline of later tests
 
 
 def test_refused_source_of_the_brand_is_never_the_single_cover_or_a_text_photo(web, monkeypatch):

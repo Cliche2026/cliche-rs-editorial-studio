@@ -202,6 +202,10 @@ TEMPLATES = [
     ("horoscope_meme", "Horoskop — šaljiva kartica (tekst iznad slike)", "horoscope_meme", 1080, 1350),
     ("sponsored_ig", "Sponzorisani sadržaj — Instagram", "sponsored_ig", 1080, 1350),
     ("tiktok_photo", "TikTok foto slajd 9:16", "tiktok_photo", 1080, 1920),
+    # owner 2026-12-24: from the CLICHÉ "Reels i TikTok" master (cover from a photo, video from her clean clip)
+    ("tiktok_cover", "TikTok naslovna 9:16", "tiktok_photo", 1080, 1920),
+    ("reels_video", "Reels video 9:16 (MP4)", "reels_video", 1080, 1920),
+    ("tiktok_video", "TikTok video 9:16 (MP4)", "tiktok_video", 1080, 1920),
 ]
 
 # Canva brand templates made in the owner's Canva account (folder "Cliché Studio šabloni") on 2026-12-11.
@@ -213,25 +217,18 @@ CANVA_PENDING = {"tiktok_photo"} | INTERNAL_ONLY_TEMPLATES
 # Data fields: KICKER, TITLE, IMAGE on all; BODY also on ig_carousel, ig_story, horoscope_ig, horoscope_story.
 # Used only when the Canva integration is live; otherwise the internal renderer draws the same layouts.
 # Instagram formats now take their Canva template from IG_TEMPLATE_UPGRADES (new layout of 2026-12-14).
-CANVA_BRAND_TEMPLATES = {
-    "web_featured": "EAHdaKUXIFs",
-    "ig_post": "EAHdaF3NKSc",
-    "ig_carousel": "EAHdaKa18EI",
-    "ig_story": "EAHdaG8V_2c",
-    "fb_post": "EAHdaEJZ_FM",
-    "horoscope_ig": "EAHdaCLjqec",
-    "horoscope_story": "EAHdaJsprfc",
-    "sponsored_ig": "EAHdaDyHlpQ",
-}
+# Owner 2026-12-24: the older brand templates (folder "Cliché Studio šabloni") are no longer used. Social formats are made
+# from her CLICHÉ masters (services/canva_masters.py, the only place with their IDs); migration 029 clears old IDs.
+CANVA_BRAND_TEMPLATES: dict[str, str] = {}
 
 # Instagram layouts by the owner's rules of 2026-12-14 (logo at the top; category at the bottom of feed images;
 # Reel title at the bottom; Story with category, title, cliche.rs and "Link u bio"). Applied once to servers that
 # still have the older layout (no "style"), together with the Canva brand template made for the new layout
 # (None: the internal renderer draws it until a matching Canva template exists).
 IG_TEMPLATE_UPGRADES = {
-    # owner's own designs in Canva folder "Cliché Studio šabloni" (2026-12-14), tagged IMAGE / KICKER / TITLE
-    "ig_post": "EAHdvff-zAQ", "sponsored_ig": None, "ig_carousel": None, "horoscope_ig": None,
-    "ig_story": "EAHdvegfEIY", "horoscope_story": None, "ig_reel_cover": "EAHdvc0SNUY",
+    # layout upgrade only; the Canva brand templates of 2026-12-14 were replaced by the CLICHÉ masters (2026-12-24)
+    "ig_post": None, "sponsored_ig": None, "ig_carousel": None, "horoscope_ig": None,
+    "ig_story": None, "horoscope_story": None, "ig_reel_cover": None,
 }
 
 
@@ -288,6 +285,7 @@ AGENT_UPGRADES = [
     ("quality_control", "Linkovi proizvoda — 2026-12-18"),
     ("content_writer", "Vrste tekstova, prirodan uvod, bez izmišljenih utisaka — 2026-12-21"),
     ("quality_control", "Ton, dužina po vrsti teksta, bez dopisivanja radi broja reči — 2026-12-21"),
+    ("designer", "CLICHÉ master šabloni za mreže, čista naslovna portala preko celog formata — 2026-12-24"),
 ]
 # Only the LAST entry of an agent can create a version (its file is what the repository holds now). Earlier entries
 # that were never recorded (two releases deployed at once) are marked applied without a version, so an old note can

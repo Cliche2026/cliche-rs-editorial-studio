@@ -1,0 +1,285 @@
+"""Owner 2026-12-24: Nina uses the owner's CLICHÉ masters in Canva (a new copy per post, the master untouched), the
+portal cover is the clean photo alone, the owner's upload says whose the photo is, single visuals can be made again,
+and Canva use is recorded and limited. Every Canva call is a mock: nothing leaves this machine, no paid AI call."""
+import io
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+from psycopg.types.json import Jsonb
+
+from app import db
+from app.agents import handlers as h
+from app.main import app
+from app.services import canva_masters, master_look, publishing, storage
+
+c = TestClient(app)
+
+
+def _img(w, h_, color=(90, 110, 130), fmt="JPEG") -> bytes:
+    b = io.BytesIO()
+    Image.new("RGB", (w, h_), color).save(b, fmt)
+    return b.getvalue()
+
+
+def _busy(w=1080, h_=1350) -> bytes:
+    """A bright, busy photo (stripes): white text would not read on it."""
+    small = Image.new("RGB", (w // 12, h_ // 12), (245, 240, 230))
+    px = small.load()
+    for y in range(small.height):
+        for x in range(small.width):
+            if (x + y) % 2:
+                px[x, y] = (30, 30, 30)
+    im = small.resize((w, h_), Image.NEAREST)
+    b = io.BytesIO()
+    im.save(b, "JPEG")
+    return b.getvalue()
+
+
+def _owner():
+    from app.security import hash_password
+    u = db.one("""insert into app_users(email, name, password_hash, role) values ('owner-masters@test.rs', 'V', %s, 'owner')
+                  on conflict (email) do update set name = 'V' returning *""", [hash_password("Lozinka-123")])
+    r = c.post("/api/auth/login", json={"email": u["email"], "password": "Lozinka-123"})
+    return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
+_made: list[str] = []
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _keep_daily_limits():
+    """Mock agent runs made here must not use up today's limits of the tests that follow."""
+    start = db.val("select now()")
+    yield
+    db.exec("update agent_runs set created_at = created_at - interval '1 day' where created_at >= %s", [start])
+
+
+@pytest.fixture(autouse=True)
+def _out_of_the_pipeline():
+    """These articles must not be picked up by the pipeline or the newsroom meeting in later tests."""
+    yield
+    for aid in _made:
+        db.exec("update articles set state = 'rejected' where id = %s and state in ('social_prep', 'awaiting_approval')", [aid])
+    _made.clear()
+
+
+def _article(state="social_prep", title="Zimski kaputi") -> str:
+    cat = db.val("select id from categories where slug = 'moda'")
+    a = db.one("insert into articles(kind, title, category_id, state) values ('article', %s, %s, %s) returning id",
+               [title, cat, state])
+    v = db.one("""insert into article_versions(article_id, version_no, author_kind, headline, intro, body_md, slug, seo_title,
+                  meta_description) values (%s, 0, 'agent', %s, 'Uvod o kaputima.', 'Tekst.', %s, 'SEO', 'Meta') returning id""",
+               [a["id"], title, "kaputi-" + str(a["id"])[:8]])
+    db.exec("update articles set current_version_id = %s where id = %s", [v["id"], a["id"]])
+    _made.append(str(a["id"]))
+    return str(a["id"])
+
+
+@pytest.fixture
+def canva(monkeypatch):
+    """Canva 'live', every master fill recorded; Telegram etc. stay as they are."""
+    sent = []
+    real = h.is_live
+    monkeypatch.setattr(h, "is_live", lambda k: True if k == "canva" else real(k))
+
+    def fill(design_id, texts, media, title, *, export="png", width=None, height=None, agent=""):
+        sent.append({"design": design_id, "texts": texts, "media": media, "export": export})
+        m = next(m for m in canva_masters.MASTERS.values() if m["design_id"] == design_id)
+        return [_img(*m["size"], color=(200, 30, 30), fmt="PNG") for _ in range(m["pages"])], f"DCOPY{len(sent):06d}"
+    monkeypatch.setattr(h.canva_ad, "fill_master", fill)
+    db.exec("delete from cost_events where provider = 'canva'")
+    yield sent
+    db.exec("delete from cost_events where provider = 'canva'")
+    db.exec("delete from settings where key in ('canva_limits', 'canva_masters')")
+
+
+# ------------------------------------------------------------------ central configuration
+def test_fields_follow_each_master_and_ids_change_only_in_settings():
+    assert canva_masters.fields("ig_post", {"title": "Naslov", "category": "Moda", "body": "x"}) == {"TITLE": "Naslov", "KICKER": "MODA"}
+    car = canva_masters.fields("ig_carousel", {"title": "A", "category": "Lepota", "body_title": "B", "body": "C", "title2": "D"})
+    assert car == {"TITLE": "A", "KICKER": "LEPOTA", "BODY_TITLE": "B", "BODY": "C", "TITLE2": "D"}
+    assert len(canva_masters.fields("ig_carousel", {"body": "reč " * 200})["BODY"]) <= 300
+    assert canva_masters.master_for("horoscope_ig") is None          # horoscope cards stay on the Studio's text cards
+    db.set_setting("canva_masters", {"ig_post": "DAHnewmast1", "ig_story": "nije-id", "web_featured": "DAHxxxxxxxx"})
+    try:
+        assert canva_masters.master_for("ig_post")["design_id"] == "DAHnewmast1"
+        assert canva_masters.master_for("ig_story")["design_id"] == "DAHerPmFms8"   # invalid ID ignored
+        assert canva_masters.master_for("web_featured") is None                      # no master for the portal cover
+    finally:
+        db.exec("delete from settings where key = 'canva_masters'")
+
+
+def test_reels_and_tiktok_text_stays_outside_the_apps_controls():
+    for key in ("reels_video", "tiktok_video", "ig_reel_cover", "tiktok_cover"):
+        m = canva_masters.master_for(key)
+        assert canva_masters.text_in_safe_zone(m), key
+    bad = {**canva_masters.master_for("reels_video"), "text_zone": (0.80, 0.95)}
+    assert not canva_masters.text_in_safe_zone(bad)
+
+
+def test_gradient_only_where_the_text_would_not_read():
+    calm, rep = master_look.prepare_photo(_img(1200, 1500, (40, 45, 50)), "ig_post")
+    assert rep["scrim"] == 0 and Image.open(io.BytesIO(calm)).size == (1080, 1350)
+    _, rep = master_look.prepare_photo(_busy(), "ig_post")
+    assert rep["scrim"] > 0 and rep["after"]["mean"] < rep["mean"]
+    top = Image.open(io.BytesIO(master_look.prepare_photo(_busy(), "ig_post")[0])).convert("L").crop((0, 0, 1080, 300))
+    orig = Image.open(io.BytesIO(_busy())).convert("L").crop((0, 0, 1080, 300))
+    assert abs(sum(top.getdata()) / 324000 - sum(orig.getdata()) / 324000) < 8   # the photo itself stays untouched above
+
+
+def test_local_carousel_has_photo_burgundy_text_and_second_photo():
+    pages = master_look.render_local("ig_carousel", {"TITLE": "A", "KICKER": "MODA", "BODY_TITLE": "B", "BODY": "C", "TITLE2": "D"},
+                                     {"IMAGE": _img(1080, 1350, (20, 120, 20)), "IMAGE2": _img(1080, 1350, (20, 20, 160))})
+    assert len(pages) == 3
+    ims = [Image.open(io.BytesIO(p)).convert("RGB") for p in pages]
+    assert all(im.size == (1080, 1350) for im in ims)
+    assert ims[0].getpixel((20, 400))[1] > 100 and ims[2].getpixel((20, 400))[2] > 120
+    assert ims[1].getpixel((20, 400)) == (0x4A, 0x29, 0x2D)                          # bordo #4A292D
+
+
+# ------------------------------------------------------------------ portal cover and the owner's upload
+def test_upload_gives_a_clean_full_bleed_cover_without_panel():
+    hdr, aid = _owner(), _article("awaiting_approval")
+    up = c.post(f"/api/articles/{aid}/assets", headers=hdr, files={"file": ("x.jpg", _img(2400, 1600, (30, 90, 160)), "image/jpeg")})
+    assert up.status_code == 200, up.text
+    a = db.one("select * from visual_assets where article_id = %s and active and format = 'web_featured'", [aid])
+    im = Image.open(io.BytesIO(storage.read(a["storage_path"]))).convert("RGB")
+    assert im.size == (1600, 900) and a["mime"] == "image/jpeg" and not a["third_party"]
+    for x in (10, 800, 1590):        # the photo reaches every edge: no beige panel, no title card
+        r, g, b = im.getpixel((x, 450))
+        assert b > 140 and r < 60, (x, im.getpixel((x, 450)))
+    assert storage.resolve(f"assets/{aid}/photo.png")       # her own photo may go on the social cards
+    small = c.post(f"/api/articles/{aid}/assets", headers=hdr, files={"file": ("s.jpg", _img(1400, 900), "image/jpeg")})
+    assert small.status_code == 400 and "premala" in small.json()["detail"]   # never upscaled
+    assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_featured'", [aid]) == 1
+
+
+def test_someone_elses_photo_needs_source_rights_and_never_reaches_social():
+    hdr, aid = _owner(), _article("awaiting_approval")
+    storage.save(f"assets/{aid}/photo.png", _img(1200, 1500, fmt="PNG"))   # an older own photo
+    f = {"file": ("x.jpg", _img(1920, 1080), "image/jpeg")}
+    assert c.post(f"/api/articles/{aid}/assets?ownership=third_party", headers=hdr, files=f).status_code == 400
+    up = c.post(f"/api/articles/{aid}/assets?ownership=third_party&source_page=https://brend.test/press/1",
+                headers=hdr, files={"file": ("x.jpg", _img(1920, 1080), "image/jpeg")})
+    assert up.status_code == 200, up.text
+    need = publishing.photos_needing_rights(aid)
+    assert len(need) == 1 and need[0]["source_page_url"] == "https://brend.test/press/1" and "brend.test" in need[0]["label"]
+    assert storage.resolve(f"assets/{aid}/photo.png") is None
+
+
+def test_photo_uploaded_before_the_choice_is_not_reposted(canva):
+    aid = _article()
+    storage.save(f"assets/{aid}/photo.png", _img(1200, 1500, fmt="PNG"))
+    db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, origin, license, content_hash, is_primary)
+               values (%s, 'web_featured', 1600, 900, 'assets/legacy.png', 'owner_upload', 'vlasnik', 'h', true)""", [aid])
+    h.prepare_social(aid)
+    assert not canva     # no photo -> nothing to Canva; the master layout is drawn by the Studio
+    meta = db.val("select meta from articles where id = %s", [aid])
+    assert "pre izbora" in meta["social_note"]
+
+
+# ------------------------------------------------------------------ social package from the masters
+def _with_photos(aid):
+    storage.save(f"assets/{aid}/photo.png", _img(1200, 1500, (20, 120, 20), fmt="PNG"))
+    path, hsh = storage.save(f"assets/{aid}/inline-ai.jpg", _img(1536, 1024, (20, 20, 160)))
+    db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin, license, content_hash, placement)
+               values (%s, 'web_inline', 1536, 1024, %s, 'image/jpeg', 'ai_generated', 'AI', %s, 'Prvi deo')""", [aid, path, hsh])
+
+
+def test_package_uses_a_new_master_copy_per_post_and_a_three_card_carousel(canva):
+    aid = _article()
+    _with_photos(aid)
+    h.prepare_social(aid)
+    designs = {x["design"] for x in canva}
+    assert {"DAHerL2_MB0", "DAHerPmFms8", "DAHerYVsXJs", "DAHerL0t0N0"} <= designs
+    car = next(x for x in canva if x["design"] == "DAHerL0t0N0")
+    assert set(car["media"]) == {"IMAGE", "IMAGE2"} and car["texts"]["KICKER"] == "MODA"
+    post = db.one("select * from social_posts where article_id = %s and channel = 'instagram_carousel' and state <> 'rejected'", [aid])
+    assert len(post["asset_ids"]) == 3
+    tt = db.one("select * from social_posts where article_id = %s and channel = 'tiktok' and state <> 'rejected'", [aid])
+    assert db.val("select render_report->'input'->>'template' from visual_assets where id = %s", [tt["asset_ids"][0]]) == "tiktok_cover"
+    n = db.val("select count(*) from cost_events where provider = 'canva' and kind = 'tool'")
+    assert n == len(canva) and db.val("select sum(cost_eur) from cost_events where provider = 'canva'") == 0
+
+
+def test_unchanged_content_reuses_the_visual_instead_of_calling_canva_again(canva):
+    aid = _article()
+    _with_photos(aid)
+    h.prepare_social(aid)
+    first = len(canva)
+    photo = storage.read(f"assets/{aid}/photo.png")
+    a1 = h._render_asset(aid, "ig_post", {"category": "Moda", "title": "Isto"}, photo, "")
+    a2 = h._render_asset(aid, "ig_post", {"category": "Moda", "title": "Isto"}, photo, "")
+    assert len(canva) == first + 1 and a1["storage_path"] == a2["storage_path"] and a2["render_report"]["reused"]
+    h._render_asset(aid, "ig_post", {"category": "Moda", "title": "Drugo"}, photo, "")
+    assert len(canva) == first + 2
+
+
+def test_one_visual_is_made_again_alone(canva):
+    hdr, aid = _owner(), _article()
+    _with_photos(aid)
+    h.prepare_social(aid)
+    feed = db.one("select * from social_posts where article_id = %s and channel = 'instagram_feed' and state <> 'rejected'", [aid])
+    old_id = feed["asset_ids"][0]
+    before = len(canva)
+    r = c.post(f"/api/visual-assets/{old_id}/regenerate", headers=hdr, json={"title": "Novi naslov"})
+    assert r.status_code == 200, r.text
+    assert len(canva) == before + 1 and canva[-1]["texts"]["TITLE"] == "Novi naslov"   # one Canva call, no agent
+    feed2 = db.one("select * from social_posts where id = %s", [feed["id"]])
+    assert str(feed2["asset_ids"][0]) == r.json()["asset_id"] and feed2["version_no"] == feed["version_no"] + 1
+    assert not db.val("select active from visual_assets where id = %s", [old_id])
+    assert c.post(f"/api/visual-assets/{old_id}/regenerate", headers=hdr).status_code == 404   # already replaced
+
+
+def test_daily_limit_switches_to_the_studios_own_drawing_and_tells_once(canva):
+    db.set_setting("canva_limits", {"daily_autofills": 0})
+    db.exec("delete from notifications where title = 'Dnevni limit za Canvu je dostignut'")
+    photo = _img(1200, 1500, fmt="PNG")
+    _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, photo)
+    _, data, origin2 = h._render_png("ig_story", {"category": "Moda", "title": "T"}, photo)
+    assert origin == origin2 == "template_render" and not canva
+    assert db.val("select count(*) from notifications where title = 'Dnevni limit za Canvu je dostignut'") == 1
+    db.exec("delete from notifications where title = 'Dnevni limit za Canvu je dostignut'")
+
+
+def test_third_party_photo_never_goes_to_canva(canva):
+    aid = _article()
+    a = h._render_asset(aid, "ig_post", {"category": "Moda", "title": "T"}, _img(1200, 1500, fmt="PNG"), "",
+                        photo_source={"page_url": "https://brend.test/p", "host": "brend.test"})
+    assert not canva and a["origin"] == "template_render" and a["third_party"]
+
+
+# ------------------------------------------------------------------ Reels / TikTok video from her clean clip
+def test_clean_video_needs_live_canva_and_goes_into_the_vertical_master(canva, monkeypatch):
+    hdr, aid = _owner(), _article("awaiting_approval")
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+    real = h.is_live
+    monkeypatch.setattr("app.adapters.base.is_live", lambda k: False if k == "canva" else real(k))
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
+               files={"file": ("clip.mp4", mp4, "video/mp4")})
+    assert r.status_code == 409 and not canva            # nothing simulated without Canva
+    monkeypatch.setattr("app.adapters.base.is_live", lambda k: True if k == "canva" else real(k))
+    monkeypatch.setattr(h.canva_ad, "fill_master", lambda did, texts, media, title, **k:
+                        canva.append({"design": did, "texts": texts, "media": media, "export": k.get("export")}) or ([b"MP4DATA"], "DVIDEO00001"))
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "tiktok_video"},
+               files={"file": ("clip.mp4", mp4, "video/mp4")})
+    assert r.status_code == 200, r.text
+    sent = canva[-1]
+    assert sent["design"] == "DAHerYVsXJs" and sent["export"] == "mp4" and sent["media"]["IMAGE"][1] == "video"
+    assert sent["texts"] == {"TITLE": "Zimski kaputi", "KICKER": "MODA"}
+    row = db.one("select * from visual_assets where id = %s", [r.json()["asset_id"]])
+    assert row["mime"] == "video/mp4" and storage.read(row["storage_path"]) == b"MP4DATA"
+    bad = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
+                 files={"file": ("x.mp4", b"not a video", "video/mp4")})
+    assert bad.status_code == 400
+
+
+def test_no_credentials_in_template_answers():
+    hdr = _owner()
+    r = c.get("/api/templates", headers=hdr)
+    assert r.status_code == 200
+    body = r.text.lower()
+    assert "secret" not in body and "token" not in body and "client_id" not in body
+    ig = next(t for t in r.json() if t["key"] == "ig_post")
+    assert ig["canva_master"]["design_id"] == "DAHerL2_MB0" and ig["engine"] == "internal"
