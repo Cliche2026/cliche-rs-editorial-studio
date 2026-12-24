@@ -37,25 +37,46 @@ def cover_crop(im: Image.Image, w: int, h: int, focus_y: float = 0.4) -> Image.I
     return im.crop((left, top, left + w, top + h))
 
 
-def readability(im: Image.Image, zone: tuple[float, float]) -> dict:
-    """How well white text reads in the text zone: mean luminance and spread (0..1). Bright or busy = needs help."""
+MIN_CONTRAST = 3.0       # WCAG AA for large text (titles from 24 px): white text against the brighter part of the zone
+
+
+def _linear(v: float) -> float:
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def readability(im: Image.Image, zone: tuple[float, float], x: tuple[float, float] = (0.0, 1.0)) -> dict:
+    """How well white text reads where the text really sits (rows `zone`, columns `x`): mean luminance, spread, and the
+    contrast of white against the brighter quarter of the zone (75th percentile), which the text must beat."""
     y0, y1 = int(im.height * zone[0]), int(im.height * zone[1])
-    st = ImageStat.Stat(im.crop((0, y0, im.width, y1)).convert("L"))
+    x0, x1 = int(im.width * x[0]), int(im.width * x[1])
+    g = im.crop((x0, y0, x1, y1)).convert("L")
+    st = ImageStat.Stat(g)
     mean, std = st.mean[0] / 255, st.stddev[0] / 255
+    hist, total, acc, p75 = g.histogram(), g.width * g.height, 0, 255
+    for i, n in enumerate(hist):
+        acc += n
+        if acc >= total * 0.75:
+            p75 = i
+            break
+    contrast = 1.05 / (_linear(p75 / 255) + 0.05)
     need = max(0.0, min(1.0, (mean - 0.35) / 0.4 + max(0.0, std - BUSY_STD) * 2))
-    return {"mean": round(mean, 3), "spread": round(std, 3), "scrim": round(need, 2)}
+    if contrast < MIN_CONTRAST:
+        need = max(need, 0.5)
+    return {"mean": round(mean, 3), "spread": round(std, 3), "contrast": round(contrast, 2), "scrim": round(need, 2)}
 
 
-def _scrim(im: Image.Image, start: float, strength: float) -> Image.Image:
-    """Discreet vertical gradient from transparent (at `start`) to MAX_SCRIM×strength at the bottom."""
+def _scrim(im: Image.Image, start: float, strength: float, full: float | None = None) -> Image.Image:
+    """Discreet vertical gradient from transparent (at `start`) to MAX_SCRIM×strength, reached at `full` (by default
+    the bottom) and held below it, so text in the middle of a tall format gets the same help as text at the bottom."""
     if strength <= 0:
         return im
     h, w = im.height, im.width
     y0 = int(h * start)
     mask = Image.new("L", (1, h), 0)
     peak = int(MAX_SCRIM * strength)
+    y1 = int(h * full) if full else h
     for y in range(y0, h):
-        t = (y - y0) / max(1, h - y0)
+        t = min(1.0, (y - y0) / max(1, y1 - y0))
         mask.putpixel((0, y), int(peak * (t ** 1.4)))
     mask = mask.resize((w, h))
     dark = Image.new("RGB", (w, h), (12, 10, 10))
@@ -68,11 +89,18 @@ def prepare_photo(data: bytes, key: str, *, image_field: str = "IMAGE") -> tuple
     m = MASTERS[key]
     w, h = m["size"]
     im = cover_crop(_open(data), w, h)
-    zone = m["text_zone"]
-    rep = readability(im, zone)
-    if rep["scrim"] > 0:
-        im = _scrim(im, max(0.0, zone[0] - 0.18), rep["scrim"])
-        rep["after"] = readability(im, zone)
+    zone, x = m["text_zone"], m.get("text_x", (0.1, 0.9))
+    rep = readability(im, zone, x)
+    if rep["scrim"] > 0:   # the lightest gradient that makes white text readable, up to the discreet maximum
+        base, strength = im, rep["scrim"]
+        while True:
+            im = _scrim(base, max(0.0, zone[0] - 0.18), strength, full=min(1.0, zone[0] + 0.03))
+            after = readability(im, zone, x)
+            if after["contrast"] >= MIN_CONTRAST and after["spread"] <= BUSY_STD * 1.5 or strength >= 1.0:
+                break
+            strength = min(1.0, strength + 0.25)
+        rep.update(after=after, applied=round(strength, 2))
+    rep["readable"] = (rep.get("after") or rep)["contrast"] >= MIN_CONTRAST
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=92)
     return buf.getvalue(), {"field": image_field, "crop": f"{w}x{h}", **rep}
@@ -119,7 +147,8 @@ def _photo_page(img: Image.Image, key: str, title: str, kicker: str) -> bytes:
     kf = renderer.font("sans", int(W * 0.026))
     y = int(H * m["text_zone"][0])
     if title:
-        y = _text_center(d, W, y, title, tf, renderer._hex("#FFFFFF"), int(W * 0.8)) + int(H * 0.018)
+        y = _text_center(d, W, y, title.replace("\n", " "), tf, renderer._hex("#FFFFFF"),
+                         int(W * (0.76 if vertical_app else 0.8))) + int(H * 0.018)
     if kicker:
         _text_center(d, W, y, _spaced(kicker), kf, renderer._hex("#FFFFFF"), int(W * 0.9))
     return _png(img)
@@ -152,3 +181,39 @@ def render_local(key: str, texts: dict, photos: dict[str, bytes | None]) -> list
                 _text_page(key, texts.get("BODY_TITLE", ""), texts.get("BODY", "")),
                 _photo_page(_page_photo(photos.get("IMAGE2"), key), key, texts.get("TITLE2", ""), "više na cliche.rs")]
     return [_photo_page(_page_photo(photos.get("IMAGE"), key), key, texts.get("TITLE", ""), texts.get("KICKER", ""))]
+
+
+def video_readability(data: bytes, key: str, frames: int = 8) -> dict:
+    """White text over the owner's clip, checked on `frames` frames spread over the whole video (ffmpeg, when the
+    server has it). The text zone of the master is measured as for photos; Canva adds no gradient to a video, so a frame
+    where white text does not read is reported."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    if not shutil.which("ffmpeg"):
+        return {"checked": False, "why": "na serveru nema alata za čitanje kadrova videa (ffmpeg)"}
+    m = MASTERS[key]
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / "clip.mp4"
+        src.write_bytes(data)
+        try:
+            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(src)],
+                                       capture_output=True, text=True, timeout=30).stdout.strip() or 0)
+        except (ValueError, subprocess.SubprocessError):
+            dur = 0
+        if dur <= 0:
+            return {"checked": False, "why": "trajanje snimka nije pročitano"}
+        out = []
+        for i in range(frames):
+            t = dur * (i + 0.5) / frames
+            f = Path(d) / f"f{i}.jpg"
+            subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
+                            "-vf", "scale=270:480:force_original_aspect_ratio=increase,crop=270:480", "-y", str(f)],
+                           capture_output=True, timeout=30)
+            if f.exists():
+                out.append(readability(_open(f.read_bytes()), m["text_zone"], m.get("text_x", (0.1, 0.9))))
+    if not out:
+        return {"checked": False, "why": "kadrovi nisu pročitani"}
+    low = [r for r in out if r["contrast"] < MIN_CONTRAST]
+    return {"checked": True, "frames": len(out), "low": len(low), "worst_contrast": min(r["contrast"] for r in out)}

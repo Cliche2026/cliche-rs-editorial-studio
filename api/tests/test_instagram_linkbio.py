@@ -156,7 +156,7 @@ def test_social_package_gets_reel_cover_and_category(monkeypatch):
 def test_owner_canva_masters_used_for_ig_and_never_without_photo(monkeypatch):
     calls = []
     monkeypatch.setattr(h, "is_live", lambda k: True)
-    monkeypatch.setattr(h.canva_masters, "record_use", lambda *a, **k: None)
+    monkeypatch.setattr(h.canva_masters, "reserve", lambda *a, **k: True)
     monkeypatch.setattr(h.canva_ad, "fill_master", lambda did, texts, media, title, **k: calls.append((did, texts, media)) or ([b"png"], "DCOPY000001"))
     _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, _photo())
     assert origin == "canva" and data == b"png"

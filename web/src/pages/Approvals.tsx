@@ -95,7 +95,8 @@ export function ApprovalDetail() {
               <p className="text-xs text-[var(--color-muted)] mt-2">Reel se ne objavljuje automatski (nema videa). Ovu naslovnu, sa naslovom teksta na dnu, koristiš kad ga postavljaš.</p>
               <a href={data.reel_cover_url} download className="btn btn-ghost btn-sm mt-3">Preuzmi naslovnu</a>
               {Object.entries(data.videos || {}).map(([k, url]: any) => <div key={k} className="mt-3"><div className="label">{k === "reels_video" ? "Reels video" : "TikTok video"}</div>
-                <video src={url} controls className="w-48 rounded-lg border border-[var(--color-line)]" /></div>)}
+                <video src={url} controls className="w-48 rounded-lg border border-[var(--color-line)]" />
+                {art.meta?.[k]?.readability_note && <p className="text-xs text-[var(--color-warn)] mt-1">{art.meta[k].readability_note}</p>}</div>)}
               {can(u, "edit_content") && !["published", "publishing"].includes(art.state) && <CleanVideo id={id!} onDone={refresh} />}</Card>}</div>}
           {tab === "seo" && <Card>
             <dl className="grid sm:grid-cols-[160px_1fr] gap-x-4 gap-y-3 text-sm">
@@ -233,13 +234,15 @@ function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
 function CleanVideo({ id, onDone }: { id: string; onDone: () => void }) {
   const a = useAsync();
   const [target, setTarget] = useState("reels_video");
+  const [rights, setRights] = useState(false);
   return <div className="mt-3 grid gap-1.5 text-xs">
     <b>Video iz CLICHÉ mastera</b>
     <select className="input text-xs" value={target} onChange={e => setTarget(e.target.value)}><option value="reels_video">Reels</option><option value="tiktok_video">TikTok</option></select>
-    <label className="btn btn-ghost btn-sm cursor-pointer justify-center">{a.busy ? "Canva pravi video…" : "Pošalji čist snimak (MP4, bez teksta)"}
-      <input type="file" accept="video/mp4,video/quicktime" className="hidden" onChange={e => {
+    <label className="flex gap-1.5 items-center"><input type="checkbox" checked={rights} onChange={e => setRights(e.target.checked)} /> Potvrđujem da Cliché ima pravo da koristi ovaj snimak</label>
+    <label className={`btn btn-ghost btn-sm justify-center ${rights ? "cursor-pointer" : "opacity-50 pointer-events-none"}`}>{a.busy ? "Canva pravi video…" : "Pošalji čist snimak (MP4, bez teksta)"}
+      <input type="file" accept="video/mp4,video/quicktime" className="hidden" disabled={!rights} onChange={e => {
         const f = e.target.files?.[0]; if (!f) return;
-        const fd = new FormData(); fd.append("file", f); fd.append("target", target);
+        const fd = new FormData(); fd.append("file", f); fd.append("target", target); fd.append("rights_confirmed", "true");
         a.run(async () => { await api(`/api/articles/${id}/clean-video`, { method: "POST", form: fd }); onDone(); });
       }} /></label>
     <ErrorBox error={a.error} /></div>;

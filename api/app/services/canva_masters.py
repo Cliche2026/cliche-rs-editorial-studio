@@ -32,7 +32,10 @@ STORY = {"design_id": "DAHerPmFms8", "name": "CLICHÉ MASTER — Instagram Story
 # between 50% and 66% of the height, clear of the apps' top bar, right-hand buttons and bottom caption/controls.
 VERTICAL = {"design_id": "DAHerYVsXJs", "name": "CLICHÉ MASTER — Reels i TikTok (naslovna i video)", "size": (1080, 1920),
             "images": ("IMAGE",), "texts": ("TITLE", "KICKER"), "export": "png", "pages": 1,
-            "text_zone": (0.49, 0.66)}
+            "text_zone": (0.49, 0.66),
+            # the master's title box (left 120, width 840 px) reaches 0.889 of the width, under TikTok's buttons: the
+            # title is broken into lines short enough (at most 0.76 of the width, centred) to stay inside 0.12–0.88
+            "text_x": (0.111, 0.889), "title_px": 80, "wrap_title": True}
 CAROUSEL = {"design_id": "DAHerL0t0N0", "name": "CLICHÉ MASTER — Instagram Carousel", "size": (1080, 1350),
             # page 1: photo + title + category; page 2: burgundy with heading and text; page 3: second photo + text
             "images": ("IMAGE", "IMAGE2"), "texts": ("TITLE", "KICKER", "BODY_TITLE", "BODY", "TITLE2"),
@@ -51,7 +54,7 @@ MASTERS: dict[str, dict] = {
 }
 
 # Safe zones of the apps (share of a 1080x1920 frame) used to check that text never sits under their controls.
-SAFE_VERTICAL = {"top": 0.13, "bottom": 0.30, "right": 0.12}   # TikTok caption + buttons cover the most
+SAFE_VERTICAL = {"top": 0.13, "bottom": 0.30, "left": 0.12, "right": 0.12}   # TikTok caption + buttons cover the most
 _DESIGN_ID = re.compile(r"^D[A-Za-z0-9_-]{10}$")
 
 
@@ -74,7 +77,30 @@ def text_in_safe_zone(m: dict) -> bool:
     if m.get("key") not in ("reels_video", "tiktok_video", "ig_reel_cover", "tiktok_cover"):
         return True
     top, bottom = m["text_zone"]
-    return top >= SAFE_VERTICAL["top"] and bottom <= 1 - SAFE_VERTICAL["bottom"]
+    if not (top >= SAFE_VERTICAL["top"] and bottom <= 1 - SAFE_VERTICAL["bottom"]):
+        return False
+    left, right = m.get("text_x", (0.0, 1.0))
+    inside_x = left >= SAFE_VERTICAL["left"] and right <= 1 - SAFE_VERTICAL["right"]
+    return inside_x or bool(m.get("wrap_title"))   # a wider box is kept inside by breaking the title (wrap_title)
+
+
+def title_chars(m: dict) -> int:
+    """Most characters per title line so a centred line stays inside the apps' side safe zones."""
+    safe_w = (1 - SAFE_VERTICAL["left"] - SAFE_VERTICAL["right"]) * m["size"][0]
+    return max(10, int(safe_w / (0.52 * m["title_px"])))   # Playfair Display bold: ~0.52 em per character
+
+
+def wrap_title(text: str, n: int) -> str:
+    lines, cur = [], ""
+    for w in text.split():
+        if cur and len(cur) + 1 + len(w) > n:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur:
+        lines.append(cur)
+    return "\n".join(lines)
 
 
 def fields(key: str, content: dict) -> dict:
@@ -83,7 +109,10 @@ def fields(key: str, content: dict) -> dict:
     cat = (content.get("category") or content.get("kicker") or "").strip()
     vals = {"TITLE": content.get("title", ""), "KICKER": cat.upper(),
             "BODY_TITLE": content.get("body_title", ""), "BODY": content.get("body", ""), "TITLE2": content.get("title2", "")}
-    return {k: _clip(vals[k], 300 if k == "BODY" else 120) for k in m["texts"] if vals.get(k)}
+    out = {k: _clip(vals[k], 300 if k == "BODY" else 120) for k in m["texts"] if vals.get(k)}
+    if m.get("wrap_title") and out.get("TITLE"):
+        out["TITLE"] = wrap_title(out["TITLE"], title_chars(m))
+    return out
 
 
 def _clip(s: str, n: int) -> str:
@@ -108,6 +137,25 @@ def used_today() -> int:
                      and created_at >= date_trunc('day', now())""") or 0
 
 
+def reserve(key: str, design_id: str, *, run_id: str | None = None) -> bool:
+    """Atomically checks today's limit and records one attempt (control of PR 41, round 2): a transaction-wide
+    advisory lock serialises all reservations, so parallel requests can never go over the limit. False (and one
+    notice a day) once the limit is reached."""
+    from . import budget
+    with db.tx() as c:
+        c.execute("select pg_advisory_xact_lock(hashtext('canva_daily_quota'))")
+        used = c.execute("""select count(*) n from cost_events where provider = 'canva' and kind = 'tool'
+                            and created_at >= date_trunc('day', now())""").fetchone()["n"]
+        ok = used < limits()["daily_autofills"]
+        if ok:
+            budget.record_cost(run_id=run_id, agent_key="designer", provider="canva", model=f"master:{design_id}", kind="tool",
+                               units={"autofill": 1, "template": key}, est=0, cost=0, is_test=False, note=f"{key}: pokušaj",
+                               conn=c)
+    if not ok:
+        allowed()   # sends the once-a-day notice
+    return ok
+
+
 def allowed() -> bool:
     """False once today's Canva autofills reach the owner's limit (Podešavanja → canva_limits): the Studio then draws
     the same master layout itself, and she is told once a day."""
@@ -119,11 +167,3 @@ def allowed() -> bool:
         notify.send("Dnevni limit za Canvu je dostignut", f"Do kraja dana vizuale crta Studio (limit "
                     f"{limits()['daily_autofills']} popunjavanja dnevno, Podešavanja → canva_limits).", "warning", "/visuals")
     return False
-
-
-def record_use(key: str, design_id: str, new_design: str = "", pages: int = 0, *, run_id: str | None = None) -> None:
-    """One row per Canva autofill + export ATTEMPT, written before the call (a failed one counts towards the limit too):
-    the Budget page shows how many were made (Canva Pro: no per-call price)."""
-    from . import budget
-    budget.record_cost(run_id=run_id, agent_key="designer", provider="canva", model=f"master:{design_id}", kind="tool",
-                       units={"autofill": 1, "template": key}, est=0, cost=0, is_test=False, note=f"{key}: pokušaj")

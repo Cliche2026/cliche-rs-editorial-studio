@@ -518,7 +518,7 @@ def _canva_live(monkeypatch) -> list:
     real = h.is_live
     monkeypatch.setattr(h, "is_live", lambda key: True if key == "canva" else real(key))
 
-    def fill(design_id, texts, media, title, *, export="png", width=None, height=None, agent=""):
+    def fill(design_id, texts, media, title, *, export="png", width=None, height=None, agent="", **k):
         sent.append({"template": design_id, "image": media.get("IMAGE"), "texts": texts})
         return [_img(width or 1080, height or 1350, fmt="PNG")], "DCOPY000001"
     monkeypatch.setattr(canva_ad, "fill_master", fill)
@@ -554,7 +554,7 @@ def test_own_photo_cover_is_clean_and_its_social_cards_use_the_canva_master(monk
     """Owner 2026-12-24: the portal cover is the photo alone (no Canva, no panel); Cliché's own photo still goes to the
     social cards through a NEW copy of her CLICHÉ master when Canva is live."""
     sent = _canva_live(monkeypatch)
-    monkeypatch.setattr(h.canva_masters, "record_use", lambda *a, **k: None)
+    monkeypatch.setattr(h.canva_masters, "reserve", lambda *a, **k: True)
     a = db.one("insert into articles(kind, title, state) values ('article', 'Zima u gradu', 'social_prep') returning id")
     vid = db.val("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description)
                     values (%s, 0, 'agent', 'Zima u gradu', 'Uvod.\n\n## Prvi deo\n\nTekst.', %s, 'S', 'M') returning id""",

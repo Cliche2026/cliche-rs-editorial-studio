@@ -836,13 +836,16 @@ def _render_pages(template_key: str, content: dict, photos: dict[str, bytes | No
         prepared[field], report[field] = master_look.prepare_photo(raw, template_key, image_field=field)
     have_all = all(prepared.get(f) is not None for f in m["images"])
     w, h = m["size"]
-    if canva_ok and have_all and is_live("canva") and canva_masters.allowed():
-        # control of PR 41, 5a: the attempt is counted BEFORE the call, so failures count towards the limit too
-        canva_masters.record_use(template_key, m["design_id"], "", 0, run_id=run_id)
+    missing_text = [k for k in m["texts"] if not texts.get(k)]
+    if missing_text:
+        report["canva_skipped"] = "nedostaje tekst za: " + ", ".join(missing_text)   # Canva would keep its sample text
+    # control of PR 41: one atomic reservation of today's quota per attempt (failures count; parallel calls can't exceed)
+    if canva_ok and have_all and not missing_text and is_live("canva") and canva_masters.reserve(template_key, m["design_id"], run_id=run_id):
         try:
             media = {f: (prepared[f], "image", f"{template_key}-{f.lower()}.jpg") for f in m["images"]}
             pages, new_id = canva_ad.fill_master(m["design_id"], texts, media, content.get("title") or "Cliché",
-                                                  export="png", width=w, height=h, agent="designer")
+                                                  export="png", width=w, height=h, agent="designer",
+                                                  required_texts=m["texts"], pages=m["pages"])
             return tpl, pages, "canva", {**report, "canva_design": new_id}
         except Exception as e:  # noqa: BLE001  one bounded try; the Studio's own drawing takes over
             notify.send("Canva nije uspela — vizual je nacrtao Studio", str(e)[:300], "warning", "/visuals")
@@ -1853,6 +1856,18 @@ def drop_social_photo(article_id: str, *, conn=None) -> None:
     db.exec("update articles set meta = meta - 'social_photo' where id = %s", [article_id], conn)
 
 
+def _src_path(article_id: str, data: bytes | None) -> str | None:
+    """An unchanging copy (by hash) of a photo a visual is made from, so the visual records its photo (horoscope cards
+    too) and can be made again from the very same one."""
+    if data is None:
+        return None
+    import hashlib
+    path = f"assets/{article_id}/social-src-{hashlib.sha256(data).hexdigest()[:24]}.png"
+    if not storage.resolve(path):
+        storage.save(path, data)
+    return path
+
+
 def social_photo(article_id: str) -> tuple[bytes, str] | None:
     """Cliché's own photo for the social cards, or None. Unknown origin (no record, or a file that is not the recorded
     one) is never used. Returns the bytes and an unchanging copy's path (by hash), which a visual keeps as its input."""
@@ -1865,10 +1880,7 @@ def social_photo(article_id: str) -> tuple[bytes, str] | None:
     sha = hashlib.sha256(data).hexdigest()
     if not (isinstance(rec, dict) and rec.get("own") is True and rec.get("sha256") == sha):
         return None
-    path = f"assets/{article_id}/social-src-{sha[:24]}.png"
-    if not storage.resolve(path):
-        storage.save(path, data)
-    return data, path
+    return data, _src_path(article_id, data)
 
 
 def _weekly_horoscope(a: dict, v: dict) -> dict | None:
@@ -2076,9 +2088,15 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     hw = _weekly_horoscope(a, v)
     if hw:   # owner 2026-12-14: the weekly horoscope is humorous, and so are its posts
         art.update({"ton": "šaljiv i duhovit, sa ukusom (nedeljni horoskop)", "tema": (hw.get("theme") or {}).get("title", "")})
-    res = run_agent("social_media", task={"article": art, "body_excerpt": v["body_md"][:2500]}, trigger=trigger, user_id=user_id,
+    task = {"article": art, "body_excerpt": v["body_md"][:2500]}
+    # control of PR 41 (round 2), point 1: the same input to the same agent version reuses its earlier result
+    # (no new paid call); a changed text, headline, category or agent version makes a new one
+    import hashlib
+    ver = db.val("select active_version_id from agents where key = 'social_media'")
+    ikey = "social:" + hashlib.sha256(json.dumps({"t": task, "v": str(ver)}, sort_keys=True, default=str).encode()).hexdigest()
+    res = run_agent("social_media", task=task, trigger=trigger, user_id=user_id,
                     task_kind="social", knowledge_query="društvene mreže ton", mock_context={"article": art},
-                    workflow_execution_id=execution_id)
+                    workflow_execution_id=execution_id, idempotency_key=ikey)
     o = res.output
     spec = a["design_spec"] or {}
     pal = spec.get("palette", "ivory")
@@ -2102,7 +2120,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
                     [article_id, channel, caption, hashtags, _j(slides), art["url"], res.run_id, a["is_test"]])
         ids = [str(x["id"]) for x in assets(str(sp["id"]))] if assets else \
             [str(_render_asset(article_id, tk, c, ph, c.get("title", ""), social_post_id=str(sp["id"]), run_id=res.run_id,
-                               photo_path=photo_path if ph is not None and ph is photo else None)["id"])
+                               photo_path=_src_path(article_id, ph))["id"])
              for tk, c, ph in renders]
         db.exec("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, sp["id"]])
         created.append(str(sp["id"]))
@@ -2143,8 +2161,9 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         if photo is not None and second:
             mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
             last = slides[-1] if len(slides) > 2 else {}
-            cc = {"category": category, "title": title, "body_title": mid.get("title", ""),
-                  "body": mid.get("text", "") or v.get("intro") or "", "title2": last.get("title") or last.get("text") or ""}
+            cc = {"category": category, "title": title, "body_title": mid.get("title") or v.get("subtitle") or title,
+                  "body": mid.get("text", "") or v.get("intro") or title,
+                  "title2": last.get("title") or last.get("text") or v.get("subtitle") or title}
             cslides = [{"title": title, "text": ""}, {"title": cc["body_title"], "text": cc["body"]},
                        {"title": cc["title2"], "text": "Više na cliche.rs"}]
             post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), cslides, [],

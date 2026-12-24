@@ -194,7 +194,8 @@ def design_dataset(design_id: str, *, agent: str) -> dict:
 
 
 def fill_master(design_id: str, texts: dict, media: dict, title: str, *, export: str = "png", width: int | None = None,
-                height: int | None = None, agent: str) -> tuple[list[bytes], str]:
+                height: int | None = None, agent: str, required_texts: tuple | list = (), pages: int | None = None
+                ) -> tuple[list[bytes], str]:
     """Owner 2026-12-24: a NEW design from a master (autofill "create_from_design"); the master itself is never
     changed. texts: {FIELD: text}; media: {FIELD: (bytes, "image"|"video", name)}. Only fields the master really has
     are sent; a missing photo/video field is an error, never silently dropped. Returns the exported files and the new
@@ -204,6 +205,10 @@ def fill_master(design_id: str, texts: dict, media: dict, title: str, *, export:
     missing = [k for k in media if available.get(k, {}).get("type") != "image"]
     if missing:
         raise DefiniteFailure(f"canva master {design_id} nema polje za fotografiju/video: {', '.join(missing)}")
+    # control of PR 41 (round 2): a required text field missing from the master is an error, never a sample text left
+    no_text = [k for k in required_texts if available.get(k, {}).get("type") != "text"]
+    if no_text:
+        raise DefiniteFailure(f"canva master {design_id} nema obavezno tekstualno polje: {', '.join(no_text)}")
     data: dict = {k: {"type": "text", "text": v} for k, v in texts.items() if v and available.get(k, {}).get("type") == "text"}
     for k, (blob, kind, name) in media.items():
         data[k] = {"type": kind, "asset_id": upload_asset(name, blob, agent=agent)}
@@ -211,4 +216,9 @@ def fill_master(design_id: str, texts: dict, media: dict, title: str, *, export:
                                           "data": data})["job"]
     done = _poll(f"/autofills/{job['id']}", tries=60)
     new_id = done["result"]["design"]["id"]
-    return export_design(new_id, export, width, height, agent=agent), new_id
+    files = export_design(new_id, export, width, height, agent=agent)
+    if pages and export == "png":   # e.g. the carousel: exactly its pages, and each one different
+        import hashlib
+        if len(files) != pages or len({hashlib.sha256(f).hexdigest() for f in files}) != pages:
+            raise DefiniteFailure(f"canva kopija {new_id}: očekivano {pages} različitih strana, dobijeno {len(files)}")
+    return files, new_id

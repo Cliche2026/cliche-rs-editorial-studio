@@ -391,16 +391,20 @@ MAX_VIDEO_BYTES = 200 * 1024 * 1024
 
 
 @router.post("/articles/{aid}/clean-video")
-def clean_video(aid: str, target: str = Form("reels_video"), file: UploadFile = File(...),
-                user: dict = Depends(require("edit_content"))):
+def clean_video(aid: str, target: str = Form("reels_video"), rights_confirmed: bool = Form(False),
+                file: UploadFile = File(...), user: dict = Depends(require("edit_content"))):
     """Owner 2026-12-24: Reels/TikTok video from the CLICHÉ master. She uploads a CLEAN clip (no text in the picture);
     Canva puts it into a new copy of the master with the article's title, category and logo, and exports MP4 for review.
     Only with Canva live: the Studio makes no video itself, so nothing is simulated. A plain (not async) route: FastAPI
-    runs it in a worker thread, so the Studio keeps answering while Canva works (control of PR 41, point 4)."""
+    runs it in a worker thread, so the Studio keeps answering while Canva works (control of PR 41, point 4).
+    Round 2: she confirms her right to use the clip; the claim holds until the record is written; the article's
+    state and version are checked again just before writing; the text's readability is checked on frames."""
     from ..adapters.base import is_live
     from ..services import canva_masters
     if target not in ("reels_video", "tiktok_video"):
         raise HTTPException(400, "target: reels_video ili tiktok_video")
+    if not rights_confirmed:
+        raise HTTPException(400, "Potvrdi da Cliché ima pravo da koristi ovaj snimak (sopstveni ili licenciran).")
     a = db.one("select a.*, c.name_sr category from articles a left join categories c on c.id = a.category_id where a.id = %s", [aid])
     if not a:
         raise HTTPException(404, "article_not_found")
@@ -416,36 +420,58 @@ def clean_video(aid: str, target: str = Form("reels_video"), file: UploadFile = 
     m = canva_masters.master_for(target)
     if not canva_masters.text_in_safe_zone(m):
         raise HTTPException(409, "Tekst u masteru je u zoni koju pokrivaju kontrole aplikacije; popravi master.")
-    if not canva_masters.allowed():
-        raise HTTPException(429, "Dnevni limit za Canvu je dostignut (Podešavanja → canva_limits).")
-    v = db.one("select headline from article_versions where id = %s", [a["current_version_id"]])
+    from ..services import master_look
+    look = master_look.video_readability(data, target)
+    if look.get("checked") and look["low"]:
+        raise HTTPException(422, f"Beli tekst ne bi bio čitljiv u {look['low']} od {look['frames']} proverenih kadrova "
+                                 "(svetao ili šaren deo kadra gde stoji naslov). Izaberi snimak sa mirnijim srednjim delom.")
+    version = a["current_version_id"]
+    v = db.one("select headline from article_versions where id = %s", [version])
     spec = a["design_spec"] or {}
     content = {"title": spec.get("overlay_title") or v["headline"].replace("[TEST] ", ""), "category": a["category"] or ""}
     texts = canva_masters.fields(target, content)
     if not h._claim(aid, "video"):
         raise HTTPException(409, "Video za ovaj tekst se već pravi; sačekaj da se završi.")
+    path = None
     try:
-        canva_masters.record_use(target, m["design_id"], "", 0)   # the attempt counts, even if Canva fails
-        files, new_id = h.canva_ad.fill_master(m["design_id"], texts, {"IMAGE": (data, "video", f"{target}.mp4")},
-                                               content["title"], export="mp4", width=1080, height=1920, agent="designer")
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(502, f"Canva nije napravila video: {str(e)[:200]}")
+        if not canva_masters.reserve(target, m["design_id"]):   # atomic: the attempt counts, even if Canva fails
+            raise HTTPException(429, "Dnevni limit za Canvu je dostignut (Podešavanja → canva_limits).")
+        try:
+            files, new_id = h.canva_ad.fill_master(m["design_id"], texts, {"IMAGE": (data, "video", f"{target}.mp4")},
+                                                   content["title"], export="mp4", width=1080, height=1920, agent="designer",
+                                                   required_texts=m["texts"])
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"Canva nije napravila video: {str(e)[:200]}")
+        tpl = db.one("select * from design_templates where key = %s", [target])
+        path, hsh = storage.save(f"assets/{aid}/{target}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.mp4", files[0])
+        with db.tx() as c:
+            now = c.execute("select state::text, current_version_id from articles where id = %s for update", [aid]).fetchone()
+            if now["state"] in ("publishing", "published", "rejected") or now["current_version_id"] != version:
+                raise HTTPException(409, "Tekst se u međuvremenu promenio (nova verzija ili objava); video nije sačuvan.")
+            c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
+                         and format = %s""", [aid, target])
+            row = c.execute("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, mime, origin,
+                               license, credit, alt_text, content_hash, render_report)
+                               values (%s,%s,%s,1080,1920,%s,'video/mp4','canva',
+                                       'snimak Cliché — pravo korišćenja potvrdila vlasnica','Cliché',%s,%s,%s)
+                               returning id""",
+                            [aid, tpl["id"] if tpl else None, target, path, content["title"], hsh,
+                             Jsonb({"master": m["design_id"], "canva_design": new_id, "texts": sorted(texts),
+                                    "rights_confirmed_by": str(user["id"]), "readability": look,
+                                    "for_version": str(version)})]).fetchone()
+            note = None if look.get("checked") else ("Čitljivost teksta tokom videa nije automatski proverena ("
+                                                       + look.get("why", "") + "); pogledaj ceo video pre odobravanja.")
+            c.execute("update articles set meta = meta || %s where id = %s",
+                      [Jsonb({target: {"path": path, "asset_id": str(row["id"]), "readability_note": note}}), aid])
+            db.audit("user", str(user["id"]), "video.made_from_master", "article", aid,
+                     {"target": target, "rights_confirmed": True}, conn=c)
+    except Exception:
+        if path and (f := storage.resolve(path)):
+            f.unlink()
+        raise
     finally:
         h._release(aid, "video")
-    tpl = db.one("select * from design_templates where key = %s", [target])
-    path, hsh = storage.save(f"assets/{aid}/{target}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.mp4", files[0])
-    with db.tx() as c:
-        c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
-                     and format = %s""", [aid, target])
-        row = c.execute("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, mime, origin,
-                           license, credit, alt_text, content_hash, render_report)
-                           values (%s,%s,%s,1080,1920,%s,'video/mp4','canva','Cliché (snimak vlasnika)','Cliché',%s,%s,%s)
-                           returning id""",
-                        [aid, tpl["id"] if tpl else None, target, path, content["title"], hsh,
-                         Jsonb({"master": m["design_id"], "canva_design": new_id, "texts": sorted(texts)})]).fetchone()
-        c.execute("update articles set meta = meta || %s where id = %s",
-                  [Jsonb({target: {"path": path, "asset_id": str(row["id"])}}), aid])
-    return {"ok": True, "asset_id": str(row["id"]), "url": media_url(path)}
+    return {"ok": True, "asset_id": str(row["id"]), "url": media_url(path), "readability": look}
 
 
 class NewCoverBody(BaseModel):
@@ -629,10 +655,14 @@ async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", cr
 def _withdraw_photo_posts(c, aid: str) -> int:
     """Social posts of the article that carry a photo (not yet published) are rejected, their approvals and pending
     jobs cancelled: the photo they were made from is no longer known to be Cliché's own."""
+    # a visual proven to carry no photo (recorded input without photos) stays; one with a photo, or with no record of
+    # what it was made from (made before PR 41), is withdrawn (control of PR 41, 2c)
     ids = [r["id"] for r in c.execute(
         """select distinct sp.id from social_posts sp join visual_assets va on va.id = any(sp.asset_ids)
            where sp.article_id = %s and sp.state not in ('published', 'publishing', 'rejected')
-             and coalesce(va.render_report->'input'->'photos', '{}'::jsonb) <> '{}'::jsonb""", [aid]).fetchall()]
+             and (va.render_report->'input'->'photos' is null
+                  or va.render_report->'input'->'photos' <> '{}'::jsonb)""", [aid]).fetchall()]
+    c.execute("update articles set meta = meta - 'reel_cover' where id = %s", [aid])   # the Reel cover was made from it too
     if ids:
         c.execute("update publication_jobs set state = 'cancelled' where social_post_id = any(%s) and state = 'pending'", [ids])
         c.execute("""update approvals set valid = false, invalidated_reason = 'photo_not_own', invalidated_at = now()

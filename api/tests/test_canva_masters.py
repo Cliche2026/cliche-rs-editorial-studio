@@ -47,7 +47,7 @@ def _owner():
 _made: list[str] = []
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(autouse=True)
 def _keep_daily_limits():
     """Mock agent runs made here must not use up today's limits of the tests that follow."""
     start = db.val("select now()")
@@ -83,7 +83,7 @@ def canva(monkeypatch):
     real = h.is_live
     monkeypatch.setattr(h, "is_live", lambda k: True if k == "canva" else real(k))
 
-    def fill(design_id, texts, media, title, *, export="png", width=None, height=None, agent=""):
+    def fill(design_id, texts, media, title, *, export="png", width=None, height=None, agent="", **k):
         sent.append({"design": design_id, "texts": texts, "media": media, "export": export})
         m = next(m for m in canva_masters.MASTERS.values() if m["design_id"] == design_id)
         return [_img(*m["size"], color=(200, 30, 30), fmt="PNG") for _ in range(m["pages"])], f"DCOPY{len(sent):06d}"
@@ -256,13 +256,13 @@ def test_clean_video_needs_live_canva_and_goes_into_the_vertical_master(canva, m
     mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
     real = h.is_live
     monkeypatch.setattr("app.adapters.base.is_live", lambda k: False if k == "canva" else real(k))
-    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
                files={"file": ("clip.mp4", mp4, "video/mp4")})
     assert r.status_code == 409 and not canva            # nothing simulated without Canva
     monkeypatch.setattr("app.adapters.base.is_live", lambda k: True if k == "canva" else real(k))
     monkeypatch.setattr(h.canva_ad, "fill_master", lambda did, texts, media, title, **k:
                         canva.append({"design": did, "texts": texts, "media": media, "export": k.get("export")}) or ([b"MP4DATA"], "DVIDEO00001"))
-    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "tiktok_video"},
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "tiktok_video", "rights_confirmed": "true"},
                files={"file": ("clip.mp4", mp4, "video/mp4")})
     assert r.status_code == 200, r.text
     sent = canva[-1]
@@ -270,7 +270,7 @@ def test_clean_video_needs_live_canva_and_goes_into_the_vertical_master(canva, m
     assert sent["texts"] == {"TITLE": "Zimski kaputi", "KICKER": "MODA"}
     row = db.one("select * from visual_assets where id = %s", [r.json()["asset_id"]])
     assert row["mime"] == "video/mp4" and storage.read(row["storage_path"]) == b"MP4DATA"
-    bad = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
+    bad = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
                  files={"file": ("x.mp4", b"not a video", "video/mp4")})
     assert bad.status_code == 400
 
@@ -431,7 +431,177 @@ def test_video_route_runs_off_the_event_loop_and_refuses_a_second_upload(canva, 
     monkeypatch.setattr("app.adapters.base.is_live", lambda k: True if k == "canva" else real(k))
     assert h._claim(aid, "video")
     mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
-    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
                files={"file": ("clip.mp4", mp4, "video/mp4")})
     assert r.status_code == 409 and not canva
     h._release(aid, "video")
+
+
+# ------------------------------------------------------------------ control of PR 41, round 2
+def test_unchanged_input_reuses_the_social_agents_result(canva):
+    aid = _article()
+    _with_photos(aid)
+    runs = lambda: db.val("""select count(*) from agent_runs r join agents ag on ag.id = r.agent_id
+                             where ag.key = 'social_media' and r.input::text like %s""", [f"%kaputi-{aid[:8]}%"])
+    h.prepare_social(aid)
+    n = runs()
+    db.exec("update articles set state = 'visuals' where id = %s", [aid])
+    db.exec("update articles set state = 'social_prep' where id = %s", [aid])
+    h.prepare_social(aid)
+    assert runs() == n                                     # same text: the earlier result, no new call
+    v2 = db.one("""insert into article_versions(article_id, version_no, author_kind, headline, intro, body_md, slug, seo_title,
+                   meta_description) values (%s, 0, 'human', 'Drugi naslov', 'Uvod o kaputima.', 'Tekst.', %s, 'SEO', 'Meta')
+                   returning id""", [aid, "kaputi-" + aid[:8]])
+    db.exec("update articles set current_version_id = %s where id = %s", [v2["id"], aid])
+    db.exec("update articles set state = 'visuals' where id = %s", [aid])
+    db.exec("update articles set state = 'social_prep' where id = %s", [aid])
+    h.prepare_social(aid)
+    assert runs() == n + 1                                 # changed text: a new one
+
+
+def test_parallel_reservations_never_go_over_the_daily_limit(canva):
+    import threading
+    db.set_setting("canva_limits", {"daily_autofills": 3})
+    got, lock = [], threading.Lock()
+
+    def one():
+        ok = canva_masters.reserve("ig_post", "DAHerL2_MB0")
+        with lock:
+            got.append(ok)
+    ts = [threading.Thread(target=one) for _ in range(10)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert got.count(True) == 3 and canva_masters.used_today() == 3
+    db.exec("delete from notifications where title = 'Dnevni limit za Canvu je dostignut'")
+
+
+def _clip(color: str) -> bytes:
+    import subprocess, tempfile, os
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "c.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s=270x480:d=2", "-pix_fmt", "yuv420p",
+                        "-y", f], check=True, timeout=60)
+        return open(f, "rb").read()
+
+
+def test_video_needs_rights_and_readable_text_and_is_not_saved_over_a_new_version(canva, monkeypatch):
+    import shutil
+    hdr, aid = _owner(), _article("awaiting_approval")
+    real = h.is_live
+    monkeypatch.setattr("app.adapters.base.is_live", lambda k: True if k == "canva" else real(k))
+    calls = []
+    monkeypatch.setattr(h.canva_ad, "fill_master", lambda did, texts, media, title, **k: calls.append(k) or ([b"MP4"], "DVIDEO00002"))
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
+               files={"file": ("c.mp4", mp4, "video/mp4")})
+    assert r.status_code == 400 and "pravo" in r.json()["detail"] and not calls
+    if shutil.which("ffmpeg"):
+        r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
+                   files={"file": ("c.mp4", _clip("white"), "video/mp4")})
+        assert r.status_code == 422 and "čitljiv" in r.json()["detail"] and not calls
+        r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
+                   files={"file": ("c.mp4", _clip("0x202020"), "video/mp4")})
+        assert r.status_code == 200 and r.json()["readability"]["checked"] and r.json()["readability"]["low"] == 0
+        assert calls[-1]["required_texts"] == ("TITLE", "KICKER")
+    # a new version of the text while Canva works: nothing is saved, the claim is released
+    def change_meanwhile(did, texts, media, title, **k):
+        v2 = db.one("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title,
+                       meta_description) values (%s, 0, 'human', 'Novi', 'T', %s, 'S', 'M') returning id""",
+                    [aid, "novi-" + aid[:8]])
+        db.exec("update articles set current_version_id = %s where id = %s", [v2["id"], aid])
+        return [b"MP4"], "DVIDEO00003"
+    monkeypatch.setattr(h.canva_ad, "fill_master", change_meanwhile)
+    before = db.val("select count(*) from visual_assets where article_id = %s", [aid])
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "tiktok_video", "rights_confirmed": "true"},
+               files={"file": ("c.mp4", mp4, "video/mp4")})
+    assert r.status_code == 409 and db.val("select count(*) from visual_assets where article_id = %s", [aid]) == before
+    assert h._claim(aid, "video")   # released after the failed write
+    h._release(aid, "video")
+
+
+def test_missing_master_text_field_or_wrong_pages_is_an_error(monkeypatch):
+    from app.adapters import canva
+    from app.adapters.base import DefiniteFailure
+    calls = []
+
+    def fake_req(method, path, **kw):
+        calls.append(path)
+        if path.endswith("/dataset"):
+            return {"dataset": {"IMAGE": {"type": "image"}, "TITLE": {"type": "text"}}}
+        return {"job": {"id": "j"}}
+    monkeypatch.setattr(canva, "_req", fake_req)
+    with pytest.raises(DefiniteFailure, match="KICKER"):
+        canva.fill_master("DAHerL2_MB0", {"TITLE": "T"}, {}, "t", agent="designer", required_texts=("TITLE", "KICKER"))
+    assert "/autofills" not in calls                       # nothing is made from a master that lacks a field
+    pages = {"n": [b"a", b"a", b"b"]}
+
+    def fake_poll(path, key="job", tries=30):
+        return {"result": {"design": {"id": "DCOPY000009"}}} if "autofills" in path else {"urls": ["u"] * len(pages["n"])}
+    it = {"i": 0}
+
+    class R:
+        def __init__(self):
+            self.content = pages["n"][it["i"] % len(pages["n"])]
+            it["i"] += 1
+        def raise_for_status(self):
+            pass
+    monkeypatch.setattr(canva, "_poll", fake_poll)
+    monkeypatch.setattr(canva.httpx, "get", lambda *a, **k: R())
+    monkeypatch.setattr(canva, "_req", lambda m, p, **kw: {"dataset": {"TITLE": {"type": "text"}}} if p.endswith("/dataset")
+                        else {"job": {"id": "j"}})
+    with pytest.raises(DefiniteFailure, match="3 različitih"):
+        canva.fill_master("DAHerL0t0N0", {"TITLE": "T"}, {}, "t", agent="designer", pages=3)
+    pages["n"], it["i"] = [b"a", b"b", b"c"], 0
+    files, _ = canva.fill_master("DAHerL0t0N0", {"TITLE": "T"}, {}, "t", agent="designer", pages=3)
+    assert len(set(files)) == 3
+
+
+def test_empty_carousel_text_never_goes_to_canva(canva):
+    photo = _img(1080, 1350, fmt="PNG")
+    tpl, pages, origin, rep = h._render_pages("ig_carousel", {"title": "A", "category": "Moda", "body": "B"},
+                                               {"IMAGE": photo, "IMAGE2": photo})
+    assert origin == "template_render" and not canva and "TITLE2" in rep["canva_skipped"]
+    assert len(pages) == 3 and len({p for p in pages}) == 3
+
+
+def test_text_reads_on_light_and_dark_photos_and_stays_inside_side_safe_zones():
+    for key in ("ig_post", "ig_story", "ig_reel_cover"):
+        _, rep = master_look.prepare_photo(_img(1200, 1600, (250, 250, 245)), key)     # very light photo
+        assert rep["scrim"] > 0 and rep["readable"] and rep["after"]["contrast"] >= master_look.MIN_CONTRAST, (key, rep)
+        _, rep = master_look.prepare_photo(_img(1200, 1600, (25, 25, 30)), key)        # dark photo: untouched
+        assert rep["scrim"] == 0 and rep["readable"]
+    m = canva_masters.master_for("tiktok_cover")
+    assert canva_masters.text_in_safe_zone(m)
+    t = canva_masters.fields("tiktok_cover", {"title": "Pet porodičnih automobila za dugačak zimski put do planine", "category": "Auto"})
+    n = canva_masters.title_chars(m)
+    assert all(len(line) <= n for line in t["TITLE"].split("\n")) and t["TITLE"].count("\n") >= 2
+    assert n * 0.52 * m["title_px"] <= (1 - 0.24) * 1080
+    png = master_look.render_local("tiktok_cover", t, {"IMAGE": _img(1080, 1920, (20, 20, 20))})[0]
+    im = Image.open(io.BytesIO(png)).convert("L")
+    y0, y1 = int(1920 * 0.49), int(1920 * 0.66)
+    side = [im.getpixel((x, y)) for y in range(y0, y1, 4) for x in list(range(0, 130, 4)) + list(range(950, 1080, 4))]
+    assert max(side) < 120          # no white title pixel under the apps' side buttons
+
+
+def test_withdrawal_covers_older_posts_horoscope_cards_and_the_reel_cover(canva):
+    hdr, aid = _owner(), _article()
+    up = c.post(f"/api/articles/{aid}/assets", headers=hdr, files={"file": ("x.jpg", _img(1920, 1080), "image/jpeg")})
+    assert up.status_code == 200
+    h.prepare_social(aid)
+    assert db.val("select meta->'reel_cover' from articles where id = %s", [aid])
+    # a post made before PR 41: its visual has no record of what it was made from
+    old = db.one("""insert into visual_assets(article_id, format, width, height, storage_path, origin, license, content_hash)
+                    values (%s, 'ig_post', 1080, 1350, 'assets/stara.png', 'canva', 'Cliché', 'h') returning id""", [aid])
+    sp = db.one("""insert into social_posts(article_id, channel, caption, asset_ids, state)
+                   values (%s, 'facebook', 'Stara', %s::uuid[], 'awaiting_approval') returning id""", [aid, [old["id"]]])
+    up = c.post(f"/api/articles/{aid}/assets?ownership=third_party&source_page=https://brend.test/y", headers=hdr,
+                files={"file": ("x.jpg", _img(1920, 1080), "image/jpeg")})
+    assert up.status_code == 200
+    assert db.val("select state::text from social_posts where id = %s", [sp["id"]]) == "rejected"
+    assert db.val("select meta->'reel_cover' from articles where id = %s", [aid]) is None
+    # horoscope cards record their photo, so they are withdrawn too
+    hid = _article()
+    h.save_social_photo(hid, _img(1080, 1080, fmt="PNG"), "test")
+    a = h._render_asset(hid, "horoscope_meme", {"title": "T", "kicker": "K"}, h.social_photo(hid)[0], "",
+                        photo_path=h._src_path(hid, h.social_photo(hid)[0]))
+    assert a["render_report"]["input"]["photos"]["IMAGE"].startswith(f"assets/{hid}/social-src-")
