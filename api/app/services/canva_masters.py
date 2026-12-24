@@ -142,11 +142,12 @@ def reserve(key: str, design_id: str, *, run_id: str | None = None) -> bool:
     advisory lock serialises all reservations, so parallel requests can never go over the limit. False (and one
     notice a day) once the limit is reached."""
     from . import budget
+    limit = limits()["daily_autofills"]   # read before the transaction: no second pool connection while holding the lock
     with db.tx() as c:
         c.execute("select pg_advisory_xact_lock(hashtext('canva_daily_quota'))")
         used = c.execute("""select count(*) n from cost_events where provider = 'canva' and kind = 'tool'
                             and created_at >= date_trunc('day', now())""").fetchone()["n"]
-        ok = used < limits()["daily_autofills"]
+        ok = used < limit
         if ok:
             budget.record_cost(run_id=run_id, agent_key="designer", provider="canva", model=f"master:{design_id}", kind="tool",
                                units={"autofill": 1, "template": key}, est=0, cost=0, is_test=False, note=f"{key}: pokušaj",

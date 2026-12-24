@@ -605,3 +605,45 @@ def test_withdrawal_covers_older_posts_horoscope_cards_and_the_reel_cover(canva)
     a = h._render_asset(hid, "horoscope_meme", {"title": "T", "kicker": "K"}, h.social_photo(hid)[0], "",
                         photo_path=h._src_path(hid, h.social_photo(hid)[0]))
     assert a["render_report"]["input"]["photos"]["IMAGE"].startswith(f"assets/{hid}/social-src-")
+
+
+# ------------------------------------------------------------------ control of PR 41, round 3
+def test_a_test_mode_result_is_never_reused_once_the_agent_runs_live(canva, monkeypatch):
+    aid = _article()
+    keys, real_run = [], h.run_agent
+
+    def spy(*a, **k):
+        keys.append(k["idempotency_key"])
+        return real_run(*a, **k)
+    monkeypatch.setattr(h, "run_agent", spy)
+    h.prepare_social(aid)
+    db.exec("update articles set state = 'visuals' where id = %s", [aid])
+    db.exec("update articles set state = 'social_prep' where id = %s", [aid])
+    monkeypatch.setattr(h, "resolve_provider", lambda p: ("openai", False))   # the same text, the agent now live
+    monkeypatch.setattr(h, "run_agent", lambda *a, **k: keys.append(k["idempotency_key"]) or (_ for _ in ()).throw(RuntimeError("stop")))
+    with pytest.raises(RuntimeError):
+        h.prepare_social(aid)
+    assert len(keys) == 2 and keys[0] != keys[1]
+
+
+def test_many_parallel_reservations_do_not_starve_the_connection_pool(canva):
+    import threading
+    import time
+    db.set_setting("canva_limits", {"daily_autofills": 3})
+    got, errors, lock = [], [], threading.Lock()
+
+    def one():
+        try:
+            ok = canva_masters.reserve("ig_post", "DAHerL2_MB0")
+            with lock:
+                got.append(ok)
+        except Exception as e:  # noqa: BLE001
+            with lock:
+                errors.append(repr(e))
+    t0 = time.monotonic()
+    ts = [threading.Thread(target=one) for _ in range(40)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors and got.count(True) == 3 and len(got) == 40
+    assert time.monotonic() - t0 < 25          # no request waited out the pool's 30 s timeout
+    db.exec("delete from notifications where title = 'Dnevni limit za Canvu je dostignut'")

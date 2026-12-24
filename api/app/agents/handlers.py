@@ -2092,8 +2092,13 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     # control of PR 41 (round 2), point 1: the same input to the same agent version reuses its earlier result
     # (no new paid call); a changed text, headline, category or agent version makes a new one
     import hashlib
-    ver = db.val("select active_version_id from agents where key = 'social_media'")
-    ikey = "social:" + hashlib.sha256(json.dumps({"t": task, "v": str(ver)}, sort_keys=True, default=str).encode()).hexdigest()
+    ver = db.one("""select av.id, av.provider, av.model from agents ag join agent_versions av on av.id = ag.active_version_id
+                    where ag.key = 'social_media'""") or {}
+    # round 3: the provider actually used is part of the key, so a mock (test mode) result is never reused once the
+    # agent runs live, and the other way round
+    used, simulated = resolve_provider(ver.get("provider") or "mock")
+    ikey = "social:" + hashlib.sha256(json.dumps({"t": task, "v": str(ver.get("id")), "p": used, "s": simulated,
+                                                  "m": ver.get("model")}, sort_keys=True, default=str).encode()).hexdigest()
     res = run_agent("social_media", task=task, trigger=trigger, user_id=user_id,
                     task_kind="social", knowledge_query="društvene mreže ton", mock_context={"article": art},
                     workflow_execution_id=execution_id, idempotency_key=ikey)
