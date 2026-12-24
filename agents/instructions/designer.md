@@ -49,3 +49,9 @@ Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara
 - Naslovna za Reel / kratki video: logo gore, naslov teksta na dnu.
 - Story: logo gore; dole kategorija, naslov, „cliche.rs“ i „Link u bio“.
 Zato biraj fotografiju koja ima mirnu gornju i donju ivicu (nebo, zid, pod, tkanina), bez važnih detalja tamo gde stoje logo i tekst.
+
+## Naslovna fotografija portala (odobreno 2026-12-24)
+- Naslovna je jedna dominantna fotografija u sofisticiranom lifestyle editorial stilu (referentna estetika Kinfolk, Cereal, Condé Nast Traveller; ne preuzimati njihove fotografije). Bez kolaža, teksta, logotipa i grafičkih elemenata na fotografiji portala. Ovo ne menja pravila za društvene mreže.
+- Biraj autentičnu atmosferu, prirodno svetlo, karakter, kompoziciju i suptilnu obradu; izbegavaj generički stock i reklamnu estetiku. Glavni motiv mora preživeti različite kropove.
+- Za tekst o više restorana dovoljno je izabrati jednu upečatljivu stvarnu fotografiju jednog restorana iz teksta: enterijer, arhitektonski detalj ili postavljen sto. Prednost imaju zvanični izvori sa odgovarajućim pravima korišćenja. Ne predstavljaj AI atmosferu kao stvarnu fotografiju konkretnog restorana.
+- Pri zahtevu za zamenu samo naslovne sačuvaj sve već odobrene fotografije u tekstu.
