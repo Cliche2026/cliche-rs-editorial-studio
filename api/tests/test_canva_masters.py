@@ -176,12 +176,12 @@ def test_photo_uploaded_before_the_choice_is_not_reposted(canva):
     h.prepare_social(aid)
     assert not canva     # no photo -> nothing to Canva; the master layout is drawn by the Studio
     meta = db.val("select meta from articles where id = %s", [aid])
-    assert "pre izbora" in meta["social_note"]
+    assert "bez zabeleženog porekla" in meta["social_note"]
 
 
 # ------------------------------------------------------------------ social package from the masters
 def _with_photos(aid):
-    storage.save(f"assets/{aid}/photo.png", _img(1200, 1500, (20, 120, 20), fmt="PNG"))
+    h.save_social_photo(aid, _img(1200, 1500, (20, 120, 20), fmt="PNG"), "test")
     path, hsh = storage.save(f"assets/{aid}/inline-ai.jpg", _img(1536, 1024, (20, 20, 160)))
     db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin, license, content_hash, placement)
                values (%s, 'web_inline', 1536, 1024, %s, 'image/jpeg', 'ai_generated', 'AI', %s, 'Prvi deo')""", [aid, path, hsh])
@@ -208,7 +208,7 @@ def test_unchanged_content_reuses_the_visual_instead_of_calling_canva_again(canv
     _with_photos(aid)
     h.prepare_social(aid)
     first = len(canva)
-    photo = storage.read(f"assets/{aid}/photo.png")
+    photo = h.social_photo(aid)[0]
     a1 = h._render_asset(aid, "ig_post", {"category": "Moda", "title": "Isto"}, photo, "")
     a2 = h._render_asset(aid, "ig_post", {"category": "Moda", "title": "Isto"}, photo, "")
     assert len(canva) == first + 1 and a1["storage_path"] == a2["storage_path"] and a2["render_report"]["reused"]
@@ -283,3 +283,155 @@ def test_no_credentials_in_template_answers():
     assert "secret" not in body and "token" not in body and "client_id" not in body
     ig = next(t for t in r.json() if t["key"] == "ig_post")
     assert ig["canva_master"]["design_id"] == "DAHerL2_MB0" and ig["engine"] == "internal"
+
+
+# ------------------------------------------------------------------ control of PR 41 (findings 1–6)
+def test_no_cover_photo_means_no_title_card_and_no_approval(monkeypatch):
+    aid = _article("social_prep")
+    monkeypatch.setattr(h, "resolve_provider", lambda p: ("openai", False))   # live-like: no test placeholder photo
+    monkeypatch.setattr(h, "_ai_ok", lambda level: False)
+    monkeypatch.setattr(h, "_research_enabled", lambda: False)
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: (None, None))
+    with pytest.raises(ValueError):
+        h._render_png("web_featured", {"title": "T"}, None)
+    h.design(aid, move_state=False)
+    assert db.val("""select count(*) from visual_assets where article_id = %s and active and social_post_id is null
+                     and format = 'web_featured'""", [aid]) == 0
+    a = db.one("select meta, design_spec from articles where id = %s", [aid])
+    assert "nedostaje" in a["meta"]["visual_note"] and a["design_spec"]["cover_missing"] is True
+    from app.services import pipeline
+    assert pipeline._visual_ready(aid)          # not made again (and paid) on every tick
+    db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+    owner = db.one("select * from app_users where email = 'owner-masters@test.rs'") or db.one(
+        "select * from app_users where role = 'owner' limit 1")
+    with pytest.raises(publishing.ApprovalError, match="naslovnu"):
+        publishing.approve_article(aid, owner)
+
+
+def test_photo_without_recorded_origin_is_never_used_for_social(canva):
+    aid = _article()
+    storage.save(f"assets/{aid}/photo.png", _img(1200, 1500, fmt="PNG"))   # e.g. left from before, after "gotova naslovna"
+    assert h.social_photo(aid) is None
+    h.save_social_photo(aid, _img(1200, 1500, fmt="PNG"), "test")
+    assert h.social_photo(aid)
+    storage.save(f"assets/{aid}/photo.png", _img(1200, 1500, (1, 2, 3), fmt="PNG"))   # replaced behind the record
+    assert h.social_photo(aid) is None
+    h.prepare_social(aid)
+    assert not canva
+
+
+def test_weekly_horoscope_takes_only_an_own_photo():
+    aid = _article()
+    storage.save(f"assets/{aid}/photo.png", _img(1080, 1080, fmt="PNG"))
+    v = {"headline": "H", "extra": {"visuals": [], "signs": {}}}
+    slides, cards = h.horoscope_weekly_carousel(v, aid, "blush")
+    assert cards[0][2] is None
+    h.save_social_photo(aid, _img(1080, 1080, fmt="PNG"), "test")
+    slides, cards = h.horoscope_weekly_carousel(v, aid, "blush")
+    assert cards[0][2] is not None
+
+
+def test_own_then_someone_elses_withdraws_posts_made_with_the_photo(canva):
+    hdr, aid = _owner(), _article()
+    up = c.post(f"/api/articles/{aid}/assets", headers=hdr, files={"file": ("x.jpg", _img(1920, 1080), "image/jpeg")})
+    assert up.status_code == 200
+    h.prepare_social(aid)
+    with_photo = db.val("""select count(distinct sp.id) from social_posts sp join visual_assets va on va.id = any(sp.asset_ids)
+                           where sp.article_id = %s and sp.state = 'awaiting_approval'
+                           and va.render_report->'input'->'photos' <> '{}'::jsonb""", [aid])
+    assert with_photo > 0
+    up = c.post(f"/api/articles/{aid}/assets?ownership=third_party&source_page=https://brend.test/x", headers=hdr,
+                files={"file": ("x.jpg", _img(1920, 1080), "image/jpeg")})
+    assert up.status_code == 200 and up.json()["withdrawn_posts"] == with_photo
+    left = db.val("""select count(distinct sp.id) from social_posts sp join visual_assets va on va.id = any(sp.asset_ids)
+                     where sp.article_id = %s and sp.state <> 'rejected'
+                     and va.render_report->'input'->'photos' <> '{}'::jsonb""", [aid])
+    assert left == 0 and h.social_photo(aid) is None
+    assert "povučeno" in db.val("select meta->>'social_note' from articles where id = %s", [aid])
+
+
+def test_regenerate_keeps_its_own_photo_and_refuses_without_it(canva):
+    hdr, aid = _owner(), _article()
+    _with_photos(aid)
+    h.prepare_social(aid)
+    feed = db.one("select * from social_posts where article_id = %s and channel = 'instagram_feed' and state <> 'rejected'", [aid])
+    a = db.one("select * from visual_assets where id = %s", [feed["asset_ids"][0]])
+    src = a["render_report"]["input"]["photos"]["IMAGE"]
+    assert "social-src-" in src                     # an unchanging copy, not photo.png
+    h.save_social_photo(aid, _img(1200, 1500, (200, 0, 0), fmt="PNG"), "test")   # the cover photo changes later
+    n = len(canva)
+    assert c.post(f"/api/visual-assets/{a['id']}/regenerate", headers=hdr).status_code == 200
+    import hashlib
+    assert hashlib.sha256(storage.read(src)).hexdigest()[:24] in src and len(canva) == n + 1
+    feed = db.one("select * from social_posts where id = %s", [feed["id"]])
+    b = db.one("select * from visual_assets where id = %s", [feed["asset_ids"][0]])
+    storage.resolve(src).unlink()
+    r = c.post(f"/api/visual-assets/{b['id']}/regenerate", headers=hdr)
+    assert r.status_code == 400 and "više nije sačuvana" in r.json()["detail"]
+    assert db.val("select active from visual_assets where id = %s", [b["id"]])     # the old one stays
+
+
+def test_second_click_and_a_post_published_meanwhile_change_nothing(canva, monkeypatch):
+    hdr, aid = _owner(), _article()
+    _with_photos(aid)
+    h.prepare_social(aid)
+    feed = db.one("select * from social_posts where article_id = %s and channel = 'instagram_feed' and state <> 'rejected'", [aid])
+    old = str(feed["asset_ids"][0])
+    assert h._claim(aid, f"regen:{old}")            # a first click still running
+    r = c.post(f"/api/visual-assets/{old}/regenerate", headers=hdr)
+    assert r.status_code == 409 and "već pravi" in r.json()["detail"]
+    h._release(aid, f"regen:{old}")
+    real = h._render_png
+
+    def publish_meanwhile(*a, **k):
+        out = real(*a, **k)
+        db.exec("update social_posts set state = 'rejected' where id = %s", [feed["id"]])   # gone out of review meanwhile
+        return out
+    monkeypatch.setattr(h, "_render_png", publish_meanwhile)
+    r = c.post(f"/api/visual-assets/{old}/regenerate", headers=hdr)
+    assert r.status_code == 409 and "ništa nije izmenjeno" in r.json()["detail"]
+    assert db.val("select active from visual_assets where id = %s", [old])
+    assert str(db.val("select asset_ids[1] from social_posts where id = %s", [feed["id"]])) == old
+    assert db.val("select count(*) from visual_assets where social_post_id = %s and active", [feed["id"]]) == 1
+
+
+def test_failed_canva_calls_count_towards_the_limit(canva, monkeypatch):
+    db.set_setting("canva_limits", {"daily_autofills": 1})
+    calls = []
+
+    def fail(*a, **k):
+        calls.append(1)
+        raise RuntimeError("export failed")
+    monkeypatch.setattr(h.canva_ad, "fill_master", fail)
+    photo = _img(1200, 1500, fmt="PNG")
+    for _ in range(3):
+        _, _, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, photo)
+        assert origin == "template_render"
+    assert len(calls) == 1 and canva_masters.used_today() == 1
+    db.exec("delete from notifications where title = 'Dnevni limit za Canvu je dostignut'")
+
+
+def test_whole_package_again_makes_no_new_canva_calls(canva):
+    aid = _article()
+    _with_photos(aid)
+    h.prepare_social(aid)
+    n = len(canva)
+    db.exec("update articles set state = 'visuals' where id = %s", [aid])
+    db.exec("update articles set state = 'social_prep' where id = %s", [aid])
+    h.prepare_social(aid)
+    assert len(canva) == n and db.val("select meta->'reel_cover'->>'reused' from articles where id = %s", [aid]) == "true"
+
+
+def test_video_route_runs_off_the_event_loop_and_refuses_a_second_upload(canva, monkeypatch):
+    import inspect
+    from app.routers import content
+    assert not inspect.iscoroutinefunction(content.clean_video)   # FastAPI runs it in a worker thread
+    hdr, aid = _owner(), _article("awaiting_approval")
+    real = h.is_live
+    monkeypatch.setattr("app.adapters.base.is_live", lambda k: True if k == "canva" else real(k))
+    assert h._claim(aid, "video")
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
+               files={"file": ("clip.mp4", mp4, "video/mp4")})
+    assert r.status_code == 409 and not canva
+    h._release(aid, "video")

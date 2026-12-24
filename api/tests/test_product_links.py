@@ -379,6 +379,8 @@ def _qc_article(body=BODY, extra=None):
     db.exec("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description,
                sources, extra) values (%s, 0, 'agent', 'Serumi', %s, %s, 'Serumi za zimu', %s, %s, %s)""",
             [a["id"], body, "serumi-" + str(a["id"])[:8], "m" * 150, Jsonb([{"url": "https://a.rs/1", "title": "A"}]), Jsonb(extra)])
+    from tests.test_gate import give_cover
+    give_cover(str(a["id"]))   # since PR 41 a text needs a cover photo to be approved
     return str(a["id"])
 
 

@@ -391,11 +391,12 @@ MAX_VIDEO_BYTES = 200 * 1024 * 1024
 
 
 @router.post("/articles/{aid}/clean-video")
-async def clean_video(aid: str, target: str = Form("reels_video"), file: UploadFile = File(...),
-                      user: dict = Depends(require("edit_content"))):
+def clean_video(aid: str, target: str = Form("reels_video"), file: UploadFile = File(...),
+                user: dict = Depends(require("edit_content"))):
     """Owner 2026-12-24: Reels/TikTok video from the CLICHÉ master. She uploads a CLEAN clip (no text in the picture);
     Canva puts it into a new copy of the master with the article's title, category and logo, and exports MP4 for review.
-    Only with Canva live: the Studio makes no video itself, so nothing is simulated."""
+    Only with Canva live: the Studio makes no video itself, so nothing is simulated. A plain (not async) route: FastAPI
+    runs it in a worker thread, so the Studio keeps answering while Canva works (control of PR 41, point 4)."""
     from ..adapters.base import is_live
     from ..services import canva_masters
     if target not in ("reels_video", "tiktok_video"):
@@ -407,7 +408,7 @@ async def clean_video(aid: str, target: str = Form("reels_video"), file: UploadF
         raise HTTPException(409, "Objavljen tekst se ne menja.")
     if not is_live("canva"):
         raise HTTPException(409, "Video pravi Canva, a Canva nije uključena (Integracije → Canva → Uživo).")
-    data = await file.read(MAX_VIDEO_BYTES + 1)
+    data = file.file.read(MAX_VIDEO_BYTES + 1)
     if len(data) > MAX_VIDEO_BYTES:
         raise HTTPException(400, "Video je veći od 200 MB.")
     if data[4:8] != b"ftyp":
@@ -421,12 +422,16 @@ async def clean_video(aid: str, target: str = Form("reels_video"), file: UploadF
     spec = a["design_spec"] or {}
     content = {"title": spec.get("overlay_title") or v["headline"].replace("[TEST] ", ""), "category": a["category"] or ""}
     texts = canva_masters.fields(target, content)
+    if not h._claim(aid, "video"):
+        raise HTTPException(409, "Video za ovaj tekst se već pravi; sačekaj da se završi.")
     try:
+        canva_masters.record_use(target, m["design_id"], "", 0)   # the attempt counts, even if Canva fails
         files, new_id = h.canva_ad.fill_master(m["design_id"], texts, {"IMAGE": (data, "video", f"{target}.mp4")},
                                                content["title"], export="mp4", width=1080, height=1920, agent="designer")
     except Exception as e:  # noqa: BLE001
         raise HTTPException(502, f"Canva nije napravila video: {str(e)[:200]}")
-    canva_masters.record_use(target, m["design_id"], new_id, 1)
+    finally:
+        h._release(aid, "video")
     tpl = db.one("select * from design_templates where key = %s", [target])
     path, hsh = storage.save(f"assets/{aid}/{target}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.mp4", files[0])
     with db.tx() as c:
@@ -595,6 +600,7 @@ async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", cr
         from urllib.parse import urlsplit
         credit = f"Foto: {(urlsplit(page).hostname or '').removeprefix('www.')}" if third else "Cliché"
     path, hsh = storage.save(f"assets/{aid}/owner-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", clean)
+    withdrawn = 0
     try:
         with db.tx() as c:   # the old cover goes off in the same transaction that records the new one
             c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
@@ -604,21 +610,38 @@ async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", cr
                          values (%s,%s,'web_featured',%s,%s,%s,'image/jpeg','owner_upload',%s,%s,%s,%s,true,%s,%s)""",
                       [aid, tpl["id"], W, H, path, "tuđa fotografija — dozvolu potvrđuje vlasnik" if third else "vlasnik",
                        credit, alt, hsh, third, photo_checks.safe_url(page) or None])
-            c.execute("update articles set meta = meta || %s where id = %s",
-                      [Jsonb({"social_photo": {"own": not third, "from": "owner_upload"}}), aid])
+            if third:   # control of PR 41, 2c: posts already made from her earlier "own" photo are withdrawn
+                withdrawn = _withdraw_photo_posts(c, aid)
             db.audit("user", str(user["id"]), "cover.owner_upload", "article", aid, {"third_party": third}, conn=c)
     except Exception:
         if f := storage.resolve(path):
             f.unlink()
         raise
-    # social cards take only Cliché's own photo: someone else's is never copied there, and an older one is removed
+    # social cards take only Cliché's own photo (with its recorded origin): someone else's is never copied there
     if third:
-        if old := storage.resolve(f"assets/{aid}/photo.png"):
-            old.unlink()
+        h.drop_social_photo(aid)
     else:
         img.thumbnail((2400, 2400))   # enough for every social format (at most 1080 × 1920)
-        storage.save(f"assets/{aid}/photo.png", _to_png(img))
-    return {"ok": True, "third_party": third}
+        h.save_social_photo(aid, _to_png(img), "owner_upload")
+    return {"ok": True, "third_party": third, **({"withdrawn_posts": withdrawn} if third else {})}
+
+
+def _withdraw_photo_posts(c, aid: str) -> int:
+    """Social posts of the article that carry a photo (not yet published) are rejected, their approvals and pending
+    jobs cancelled: the photo they were made from is no longer known to be Cliché's own."""
+    ids = [r["id"] for r in c.execute(
+        """select distinct sp.id from social_posts sp join visual_assets va on va.id = any(sp.asset_ids)
+           where sp.article_id = %s and sp.state not in ('published', 'publishing', 'rejected')
+             and coalesce(va.render_report->'input'->'photos', '{}'::jsonb) <> '{}'::jsonb""", [aid]).fetchall()]
+    if ids:
+        c.execute("update publication_jobs set state = 'cancelled' where social_post_id = any(%s) and state = 'pending'", [ids])
+        c.execute("""update approvals set valid = false, invalidated_reason = 'photo_not_own', invalidated_at = now()
+                     where social_post_id = any(%s) and valid""", [ids])
+        c.execute("update social_posts set state = 'rejected' where id = any(%s)", [ids])
+        c.execute("update articles set meta = meta || %s where id = %s",
+                  [Jsonb({"social_note": f"{len(ids)} objava sa fotografijom je povučeno jer fotografija više nije označena "
+                                         "kao Cliché; napravi objave ponovo („Nove vizuale“)."}), aid])
+    return len(ids)
 
 
 @router.post("/articles/{aid}/assets/{asset_id}/remove")

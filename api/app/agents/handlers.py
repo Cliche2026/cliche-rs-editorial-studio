@@ -837,11 +837,12 @@ def _render_pages(template_key: str, content: dict, photos: dict[str, bytes | No
     have_all = all(prepared.get(f) is not None for f in m["images"])
     w, h = m["size"]
     if canva_ok and have_all and is_live("canva") and canva_masters.allowed():
+        # control of PR 41, 5a: the attempt is counted BEFORE the call, so failures count towards the limit too
+        canva_masters.record_use(template_key, m["design_id"], "", 0, run_id=run_id)
         try:
             media = {f: (prepared[f], "image", f"{template_key}-{f.lower()}.jpg") for f in m["images"]}
             pages, new_id = canva_ad.fill_master(m["design_id"], texts, media, content.get("title") or "Cliché",
                                                   export="png", width=w, height=h, agent="designer")
-            canva_masters.record_use(template_key, m["design_id"], new_id, len(pages), run_id=run_id)
             return tpl, pages, "canva", {**report, "canva_design": new_id}
         except Exception as e:  # noqa: BLE001  one bounded try; the Studio's own drawing takes over
             notify.send("Canva nije uspela — vizual je nacrtao Studio", str(e)[:300], "warning", "/visuals")
@@ -854,7 +855,9 @@ def _render_png(template_key: str, content: dict, photo: bytes | None, *, canva_
     """One image for a template. Portal cover: the clean photo alone (owner 2026-12-22/24: no panel, title or logo).
     Social formats with a CLICHÉ master: _render_pages. Anything else: the Studio's template cards (horoscope cards).
     canva_ok=False: never sent to Canva (a photo whose permission the owner has not confirmed)."""
-    if template_key == "web_featured" and photo is not None:
+    if template_key == "web_featured":
+        if photo is None:   # the portal cover is a photo or nothing (control of PR 41, point 1)
+            raise ValueError("Naslovna bez fotografije se ne pravi.")
         tpl = db.one("select * from design_templates where key = 'web_featured'")
         return tpl, master_look.clean_cover(photo, tpl["width"], tpl["height"]), "template_render"
     if canva_masters.master_for(template_key):
@@ -977,6 +980,21 @@ def _carousel_assets(article_id: str, content: dict, photos: dict[str, tuple[byt
     return out
 
 
+def _claim(article_id: str, key: str, minutes: int = 15) -> bool:
+    """A short claim on one piece of work (a regenerate, a video), so a second click while it runs is refused instead
+    of calling Canva again. Expires by itself after `minutes` if a process died."""
+    return bool(db.val("""update articles set meta = jsonb_set(coalesce(meta, '{}'::jsonb), '{busy}',
+                              coalesce(meta->'busy', '{}'::jsonb) || jsonb_build_object(%s::text, now()::text))
+                          where id = %s and (meta->'busy'->>%s is null
+                                             or (meta->'busy'->>%s)::timestamptz < now() - make_interval(mins => %s))
+                          returning true""", [key, article_id, key, key, minutes]))
+
+
+def _release(article_id: str, key: str) -> None:
+    db.exec("update articles set meta = jsonb_set(meta, '{busy}', coalesce(meta->'busy', '{}'::jsonb) - %s) where id = %s",
+            [key, article_id])
+
+
 def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | None = None) -> dict:
     """Owner 2026-12-24: one social visual made again on its own, from what it was made from (or with a new title):
     no agent runs and nothing else changes. The new visual takes the old one's place in its post (which then needs
@@ -985,33 +1003,58 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
     if not old or not old["active"] or not old["social_post_id"]:
         raise LookupError("Vizual nije pronađen među aktivnim vizualima društvenih mreža.")
     sp = db.one("select state::text, asset_ids from social_posts where id = %s", [old["social_post_id"]])
-    if not sp or sp["state"] in ("publishing", "published"):
-        raise PermissionError("Objavljena objava se ne menja.")
+    if not sp or sp["state"] in ("publishing", "published", "rejected"):
+        raise PermissionError("Objavljena ili odbijena objava se ne menja.")
     inp = (old["render_report"] or {}).get("input")
     if not inp:
         raise ValueError("Ovaj vizual je napravljen pre ove mogućnosti; za njega koristi „Napravi vizual ponovo“.")
+    key = inp["template"]
+    if not canva_masters.master_for(key):
+        raise ValueError("Pojedinačno se ponovo prave vizuali iz CLICHÉ mastera; za horoskop koristi „Napravi vizual ponovo“.")
     content = {**inp["content"], **({"title": title.strip()[:200]} if title and title.strip() else {})}
     photos = {}
     for f, p in (inp.get("photos") or {}).items():
         try:
             photos[f] = storage.read(p)
-        except FileNotFoundError:
-            pass
-    key, rep = inp["template"], {}
-    if not canva_masters.master_for(key):
-        raise ValueError("Pojedinačno se ponovo prave vizuali iz CLICHÉ mastera; za horoskop koristi „Napravi vizual ponovo“.")
-    if key == "ig_carousel":
-        tpl, pages, origin, rep = _render_pages(key, content, photos, canva_ok=not inp.get("local"))
-        data = pages[min(inp.get("page", 0), len(pages) - 1)]
-        rep["page"] = inp.get("page", 0)
-    else:
-        tpl, data, origin = _render_png(key, content, photos.get("IMAGE"), canva_ok=not inp.get("local"), report=rep)
-    jpeg = data[:3] == b"\xff\xd8\xff"
-    path, h = storage.save(f"assets/{old['article_id']}/{key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
-                           f"{'.jpg' if jpeg else '.png'}", data)
+        except FileNotFoundError:   # control of PR 41, point 3: never silently a picture without its photo
+            raise ValueError("Fotografija od koje je ovaj vizual napravljen više nije sačuvana; vizual je ostao kakav je. "
+                             "Za novu fotografiju koristi „Napravi vizual ponovo“.")
+    aid, claim = str(old["article_id"]), f"regen:{asset_id}"
+    if not _claim(aid, claim):
+        raise PermissionError("Ova slika se već pravi ponovo; sačekaj da se završi.")
+    try:
+        rep = {}
+        if key == "ig_carousel":
+            tpl, pages, origin, rep = _render_pages(key, content, photos, canva_ok=not inp.get("local"))
+            data = pages[min(inp.get("page", 0), len(pages) - 1)]
+            rep["page"] = inp.get("page", 0)
+        else:
+            tpl, data, origin = _render_png(key, content, photos.get("IMAGE"), canva_ok=not inp.get("local"), report=rep)
+        jpeg = data[:3] == b"\xff\xd8\xff"
+        path, h = storage.save(f"assets/{aid}/{key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
+                               f"{'.jpg' if jpeg else '.png'}", data)
+        try:
+            new_id = _commit_regenerated(old, inp, content, rep, tpl, path, h, jpeg, origin, user_id)
+        except Exception:
+            if f := storage.resolve(path):
+                f.unlink()
+            raise
+    finally:
+        _release(aid, claim)
+    return {"asset_id": new_id, "origin": origin}
+
+
+def _commit_regenerated(old, inp, content, rep, tpl, path, h, jpeg, origin, user_id) -> str:
+    """The new visual takes the old one's place, in one transaction, only if the post and the old visual are unchanged."""
     with db.tx() as c:
-        new = c.execute("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height, storage_path, mime,
-                           origin, license, credit, alt_text, content_hash, source_url, source_page_url, third_party,
+        # control of PR 41, point 6: checked again at the end, under lock: the post may have gone out meanwhile
+        now = c.execute("select state::text from social_posts where id = %s for update", [old["social_post_id"]]).fetchone()
+        still = c.execute("select active from visual_assets where id = %s for update", [old["id"]]).fetchone()
+        if not now or now["state"] in ("publishing", "published", "rejected") or not still["active"]:
+            raise PermissionError("Objava se u međuvremenu promenila (objavljena, odbijena ili slika već zamenjena); "
+                                  "ništa nije izmenjeno.")
+        new = c.execute("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height, storage_path,
+                           mime, origin, license, credit, alt_text, content_hash, source_url, source_page_url, third_party,
                            input_hash, render_report)
                            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,null,%s) returning *""",
                         [old["article_id"], old["social_post_id"], tpl["id"], old["format"], old["width"], old["height"], path,
@@ -1023,7 +1066,7 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
                   [old["id"], new["id"], old["social_post_id"]])
         db.audit("user" if user_id else "system", str(user_id or "studio"), "visual.regenerated", "visual_asset",
                  str(old["id"]), {"new": str(new["id"])}, conn=c)
-    return {"asset_id": str(new["id"]), "origin": origin}
+    return str(new["id"])
 
 
 def _research_enabled() -> bool:
@@ -1714,11 +1757,14 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [article_id])
     content = {"kicker": o.get("kicker"), "title": o.get("overlay_title") or v["headline"].replace("[TEST] ", ""),
                "palette": o.get("palette", "ivory")}
+    asset = None
     if composition:
         asset = _save_cover(article_id, photo, composition, o.get("alt_text", ""), run_id=res.run_id)
-    else:
+    elif photo is not None:
         asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
                               primary=True, origin_photo=photo_origin, photo_source=photo_source)
+    else:   # control of PR 41, point 1: never a title card instead of a photo; approval waits for a real one
+        notes.append(NO_COVER_NOTE)
 
     inline: list[dict] = []
     for s in slots:
@@ -1766,7 +1812,8 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                      "dodaj fotografiju pre odobravanja.")
     spec = {**o, "photo_asset": None, "has_photo": photo is not None, "made_for_headline": v["headline"],
             "body_images_made": len(inline), "third_party_images": sum(1 for x in inline if x["third_party"]) + (1 if photo_source else 0),
-            "picks": picks, "image_research_problems": [photo_checks.scrub_text(x) for x in problems[:8]]}
+            "picks": picks, "image_research_problems": [photo_checks.scrub_text(x) for x in problems[:8]],
+            "cover_missing": asset is None}
     note = " ".join(notes)
     with db.tx() as c:
         if move_state:
@@ -1778,12 +1825,50 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             c.execute("update articles set meta = meta || %s where id = %s", [_j({"visual_note": note}), article_id])
         else:
             c.execute("update articles set meta = meta - 'visual_note' where id = %s", [article_id])
-    if photo is not None and photo_source is None:
+    if photo is not None and photo_source is None and asset is not None:
         # social cards reuse only Cliché's own photo: a brand's photo is credited on the site, not reposted on Instagram
-        storage.save(f"assets/{article_id}/photo.png", photo)
-    elif photo_source is not None and (old := storage.resolve(f"assets/{article_id}/photo.png")):
-        old.unlink()  # an earlier own photo no longer matches this featured image
-    return {"run_id": res.run_id, "asset_id": str(asset["id"]), "inline_asset_ids": [str(x["id"]) for x in inline]}
+        save_social_photo(article_id, photo, "nina")
+    elif photo_source is not None or asset is None:
+        drop_social_photo(article_id)  # an earlier own photo no longer matches this featured image
+    return {"run_id": res.run_id, "asset_id": str(asset["id"]) if asset else None,
+            "inline_asset_ids": [str(x["id"]) for x in inline]}
+
+
+NO_COVER_NOTE = ("Naslovna fotografija nedostaje: Studio ne pravi naslovnu bez fotografije. Postavi fotografiju "
+                 "(„Postavi svoju fotografiju“ ili „Postavi gotovu naslovnu“) pre odobravanja.")
+
+
+def save_social_photo(article_id: str, data: bytes, origin: str, *, conn=None) -> None:
+    """Control of PR 41, point 2: the photo the social cards may use (Cliché's own) is kept together with a record of
+    where it came from and its hash. Only a photo with this record is ever read for social (social_photo)."""
+    import hashlib
+    path, _ = storage.save(f"assets/{article_id}/photo.png", data)
+    db.exec("update articles set meta = meta || %s where id = %s",
+            [_j({"social_photo": {"own": True, "from": origin, "sha256": hashlib.sha256(data).hexdigest()}}), article_id], conn)
+
+
+def drop_social_photo(article_id: str, *, conn=None) -> None:
+    if old := storage.resolve(f"assets/{article_id}/photo.png"):
+        old.unlink()
+    db.exec("update articles set meta = meta - 'social_photo' where id = %s", [article_id], conn)
+
+
+def social_photo(article_id: str) -> tuple[bytes, str] | None:
+    """Cliché's own photo for the social cards, or None. Unknown origin (no record, or a file that is not the recorded
+    one) is never used. Returns the bytes and an unchanging copy's path (by hash), which a visual keeps as its input."""
+    import hashlib
+    rec = (db.val("select meta->'social_photo' from articles where id = %s", [article_id]) or {})
+    try:
+        data = storage.read(f"assets/{article_id}/photo.png")
+    except FileNotFoundError:
+        return None
+    sha = hashlib.sha256(data).hexdigest()
+    if not (isinstance(rec, dict) and rec.get("own") is True and rec.get("sha256") == sha):
+        return None
+    path = f"assets/{article_id}/social-src-{sha[:24]}.png"
+    if not storage.resolve(path):
+        storage.save(path, data)
+    return data, path
 
 
 def _weekly_horoscope(a: dict, v: dict) -> dict | None:
@@ -1943,10 +2028,8 @@ def horoscope_weekly_carousel(v: dict, article_id: str, palette: str) -> tuple[l
     headline = v["headline"].replace("[TEST] ", "")
     vis = ex.get("visuals") or []
     cover_cap = next((x.get("caption") for x in vis if x.get("slot") == "cover" and x.get("caption")), headline)
-    try:
-        cover_photo = storage.read(f"assets/{article_id}/photo.png")
-    except FileNotFoundError:
-        cover_photo = None
+    own = social_photo(article_id)   # only Cliché's own photo, with its recorded origin (control of PR 41, 2b)
+    cover_photo = own[0] if own else None
     slides: list[dict] = []
     cards: list[tuple[str, dict, bytes | None]] = []
 
@@ -2002,18 +2085,13 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     kicker = spec.get("kicker") or (cat["name_sr"].upper() if cat else "CLICHÉ")
     category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
     title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
-    photo, photo_path, social_notes = None, f"assets/{article_id}/photo.png", []
-    try:
-        photo = storage.read(photo_path)
-    except FileNotFoundError:
-        pass
-    if photo is not None and not (a["meta"] or {}).get("social_photo") and db.val(
-            """select 1 from visual_assets where article_id = %s and active and social_post_id is null
-               and format = 'web_featured' and origin = 'owner_upload'""", [article_id]):
-        # owner 2026-12-24: a photo uploaded before „moja / tuđa“ existed may be someone else's: never reposted
-        photo = None
-        social_notes.append("Fotografija postavljena pre izbora „moja / tuđa“ nije korišćena na mrežama; "
-                            "postavi je ponovo kao svoju ako jeste.")
+    photo, photo_path, social_notes = None, None, []
+    if own := social_photo(article_id):
+        photo, photo_path = own
+    elif storage.resolve(f"assets/{article_id}/photo.png"):
+        # a photo without a recorded origin (made before 2026-12-24) may be someone else's: never reposted
+        social_notes.append("Fotografija bez zabeleženog porekla nije korišćena na mrežama; postavi je kao svoju "
+                            "(„Postavi svoju fotografiju“ → Moja) ako jeste.")
     db.exec("update social_posts set state = 'rejected' where article_id = %s and state in ('draft','awaiting_approval')", [article_id])
     created = []
 
@@ -2094,9 +2172,15 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     reel = {"reel_concept": o.get("reel_concept", ""), "tiktok_video_concept": (o.get("tiktok") or {}).get("video_concept", "")}
     if a["kind"] != "horoscope":
         try:  # cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it)
-            _, png, origin = _render_png("ig_reel_cover", {"category": category, "title": title, "palette": pal}, photo)
-            path, _h = storage.save(f"assets/{article_id}/reel-cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", png)
-            reel["reel_cover"] = {"path": path, "origin": origin}
+            rc_content = {"category": category, "title": title, "palette": pal}
+            ih = _input_hash("ig_reel_cover", rc_content, [photo], False)
+            prev = (a["meta"] or {}).get("reel_cover") or {}
+            if prev.get("input_hash") == ih and prev.get("path") and storage.resolve(prev["path"]):
+                reel["reel_cover"] = {**prev, "reused": True}   # unchanged: no new Canva call (control of PR 41, 5c)
+            else:
+                _, png, origin = _render_png("ig_reel_cover", rc_content, photo)
+                path, _h = storage.save(f"assets/{article_id}/reel-cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", png)
+                reel["reel_cover"] = {"path": path, "origin": origin, "input_hash": ih}
         except Exception as e:  # noqa: BLE001  the cover is extra material: it never stops the package
             reel["reel_cover_error"] = str(e)[:200]
     if social_notes:

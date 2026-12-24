@@ -21,9 +21,17 @@ def make_article(title="Gate test") -> str:
     a = db.one("insert into articles(kind, title, state) values ('article', %s, 'writing') returning id", [title])
     db.exec("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description)
                values (%s, 0, 'agent', %s, 'Telo teksta', %s, 'SEO', 'Meta')""", [a["id"], title, "gate-" + str(a["id"])[:8]])
+    give_cover(str(a["id"]))
     for s in ("qc_review", "visuals", "awaiting_approval"):
         db.exec("update articles set state = %s where id = %s", [s, a["id"]])
     return str(a["id"])
+
+
+def give_cover(aid: str) -> None:
+    """A real (test) cover photo: since PR 41 no text is approved without one."""
+    db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin, license, content_hash, is_primary)
+               values (%s, 'web_featured', 1600, 900, 'assets/test-cover.jpg', 'image/jpeg', 'template_render', 'Cliché', 'h', true)""",
+            [aid])
 
 
 def test_direct_publication_insert_blocked():

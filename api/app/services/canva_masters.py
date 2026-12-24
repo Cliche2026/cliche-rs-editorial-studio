@@ -121,9 +121,9 @@ def allowed() -> bool:
     return False
 
 
-def record_use(key: str, design_id: str, new_design: str, pages: int, *, run_id: str | None = None) -> None:
-    """One row per Canva autofill + export: the Budget page shows how many were made (Canva Pro: no per-call price)."""
+def record_use(key: str, design_id: str, new_design: str = "", pages: int = 0, *, run_id: str | None = None) -> None:
+    """One row per Canva autofill + export ATTEMPT, written before the call (a failed one counts towards the limit too):
+    the Budget page shows how many were made (Canva Pro: no per-call price)."""
     from . import budget
     budget.record_cost(run_id=run_id, agent_key="designer", provider="canva", model=f"master:{design_id}", kind="tool",
-                       units={"autofill": 1, "export_pages": pages, "template": key, "design": new_design},
-                       est=0, cost=0, is_test=False, note=f"{key} -> {new_design}")
+                       units={"autofill": 1, "template": key}, est=0, cost=0, is_test=False, note=f"{key}: pokušaj")

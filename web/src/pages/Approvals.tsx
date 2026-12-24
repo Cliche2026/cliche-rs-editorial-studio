@@ -87,6 +87,7 @@ export function ApprovalDetail() {
             {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
+          {tab === "social" && art.meta?.social_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Mreže:</b> {art.meta.social_note}</div>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
             {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
               <img src={data.reel_cover_url} alt="Naslovna za Reel" className="w-48 rounded-lg border border-[var(--color-line)]" />

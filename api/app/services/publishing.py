@@ -93,6 +93,11 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
             raise ApprovalError("Tekst ima tuđe fotografije čija dozvola nije potvrđena: "
                                 + "; ".join(x["label"] for x in missing[:5]) + ". Proveri stvarne dozvole za te fotografije "
                                 "i potvrdi ih, ili ih zameni.")
+        # control of PR 41, point 1: no text goes to the portal without a real cover photo (never a title card)
+        if not c.execute("""select 1 from visual_assets where article_id = %s and active and social_post_id is null
+                            and format = 'web_featured' and is_primary""", [article_id]).fetchone():
+            raise ApprovalError("Tekst nema naslovnu fotografiju. Postavi je („Postavi svoju fotografiju“ ili "
+                                "„Postavi gotovu naslovnu“), pa odobri ponovo.")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision,
                           comment, approver_id, scheduled_for) values ('article', %s, %s, 'website', %s, 'approved', %s, %s, %s)

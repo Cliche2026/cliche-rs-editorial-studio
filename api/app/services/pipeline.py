@@ -131,8 +131,10 @@ def _counted(article_id: str, step: str, r: dict, escalate: bool = True) -> dict
 
 
 def _visual_ready(article_id: str) -> bool:
-    return bool(db.val("""select exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
-                                         and va.active and va.is_primary)
+    # a run that found no cover photo is done too (control of PR 41, point 1): it is not repeated (and paid) every tick
+    return bool(db.val("""select (exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
+                                          and va.active and va.is_primary)
+                                 or coalesce(a.design_spec->>'cover_missing', '') = 'true')
                                 and coalesce(a.design_spec->>'made_for_headline', '') = v.headline
                             from articles a join article_versions v on v.id = a.current_version_id where a.id = %s""", [article_id]))
 
@@ -157,10 +159,13 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
         elif a["state"] == "social_prep":
             out.append(_counted(aid, "social_prep", _safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id)))
     # owner's rule: once the first draft exists, the designer works in parallel with QC and revisions
-    for a in db.all("""select a.id from articles a where a.kind = 'article' and a.state in ('qc_review', 'revision')
+    for a in db.all("""select a.id from articles a join article_versions v on v.id = a.current_version_id
+                        where a.kind = 'article' and a.state in ('qc_review', 'revision')
                         and coalesce((a.meta->'step_failures'->>'parallel_visual')::int, 0) < 3
                         and not exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
                                         and va.active and va.is_primary)
+                        and not (coalesce(a.design_spec->>'cover_missing', '') = 'true'
+                                 and a.design_spec->>'made_for_headline' = v.headline)
                         order by a.updated_at limit 3"""):
         out.append(_counted(str(a["id"]), "parallel_visual",
                             _safe(f"design_parallel:{a['id']}", h.design, str(a["id"]), execution_id=execution_id, move_state=False),
