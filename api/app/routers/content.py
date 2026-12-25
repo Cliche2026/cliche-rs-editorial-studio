@@ -594,9 +594,9 @@ async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", cr
     never reaches the social cards)."""
     if ownership not in ("own", "third_party"):
         raise HTTPException(400, "ownership: own ili third_party")
-    page = source_page.strip()
-    if ownership == "third_party" and not page.lower().startswith(("https://", "http://")):
-        raise HTTPException(400, "Za tuđu fotografiju upiši adresu stranice sa koje je (izvor).")
+    page = source_page.strip() if ownership == "third_party" else ""   # own photo: no source page is kept
+    if ownership == "third_party" and (why := photo_checks.source_page_error(page)):
+        raise HTTPException(400, f"Za tuđu fotografiju upiši adresu stranice sa koje je (izvor): {why}.")
     data = await file.read()
     if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
         raise HTTPException(400, "bad_image")
@@ -742,10 +742,10 @@ def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str 
     Someone else's photo needs its source page, and its permission is confirmed by the owner at approval."""
     if ownership not in ("own", "third_party"):
         raise HTTPException(400, "ownership: own ili third_party")
-    page = source_page.strip()
     third = ownership == "third_party"
-    if third and not page.lower().startswith(("https://", "http://")):
-        raise HTTPException(400, "Za tuđu fotografiju upiši adresu stranice sa koje je (izvor).")
+    page = source_page.strip() if third else ""   # own photo: no source page is kept (control of PR 44, 3)
+    if third and (why := photo_checks.source_page_error(page)):
+        raise HTTPException(400, f"Za tuđu fotografiju upiši adresu stranice sa koje je (izvor): {why}.")
     if bool(file) == bool(canva.strip()):
         raise HTTPException(400, "Pošalji fotografiju sa računara ili upiši Canva link — jedno od ta dva.")
     a = db.one("select a.*, v.headline from articles a left join article_versions v on v.id = a.current_version_id "
