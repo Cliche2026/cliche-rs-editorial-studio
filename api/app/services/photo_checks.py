@@ -237,6 +237,9 @@ def scrub_text(text: str) -> str:
     return BARE_SECRET.sub("[skriveno]", URL_IN_TEXT.sub(lambda m: safe_url(m.group(0)), text or ""))
 
 
+LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+
+
 def source_page_error(page: str, https_only: bool = False) -> str:
     """Why an address cannot stand as the source page of someone else's photo, or "" when it can (owner 2026-12-25,
     check before release): a public web page with a real host. Refused: no host, spaces, a broken address, a user
@@ -245,8 +248,8 @@ def source_page_error(page: str, https_only: bool = False) -> str:
     page = (page or "").strip()
     if not page.lower().startswith(("https://",) if https_only else ("https://", "http://")):
         return "adresa mora da počne sa https://" if https_only else "adresa mora da počne sa https:// ili http://"
-    if any(ch.isspace() for ch in page):
-        return "adresa ne sme da sadrži razmak"
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in page):
+        return "adresa ne sme da sadrži razmak ni kontrolne znakove"
     try:
         p = urlsplit(page)
         host = (p.hostname or "").lower().rstrip(".")
@@ -263,6 +266,13 @@ def source_page_error(page: str, https_only: bool = False) -> str:
         return ""
     except ValueError:
         pass
+    labels = host.split(".")
+    try:
+        ascii_labels = host.encode("idna").decode("ascii").split(".")
+    except UnicodeError:
+        return "ime sajta u adresi nije ispravno"
+    if len(labels) < 2 or not all(LABEL.fullmatch(x) for x in ascii_labels) or ascii_labels[-1].isdigit():
+        return "ime sajta u adresi nije ispravno (npr. https://www.primer.rs/stranica)"
     if host == "localhost" or "." not in host or host.endswith(
             (".local", ".internal", ".lan", ".localhost", ".intranet", ".corp", ".home.arpa")):
         return "lokalna adresa nije javni izvor"

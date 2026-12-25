@@ -13,8 +13,11 @@ from test_inline_photos import _cleanup  # noqa: F401
 c = TestClient(app, raise_server_exceptions=False)
 BAD = ["https://", "http://", "https:///putanja", "http://[bad", "https://exa mple.rs/x", "javascript:alert(1)",
        "ftp://x.rs/a", "https://localhost/a", "https://127.0.0.1/a", "https://10.0.0.5/a", "https://[::1]/a",
-       "https://intranet/a", "https://server.local/a", "https://ana:tajna@primer.rs/a", "https://primer.rs:99999/a"]
-GOOD = ["https://www.vichy.rs/proizvod", "http://primer.rs", "HTTPS://Primer.RS/a?b=1", "  https://ae.clarins.com/x  "]
+       "https://intranet/a", "https://server.local/a", "https://ana:tajna@primer.rs/a", "https://primer.rs:99999/a",
+       # control of PR 44: host form, control characters
+       "https://primer..rs", "https://.rs", "https://<b>.rs", "https://primer.rs,https://b.rs", "https://primer.123",
+       "https://127.1", "https://0177.0.0.1", "https://primer.rs\x00/a", "https://-primer.rs/a"]
+GOOD = ["https://www.vichy.rs/proizvod", "http://primer.rs", "HTTPS://Primer.RS/a?b=1", "  https://ae.clarins.com/x  ", "https://čokolada.rs/a", "https://my-shop.co.rs/a"]
 
 
 @pytest.mark.parametrize("page", BAD)
@@ -72,3 +75,28 @@ def test_ready_cover_refuses_bad_part_page(page):
     with pytest.raises(ValueError, match="red 1"):
         h.ready_cover(aid, _img(1600, 900), [{"brand": "Vichy", "product": "Serum", "page_url": page}],
                       "pozadina uklonjena", user_id=u["id"])
+
+
+def test_nul_in_source_is_400_not_500():
+    hdr, _ = _owner()
+    aid = _article()
+    r = c.post(f"/api/articles/{aid}/inline-photos", headers=hdr,
+               data={"ownership": "third_party", "source_page": "https://primer.rs\x00/a"},
+               files={"file": ("f.jpg", _img(), "image/jpeg")})
+    assert r.status_code == 400, r.text
+
+
+@pytest.mark.parametrize("page", ["https://", "https://primer.rs\x00/a", "https://www.vichy.rs/p"])
+def test_own_photo_keeps_no_source(page):
+    hdr, _ = _owner()
+    aid = _article()
+    r = c.post(f"/api/articles/{aid}/inline-photos", headers=hdr, data={"ownership": "own", "source_page": page},
+               files={"file": ("f.jpg", _img(), "image/jpeg")})
+    assert r.status_code == 200, r.text
+    row = db.one("select source_page_url from visual_assets where article_id = %s and active and origin = 'owner_upload'", [aid])
+    assert row and row["source_page_url"] is None
+    r = c.post(f"/api/articles/{aid}/assets", headers=hdr, params={"ownership": "own", "source_page": page},
+               files={"file": ("f.jpg", _img(1800, 1000), "image/jpeg")})
+    assert r.status_code == 200, r.text
+    row = db.one("select source_page_url from visual_assets where article_id = %s and active and format = 'web_featured'", [aid])
+    assert row and row["source_page_url"] is None
