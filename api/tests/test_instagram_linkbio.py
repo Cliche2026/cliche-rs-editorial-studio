@@ -141,26 +141,27 @@ def test_social_package_gets_reel_cover_and_category(monkeypatch):
                   values (%s, 0, 'agent', 'Pet kaputa za zimu', 'Tekst.', 'kaputi-reel', 'SEO', 'Meta') returning id""", [a["id"]])
     db.exec("update articles set current_version_id = %s where id = %s", [v["id"], a["id"]])
     seen = []
-    real = renderer.render
-    monkeypatch.setattr(renderer, "render", lambda tpl, content, photo=None, report=None: seen.append((tpl["key"], content)) or real(tpl, content, photo, report))
+    from app.services import master_look
+    real = master_look.render_local
+    monkeypatch.setattr(master_look, "render_local", lambda key, texts, photos: seen.append((key, texts)) or real(key, texts, photos))
     h.prepare_social(str(a["id"]))
     meta = db.val("select meta from articles where id = %s", [a["id"]])
     assert meta["reel_cover"]["path"] and storage.read(meta["reel_cover"]["path"])
     feed = [c for k, c in seen if k == "ig_post"][0]
-    assert feed["category"] == "Moda"
+    assert feed["KICKER"] == "MODA"     # owner 2026-12-24: drawn from her CLICHÉ master layout (Canva not live here)
     assert {k for k, _ in seen} >= {"ig_post", "ig_story", "ig_reel_cover"}
-    assert all(c["category"] == "Moda" for k, c in seen if k in ("ig_story", "ig_reel_cover"))
+    assert all(c["KICKER"] == "MODA" for k, c in seen if k in ("ig_story", "ig_reel_cover"))
 
 
-def test_owner_canva_templates_used_for_ig_and_never_without_photo(monkeypatch):
-    assert _tpl("ig_post")["canva_brand_template_id"] == "EAHdvff-zAQ" and _tpl("ig_post")["engine"] == "canva"
-    assert _tpl("ig_story")["canva_brand_template_id"] == "EAHdvegfEIY"
-    assert _tpl("ig_reel_cover")["canva_brand_template_id"] == "EAHdvc0SNUY"
+def test_owner_canva_masters_used_for_ig_and_never_without_photo(monkeypatch):
     calls = []
     monkeypatch.setattr(h, "is_live", lambda k: True)
-    monkeypatch.setattr(h.canva_ad, "autofill_and_export", lambda tid, fields, title, photo, w, h_, agent: calls.append((tid, fields)) or b"png")
+    monkeypatch.setattr(h.canva_masters, "reserve", lambda *a, **k: True)
+    monkeypatch.setattr(h.canva_ad, "fill_master", lambda did, texts, media, title, **k: calls.append((did, texts, media)) or ([b"png"], "DCOPY000001"))
     _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, _photo())
-    assert origin == "canva" and calls[-1] == ("EAHdvff-zAQ", {"TITLE": "T", "KICKER": "MODA", "BODY": ""})
+    assert origin == "canva" and data == b"png"
+    did, texts, media = calls[-1]
+    assert did == "DAHerL2_MB0" and texts == {"TITLE": "T", "KICKER": "MODA"} and set(media) == {"IMAGE"}
     n = len(calls)
     _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, None)  # sample photo must never ship
     assert origin == "template_render" and len(calls) == n

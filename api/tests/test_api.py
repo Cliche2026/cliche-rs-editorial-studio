@@ -78,6 +78,8 @@ def test_commercial_agent_locked(own):
 def test_admin_cannot_approve_or_go_live(adm, own):
     a = db.one("insert into articles(kind, title, state) values ('article','HTTP','writing') returning id")
     db.exec("insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug) values (%s,0,'agent','HTTP','x','http')", [a["id"]])
+    from tests.test_gate import give_cover
+    give_cover(str(a["id"]))   # since PR 41 a text needs a cover photo to be approved
     for s in ("qc_review", "visuals", "awaiting_approval"):
         db.exec("update articles set state = %s where id = %s", [s, a["id"]])
     assert c.post(f"/api/articles/{a['id']}/approve", headers=adm, json={}).status_code == 403

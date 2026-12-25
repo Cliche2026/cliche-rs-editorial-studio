@@ -242,7 +242,8 @@ def test_ai_quality_low_in_text_medium_featured_and_cost_per_quality(monkeypatch
     monkeypatch.setattr(h.budget, "record_cost", lambda **k: ev.append(k) if k.get("kind") == "image" else None)
     aid = _article("moda")
     h.design(aid, move_state=False)
-    assert seen[0] == ("1024x1024", "medium") and set(seen[1:]) == {("1536x1024", "low")}
+    # owner 2026-12-24: the portal cover is the photo over the whole 16:9 frame, so the AI cover is landscape
+    assert seen[0] == ("1536x1024", "medium") and set(seen[1:]) == {("1536x1024", "low")}
     assert {e["model"] for e in ev} == {"gpt-image-2.6-sunburst:medium", "gpt-image-2.6-flare:low"}
     low = next(e for e in ev if e["model"] == "gpt-image-2.6-flare:low")
     # charged at the tokens OpenAI reported (100 in x $5 + 300 out x $30 per 1M), not at the per-image estimate
@@ -324,6 +325,6 @@ def test_owner_removes_a_photo_and_upload_keeps_text_photos():
     assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 2
     feat = db.val("select id from visual_assets where article_id = %s and active and is_primary", [aid])
     assert c.post(f"/api/articles/{aid}/assets/{feat}/remove", headers=hdr).status_code == 404   # featured is replaced, not removed
-    up = c.post(f"/api/articles/{aid}/assets", headers=hdr, files={"file": ("x.jpg", _jpeg(), "image/jpeg")})
+    up = c.post(f"/api/articles/{aid}/assets", headers=hdr, files={"file": ("x.jpg", _jpeg(1600, 900), "image/jpeg")})
     assert up.status_code == 200, up.text
     assert db.val("select count(*) from visual_assets where article_id = %s and active and format = 'web_inline'", [aid]) == 2

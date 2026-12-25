@@ -294,6 +294,8 @@ def test_horoscope_carousel_keeps_all_twelve_signs(owner):
     db.exec("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, extra)
                values (%s, 0, 'agent', 'Dnevni horoskop', 'telo', %s, %s)""",
             [a["id"], "horoskop-n05-" + str(a["id"])[:6], {"signs": {k: {"general": f"{names[k]} — {text}"} for k in signs}}])
+    from tests.test_gate import give_cover
+    give_cover(str(a["id"]))   # since PR 41 a text needs a cover photo to be approved
     for s in ("qc_review", "visuals", "social_prep"):
         db.exec("update articles set state = %s where id = %s", [s, a["id"]])
     handlers.prepare_social(str(a["id"]))

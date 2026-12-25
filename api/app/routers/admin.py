@@ -272,7 +272,7 @@ def analytics(days: int = 30, user: dict = Depends(require("read"))):
 
 # ------------------------------------------------------------------ settings & categories
 SETTING_KEYS_OWNER = {"publishing_paused", "paused_channels", "commercial_agents_allowed", "production",
-                      "publish_slots", "qc_max_revisions", "agents_paused"}
+                      "publish_slots", "qc_max_revisions", "agents_paused", "canva_masters", "canva_limits"}
 SETTING_KEYS_ADMIN = {"agents_paused", "qc_max_revisions", "brand", "timezone"}
 
 
