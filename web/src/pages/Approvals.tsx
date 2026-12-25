@@ -403,11 +403,38 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
             onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, {}); setI(0); onChange(); })}>
             Osveži po novom Canva šablonu
           </button>}
+        {s.channel === "instagram_story" && !edit && <StoryHandoff s={s} assets={assets} i={i} />}
         {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}
         {s.channel === "tiktok" && <div className="text-xs text-[var(--color-muted)] mt-2">TikTok foto objava: slike se listaju, zvuk se bira u TikToku. Link do teksta ide u profil (TikTok ne pravi link u opisu).</div>}
       </div>
     </div>
   );
+}
+
+/** Owner 2026-12-25: the API cannot put a clickable Link sticker on a Story, so she saves the frames here and posts
+ *  them herself from the Instagram app, with the article's address copied for the sticker. Nothing is sent anywhere. */
+export function StoryHandoff({ s, assets, i }: { s: any; assets: any[]; i: number }) {
+  const [copied, setCopied] = useState(false);
+  const frames = assets.filter((x: any) => x?.url);
+  if (!frames.length && !s.link_url) return null;
+  const name = (n: number) => `cliche-story-${n + 1}`;
+  const saveAll = () => frames.forEach((x: any, n: number) => {
+    const el = document.createElement("a"); el.href = x.url; el.download = name(n); document.body.appendChild(el); el.click(); el.remove();
+  });
+  return <div className="mt-3 rounded-lg border border-[var(--color-line)] p-2 text-xs grid gap-1.5" data-testid="story-handoff">
+    <b>Objavi sama, sa linkom na tekst</b>
+    <div className="flex flex-wrap gap-2">
+      {frames[i] && <a href={frames[i].url} download={name(i)} className="btn btn-ghost btn-sm">Sačuvaj ovu sliku</a>}
+      {frames.length > 1 && <button className="btn btn-ghost btn-sm" onClick={saveAll}>Sačuvaj sve ({frames.length})</button>}
+      {s.link_url && <button className="btn btn-ghost btn-sm" onClick={async () => {
+        await navigator.clipboard.writeText(s.link_url); setCopied(true); setTimeout(() => setCopied(false), 2000);
+      }}>{copied ? "Link kopiran" : "Kopiraj link teksta"}</button>}
+    </div>
+    {s.link_url ? <span className="break-all text-[var(--color-muted)]">{s.link_url}</span>
+      : <span className="text-[var(--color-muted)]">Link na tekst se pojavljuje kad tekst ima adresu na cliche.rs.</span>}
+    <p className="text-[11px] text-[var(--color-muted)]">U Instagramu: nova priča → izaberi sačuvanu sliku → stiker „Link” → nalepi adresu.
+      Ako Story objavljuješ sama, nemoj ga odobravati ovde, da ne ode još jednom automatski bez linka.</p>
+  </div>;
 }
 
 /** Owner 2026-12-22: „Napravi novu naslovnu“ — only the cover, from the photos already kept with the text. Free: no
