@@ -115,70 +115,107 @@ def clean_cover(data: bytes, w: int = 1600, h: int = 900) -> bytes:
     return buf.getvalue()
 
 
-def _text_center(d: ImageDraw.ImageDraw, W: int, y: int, text: str, f, fill, max_w: int, spacing: float = 1.12) -> int:
-    for ln in renderer._wrap(d, text, f, max_w):
-        tw = d.textlength(ln, font=f)
-        d.text(((W - tw) / 2, y), ln, font=f, fill=fill)
-        y += int(f.size * spacing)
-    return y
+# Pixel rectangles based on the approved 1080px Canva masters. Category is an independent
+# anchored element, never moved down by the title. Vertical app covers keep the safe area above controls.
+LAYOUT_VERSION = "measured-title-v1"
+LAYOUTS = {
+    "ig_post": ((160, 980, 920, 1175), (90, 1200, 990, 1245), 72, 28),
+    "sponsored_ig": ((160, 980, 920, 1175), (90, 1200, 990, 1245), 72, 28),
+    "ig_carousel": ((120, 890, 960, 1110), (90, 1135, 990, 1180), 80, 28),
+    "ig_story": ((100, 1350, 980, 1580), (90, 1605, 990, 1655), 88, 32),
+    "ig_reel_cover": ((130, 930, 950, 1155), (130, 1180, 950, 1240), 80, 32),
+    "tiktok_cover": ((130, 930, 950, 1155), (130, 1180, 950, 1240), 80, 32),
+}
+WHITE = "#FFFFFF"
 
 
-def _spaced(s: str) -> str:
-    return " ".join(s.upper())
+def fit_text(d, text, box, kind, maximum, minimum, *, weight=None, spacing=1.15):
+    """Measure actual font glyph bounds, not character counts. Do not truncate or overlap;
+    if the full text cannot fit at the readable minimum, refuse the render."""
+    x0, y0, x1, y1 = box
+    for size in range(maximum, minimum - 1, -1):
+        f = renderer.font(kind, size, weight=weight)
+        lines = renderer._wrap(d, text, f, x1 - x0)
+        if not lines:
+            return f, [], size, 0
+        bounds = [d.textbbox((0, 0), line, font=f) for line in lines]
+        step = max(round(size * spacing), max(b[3]-b[1] for b in bounds))
+        height = (len(lines)-1)*step + max(b[3]-b[1] for b in bounds)
+        if height <= y1-y0 and all(b[2]-b[0] <= x1-x0 for b in bounds):
+            return f, list(zip(lines, bounds)), step, height
+    raise ValueError("Pun tekst ne staje u predviđeno polje šablona.")
 
 
-def _page_photo(photo: bytes | None, key: str) -> Image.Image:
+def _draw_fit(d, text, box, kind, maximum, minimum, *, weight=None, spacing=1.15, fill=WHITE):
+    x0, y0, x1, y1 = box
+    f, lines, step, height = fit_text(d, text, box, kind, maximum, minimum, weight=weight, spacing=spacing)
+    y = y0 + (y1-y0-height)//2
+    for line, (l, t, r, b) in lines:
+        d.text((round((x0+x1-r+l)/2)-l, y-t), line, font=f, fill=fill)
+        y += step
+    return {"font_px": f.size, "box": list(box), "lines": [line for line, _ in lines]}
+
+
+def _base(key, photo, export=None, *, text_card=False):
     w, h = MASTERS[key]["size"]
-    if photo is None:
-        return Image.new("RGB", (w, h), renderer._hex(PALETTE["bordo"]))
-    prepared, _ = prepare_photo(photo, key)
-    return _open(prepared)
+    if text_card:
+        img = Image.new("RGB", (w, h), renderer._hex(PALETTE["bordo"]))
+    elif photo:
+        img = cover_crop(_open(photo), w, h)
+    else:
+        img = Image.new("RGB", (w, h), renderer._hex(PALETTE["bordo"]))
+    if export is not None:
+        original = _open(export)
+        if original.size != (w, h):
+            raise ValueError("Canva je vratila pogrešne dimenzije.")
+        # Retain the exported original Canva logo and its surrounding photograph.
+        # Below the logo use the same prepared full-bleed source, so no overflowing
+        # old title or category can survive. Feather the boundary above any text.
+        mask = Image.new("L", (1, h), 0)
+        start, end = (220, 360) if text_card else (int(h*.18), int(h*.35))
+        for y in range(end):
+            mask.putpixel((0, y), 255 if y <= start else round(255*(end-y)/(end-start)))
+        img = Image.composite(original, img, mask.resize((w,h)))
+    else:
+        top = .105 if key in ("ig_reel_cover", "tiktok_cover") else .065 if h > w*1.5 else .05
+        renderer._draw_logo(img, w/2, int(h*top), int(h*.022), PALETTE["champagne"])
+    return img
 
 
-def _photo_page(img: Image.Image, key: str, title: str, kicker: str) -> bytes:
-    m = MASTERS[key]
-    W, H = img.size
-    # small logo at the top, like the masters: lower on 9:16 Reels/TikTok so the apps' top bar never covers it
-    vertical_app = key in ("ig_reel_cover", "tiktok_cover", "reels_video", "tiktok_video")
-    top = 0.105 if vertical_app else 0.065 if H > W * 1.5 else 0.05
-    renderer._draw_logo(img, W / 2, int(H * top), int(H * 0.022), PALETTE["champagne"])
-    d = ImageDraw.Draw(img)
-    tf = renderer.font("serif", int(W * (0.074 if H > 1500 else 0.067)), weight=700)
-    kf = renderer.font("sans", int(W * 0.026))
-    y = int(H * m["text_zone"][0])
-    if title:
-        y = _text_center(d, W, y, title.replace("\n", " "), tf, renderer._hex("#FFFFFF"),
-                         int(W * (0.76 if vertical_app else 0.8))) + int(H * 0.018)
-    if kicker:
-        _text_center(d, W, y, _spaced(kicker), kf, renderer._hex("#FFFFFF"), int(W * 0.9))
-    return _png(img)
-
-
-def _text_page(key: str, heading: str, body: str) -> bytes:
-    W, H = MASTERS[key]["size"]
-    img = Image.new("RGB", (W, H), renderer._hex(PALETTE["bordo"]))
-    renderer._draw_logo(img, W / 2, int(H * 0.05), int(H * 0.022), PALETTE["champagne"])
-    d = ImageDraw.Draw(img)
-    y = int(H * 0.32)
-    if heading:
-        y = _text_center(d, W, y, heading, renderer.font("serif", int(W * 0.07), weight=700),
-                         renderer._hex("#FFFFFF"), int(W * 0.82)) + int(H * 0.04)
-    if body:
-        _text_center(d, W, y, body, renderer.font("sans", int(W * 0.04)), renderer._hex(PALETTE["ivory"]), int(W * 0.78), 1.4)
-    return _png(img)
-
-
-def _png(img: Image.Image) -> bytes:
+def _png(img):
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
 
 
-def render_local(key: str, texts: dict, photos: dict[str, bytes | None]) -> list[bytes]:
-    """The master's layout drawn by the Studio: one PNG per page (carousel: three)."""
+def render_fitted(key, texts, photos, exports=None):
+    """One deterministic fit pass on every still PNG, including Canva exports.
+    Preserve the Canva logo, original image and approved composition; fit text
+    inside separate rectangles. The editable Canva copy remains unchanged."""
+    layout = LAYOUTS[key]
+    pages, report = [], []
+    title_box, category_box, title_size, category_size = layout
+    def page(photo, idx, title, kicker, tb=title_box, kb=category_box, ts=title_size, ks=category_size):
+        img = _base(key, photo, exports[idx] if exports is not None else None)
+        d = ImageDraw.Draw(img)
+        entries = {"title": _draw_fit(d, title, tb, "serif", ts, 32, weight=700),
+                   "category": _draw_fit(d, kicker, kb, "sans", ks, 20)}
+        pages.append(_png(img))
+        report.append(entries)
+    page(photos.get("IMAGE"), 0, texts.get("TITLE", ""), texts.get("KICKER", ""))
     if key == "ig_carousel":
-        return [_photo_page(_page_photo(photos.get("IMAGE"), key), key, texts.get("TITLE", ""), texts.get("KICKER", "")),
-                _text_page(key, texts.get("BODY_TITLE", ""), texts.get("BODY", "")),
-                _photo_page(_page_photo(photos.get("IMAGE2"), key), key, texts.get("TITLE2", ""), "više na cliche.rs")]
-    return [_photo_page(_page_photo(photos.get("IMAGE"), key), key, texts.get("TITLE", ""), texts.get("KICKER", ""))]
+        img = _base(key, None, exports[1] if exports is not None else None, text_card=True)
+        d = ImageDraw.Draw(img)
+        heading = _draw_fit(d, texts.get("BODY_TITLE", ""), (90, 390, 990, 555), "serif", 80, 38, weight=700)
+        body = _draw_fit(d, texts.get("BODY", ""), (120, 585, 960, 1040), "sans", 44, 30,
+                         spacing=1.4, fill=PALETTE["ivory"])
+        pages.append(_png(img))
+        report.append({"heading": heading, "body": body})
+        page(photos.get("IMAGE2"), 2, texts.get("TITLE2", ""), "VIŠE NA CLICHE.RS",
+             (90, 980, 990, 1145), (90, 1175, 990, 1220), 64, 26)
+    return pages, report
 
+
+def render_local(key, texts, photos):
+    prepared = {k: prepare_photo(v, key)[0] if v else None for k, v in photos.items()}
+    return render_fitted(key, texts, prepared)[0]

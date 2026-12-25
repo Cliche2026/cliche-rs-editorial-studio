@@ -819,6 +819,8 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     assert res.status_code == 200, res.text
     assert len(canva) == 1 and canva[0]["design"] == "DAHerL0t0N0"
     assert canva[0]["texts"]["TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
+    assert canva[0]["texts"]["BODY_TITLE"] == "Iz teksta"
+    assert canva[0]["texts"]["BODY"] == "Uvod o kaputima."
     assert len(res.json()["asset_ids"]) == 3
     assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car]) == before
     assert db.val("select state from social_posts where id = %s", [car]) == "awaiting_approval"
@@ -865,3 +867,28 @@ def test_headline_is_never_shortened_for_social_visual():
     headline = "Pun naslov: " + "Ovo je tačan naslov članka, bez skraćivanja. " * 4
     assert canva_masters.fields("ig_post", {"title": headline, "category": "Moda"})["TITLE"] == headline
     assert " ".join(canva_masters.fields("tiktok_cover", {"title": headline, "category": "Moda"})["TITLE"].split()) == " ".join(headline.split())
+
+
+def test_fitted_title_and_category_have_distinct_boxes_on_every_master():
+    title = "Sto za dvoje: gde na prazničnu večeru u Beogradu — i kako da odaberete savršeno mesto za dvoje"
+    for key in master_look.LAYOUTS:
+        w, height = canva_masters.MASTERS[key]["size"]
+        photo = _img(w, height, (35, 40, 45))
+        texts = {"TITLE": title, "KICKER": "THE BELGRADE EDIT", "BODY_TITLE": "Iz teksta",
+                 "BODY": "Prva rečenica iz odobrenog članka. Druga rečenica iz istog teksta.", "TITLE2": title}
+        pages, report = master_look.render_fitted(key, texts, {"IMAGE": photo, "IMAGE2": photo})
+        assert " ".join(report[0]["title"]["lines"]) == title
+        assert " ".join(report[0]["category"]["lines"]) == "THE BELGRADE EDIT"
+        assert report[0]["title"]["box"][3] < report[0]["category"]["box"][1]
+        im = Image.open(io.BytesIO(pages[0])).convert("RGB")
+        for field in ("title", "category"):
+            box = report[0][field]["box"]
+            assert any(min(p) > 230 for p in im.crop(tuple(box)).getdata())
+        if key == "ig_carousel":
+            assert " ".join(report[1]["body"]["lines"]) == texts["BODY"]
+
+
+def test_carousel_excerpt_is_from_article_not_social_copy():
+    intro = "Praznična večera ne mora da bude rezervisana za 31. decembar. Izaberite mesto za svoje veče."
+    assert h._carousel_excerpt({"intro": intro, "subtitle": "Drugo"}) == intro
+    assert h._carousel_excerpt({"intro": "", "subtitle": "Odobren podnaslov."}) == "Odobren podnaslov."

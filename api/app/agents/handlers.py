@@ -856,11 +856,14 @@ def _render_pages(template_key: str, content: dict, photos: dict[str, bytes | No
             pages, new_id = canva_ad.fill_master(m["design_id"], texts, media, content.get("title") or "Cliché",
                                                   export="png", width=w, height=h, agent="designer",
                                                   required_texts=m["texts"], pages=m["pages"])
-            return tpl, pages, "canva", {**report, "canva_design": new_id}
+            pages, fitted = master_look.render_fitted(template_key, texts, prepared, exports=pages)
+            return tpl, pages, "canva", {**report, "canva_design": new_id,
+                                        "layout_version": master_look.LAYOUT_VERSION, "fit": fitted}
         except Exception as e:  # noqa: BLE001  one bounded try; the Studio's own drawing takes over
             notify.send("Canva nije uspela — vizual je nacrtao Studio", str(e)[:300], "warning", "/visuals")
             report["canva_error"] = str(e)[:200]
-    return tpl, master_look.render_local(template_key, texts, prepared), "template_render", report
+    pages, fitted = master_look.render_fitted(template_key, texts, prepared)
+    return tpl, pages, "template_render", {**report, "layout_version": master_look.LAYOUT_VERSION, "fit": fitted}
 
 
 def _render_png(template_key: str, content: dict, photo: bytes | None, *, canva_ok: bool = True,
@@ -887,7 +890,7 @@ def _input_hash(template_key: str, content: dict, photos: list[bytes | None], lo
     instead of being made (and paid) again."""
     import hashlib
     m = canva_masters.master_for(template_key) or {}
-    parts = [template_key, m.get("design_id", ""), "local" if local else "any",
+    parts = [template_key, m.get("design_id", ""), master_look.LAYOUT_VERSION if m else "", "local" if local else "any",
              json.dumps(canva_masters.fields(template_key, content) if m else content, sort_keys=True, default=str)]
     parts += [hashlib.sha256(p).hexdigest() if p else "-" for p in photos]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
@@ -1089,6 +1092,32 @@ SOCIAL_REFRESH_MASTERS = {"instagram_feed": "ig_post", "instagram_carousel": "ig
                           "instagram_story": "ig_story", "facebook": "ig_post", "tiktok": "tiktok_cover"}
 
 
+def _carousel_excerpt(v: dict) -> str:
+    """Use a complete, verbatim excerpt from the approved article, never social slide copy."""
+    import re
+    for value in (v.get("intro"), v.get("subtitle"), v.get("body_md")):
+        if not value:
+            continue
+        # The intro/subtitle are plain editorial text. A body fallback may contain Markdown.
+        for paragraph in str(value).split("\n\n"):
+            paragraph = paragraph.strip()
+            if not paragraph or paragraph.startswith(("#", "|", "!", "-")):
+                continue
+            if any(x in paragraph for x in ("[", "]", "*", "http")):
+                continue
+            if len(paragraph) <= 280:
+                return paragraph
+            sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+            excerpt = ""
+            for sentence in sentences:
+                if len((excerpt + " " + sentence).strip()) > 280:
+                    break
+                excerpt = (excerpt + " " + sentence).strip()
+            if excerpt:
+                return excerpt
+    raise ValueError("Nema kratkog odlomka iz odobrenog teksta za drugu karticu.")
+
+
 def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
     sp = db.one("select * from social_posts where id = %s", [post_id])
     if not sp:
@@ -1136,8 +1165,8 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
         slides = sp["slides"] or []
         mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
         end = slides[-1] if len(slides) > 2 else {}
-        content.update(body_title=mid.get("title") or v["subtitle"] or title,
-                       body=mid.get("text") or v["intro"] or title,
+        content.update(body_title="Iz teksta",
+                       body=_carousel_excerpt(v),
                        title2=end.get("title") or end.get("text") or v["subtitle"] or title)
     claim = f"refresh-social:{post_id}"
     if not _claim(aid, claim):
@@ -2300,8 +2329,8 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         if photo is not None and second:
             mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
             last = slides[-1] if len(slides) > 2 else {}
-            cc = {"category": category, "title": title, "body_title": mid.get("title") or v.get("subtitle") or title,
-                  "body": mid.get("text", "") or v.get("intro") or title,
+            cc = {"category": category, "title": title, "body_title": "Iz teksta",
+                  "body": _carousel_excerpt(v),
                   "title2": last.get("title") or last.get("text") or v.get("subtitle") or title}
             cslides = [{"title": title, "text": ""}, {"title": cc["body_title"], "text": cc["body"]},
                        {"title": cc["title2"], "text": "Više na cliche.rs"}]
@@ -2313,7 +2342,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
                                 "sopstvena ili AI), a tuđe se ne objavljuju na mrežama.")
         frames = o["instagram_story"]["frames"][:4]
         post("instagram_story", "", [], frames,
-             [("ig_story", {"category": category, "title": title if i == 0 else (f.get("title") or title),
+             [("ig_story", {"category": category, "title": title,
                             "body": f.get("text", ""), "palette": pal}, photo)
               for i, f in enumerate(frames)])
         post("facebook", o["facebook"]["text"], [], [], [("ig_post", {"category": category, "title": title, "palette": pal}, photo)]
