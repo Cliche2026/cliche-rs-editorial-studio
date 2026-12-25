@@ -209,3 +209,28 @@ def test_host_written_with_a_comma_is_cleaned():
 
 def test_number_title_example_in_the_guide_carries_the_note():
     assert "broj na početku nije obavezan" in WRITER
+
+
+# ------------------------------------------------------------------ checks before the release (owner 2026-12-25)
+def test_comparison_site_listed_as_a_source_of_the_topic_is_still_not_the_product_link():
+    lori = "https://www.lori.rs/vichy-mineral-89"
+    body = f"[Vichy Minéral 89]({lori}) je lagan ([lori.rs]({lori}))."
+    out, checked, _, notes = products.verify(body, [{"brand": "Vichy", "name": "Minéral 89", "url": lori}], keep={lori},
+                                             found={lori}, media=set(), checker=lambda u: (True, "200"),
+                                             comparison=shops.comparison_hosts())
+    assert out == f"Vichy Minéral 89 je lagan ([lori.rs]({lori}))."      # the link goes; the citation is never removed
+    assert checked[0]["status"] == "nedostupan_link" and checked[0]["url_removed"] == lori
+    assert any("poređenje cena" in n for n in notes)
+
+
+@pytest.mark.parametrize("value", ["sephora.rs", {"host": "a.rs"}, None, 5, [], [None, "x", {"host": ""}]])
+def test_unusable_shop_setting_falls_back_to_the_checked_default(value):
+    db.set_setting("domestic_shops", value)
+    assert shops.domestic_shops() == shops.DEFAULT_SHOPS
+
+
+def test_only_real_host_names_enter_the_list():
+    db.set_setting("domestic_shops", [{"host": "a b.rs", "kind": "apoteka"}, {"host": "-x.rs"}, {"host": "x..rs"},
+                                      {"host": 7}, {"host": "lori.rs"}, {"host": "http://www.dm.rs/x?y", "kind": 7},
+                                      {"host": "Evil.rs/../", "kind": "apoteka"}])
+    assert shops.domestic_shops() == [{"host": "dm.rs", "kind": "beauty_prodavnica"}, {"host": "evil.rs", "kind": "apoteka"}]
