@@ -59,6 +59,15 @@ function General() {
         <input className="input w-24" type="number" min={0} max={5} defaultValue={data.qc_max_revisions ?? 2} disabled={!can(u, "settings")}
           onBlur={e => save("qc_max_revisions", Number(e.target.value))} />
       </Card>
+      <Card title="Domaće prodavnice za beauty linkove" className="lg:col-span-2">
+        <p className="text-xs text-[var(--color-muted)] mb-2">Milica za kozmetiku, šminku, negu i parfeme prvo traži proizvod na ovim sajtovima kada zvanične
+          stranice za Srbiju nema. Jedan sajt po redu: adresa, pa vrsta (drogerija, parfimerija, apoteka, beauty_prodavnica, distributer).
+          Pouzdana prodavnica ne daje pravo na njene fotografije. Sajtovi za poređenje cena (lori.rs) nikad nisu link.</p>
+        <textarea className="input font-mono text-xs" rows={8} disabled={!owner}
+          defaultValue={(data.domestic_shops_in_use || []).map((r: any) => `${r.host} ${r.kind}`).join("\n")}
+          onBlur={e => save("domestic_shops", e.target.value.split("\n").map(l => l.trim().split(/\s+/)).filter(p => p[0])
+            .map(p => ({ host: p[0], kind: p[1] || "beauty_prodavnica" })))} />
+      </Card>
       <Card title="Termini objava (Beograd)" className="lg:col-span-2">
         <p className="text-xs text-[var(--color-muted)] mb-2">Glavni urednik raspoređuje odobrene tekstove u ove termine. Format HH:MM, razdvojeno zarezom.</p>
         <input className="input" defaultValue={slots.join(", ")} disabled={!owner}

@@ -314,6 +314,10 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
         earlier_sources = {s["url"] for s in prev["sources"] or [] if isinstance(s, dict) and s.get("url")}
         earlier = earlier_sources | set(prev_extra.get("verified_links") or []) | {
             p[k] for p in prev_extra.get("products") or [] if isinstance(p, dict) for k in ("url", "shop_url") if p.get(k)}
+    from ..services import shops   # owner 2026-12-25 (imported here: keeps the import block as it was)
+    if shops.is_beauty(cat["slug"] if cat else None, (topic or {}).get("headline", ""), t["brief"].get("brief", "")):
+        # owner 2026-12-22/25: for beauty products, checked shops in Serbia before regional or global pages
+        task["domestic_shops"] = shops.domestic_shops()
     external = with_source_excerpts(topic["sources"] if topic else [])
     db.exec("update tasks set status = 'in_progress', attempts = attempts + 1 where id = %s", [task_id])
     try:
@@ -341,9 +345,15 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
         body, prods, kept, link_notes = o["body_md"], products.offline(o.get("products") or []), [], []
     else:
         body, prods, kept, link_notes = products.verify(o["body_md"], o.get("products") or [], keep=keep, found=found,
-                                                        media=images.media_hosts(), report=report)
+                                                        media=images.media_hosts(), report=report,
+                                                        comparison=shops.comparison_hosts())
     # owner 2026-12-18/19: the search's citations stay in the text; their source, context and check are kept beside it
     cites = products.citations(body, report.get("links"))
+    # owner 2026-12-25: a citation repeating the page already linked in its paragraph leaves the visible text; its
+    # record (source, sentence, check) stays here
+    body, repeated = products.drop_repeated(body)
+    for i in repeated:
+        cites[i]["removed_repeat"] = True
     extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
              "web_searches": (o.get("_web") or {}).get("searches", 0), "citations": cites,
              "link_summary": products.summary(prods, cites), "link_network": report.get("network"),

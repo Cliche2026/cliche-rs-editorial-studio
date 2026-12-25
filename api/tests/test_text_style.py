@@ -97,8 +97,8 @@ def test_new_writing_rules_are_in_the_instructions():
 
 
 def test_release_makes_one_new_version_and_never_overwrites_owner_edits(owner):
-    last = {k: n for k, n in AGENT_UPGRADES}
-    assert last["content_writer"].endswith("2026-12-21") and last["quality_control"].endswith("2026-12-21")
+    notes = {(k, n[-10:]) for k, n in AGENT_UPGRADES}   # the 2026-12-21 entries stay (a later release adds its own after)
+    assert ("content_writer", "2026-12-21") in notes and ("quality_control", "2026-12-21") in notes
     a = db.one("select id, active_version_id from agents where key = 'content_writer'")
     cur = db.one("select * from agent_versions where id = %s", [a["active_version_id"]])
     # the owner's own text is active: the release must leave it and propose instead
