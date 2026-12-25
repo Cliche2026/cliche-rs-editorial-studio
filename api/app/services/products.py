@@ -52,11 +52,16 @@ DOMAIN_TEXT = re.compile(r"^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+$", re.I)
 LANG_ROOT = re.compile(r"[a-z]{2}(?:[-_][a-z]{2})?", re.I)
 
 
+# parameters that only follow the reader; the page is the same without them (owner 2026-12-25)
+TRACKING = re.compile(r"^(?:utm_[a-z0-9_]+|fbclid|gclid|gbraid|wbraid|msclkid|srsltid|mc_cid|mc_eid|igshid|yclid)$", re.I)
+
+
 def norm(url: str) -> str:
     """Same page, written a little differently (http/https, www, trailing slash, tracking parameters, #anchor)."""
     u = urlsplit((url or "").strip())
     host = (u.hostname or "").lower().removeprefix("www.")
-    q = "&".join(p for p in u.query.split("&") if p and not p.lower().startswith(("utm_", "fbclid", "gclid")))
+    q = "&".join(p for p in u.query.split("&") if p and not p.lower().startswith(("utm_", "fbclid", "gclid"))
+                 and not TRACKING.match(p.split("=", 1)[0]))
     return urlunsplit(("https", host, u.path.rstrip("/") or "/", q, ""))
 
 
@@ -206,7 +211,7 @@ def lower(a: str, b: str) -> str:
     return LINK_STATUSES[max(ra, rb)]
 
 
-PRODUCT_FIELDS = ("brand", "name", "url", "price", "shop", "product_type", "variant", "link_kind", "shop_url",
+PRODUCT_FIELDS = ("brand", "name", "url", "price", "shop", "product_type", "variant", "kind", "link_kind", "shop_url",
                   "link_status", "no_link_reason")
 
 
@@ -453,7 +458,7 @@ def citations(body_md: str, checked: dict | None = None) -> list[dict]:
     return out
 
 
-def drop_repeated(body_md: str) -> tuple[str, list[int]]:
+def drop_repeated(body_md: str, every: bool = False) -> tuple[str, list[int]]:
     """Owner 2026-12-22/25: a search citation (a link whose words are a domain, usually "([vichy.rs](url))") that leads to
     the SAME page already linked earlier in the same paragraph, typically the product's own link, is a repeat: it leaves
     the visible text. Only citations in brackets go, the way search writes them: "([a.rs](A), [b.rs](B))" loses one
@@ -461,7 +466,8 @@ def drop_repeated(body_md: str) -> tuple[str, list[int]]:
     sentence ("prema sajtu [a.rs](A)") stays as it is, and so does any address that is not safe as it is (it must stay
     visible for the owner's look, round 4). The same domain is not the same page: other citations stay. Its record stays
     in extra.citations (citations() of the text before this). Returns the text and the positions (counted from 0, in
-    the order citations() lists them) of the citations taken out."""
+    the order citations() lists them) of the citations taken out.
+    every=True (owner 2026-12-25): no domain in brackets stays in the visible text, whatever page it leads to."""
     out, removed, pos, k = [], [], 0, -1
     for s, e, par in _paragraphs(body_md):
         out.append(body_md[pos:s])
@@ -472,7 +478,7 @@ def drop_repeated(body_md: str) -> tuple[str, list[int]]:
             if DOMAIN_TEXT.match(m.group(1).strip()):
                 k += 1
                 index[j] = k
-                if n in seen and not url_findings(m.group(2))[0]:
+                if (every or n in seen) and not url_findings(m.group(2))[0]:
                     drop.add(j)
             seen.add(n)
         # bracket groups made only of citations: "(" link [ ,; link ]* ")"
@@ -525,6 +531,83 @@ def drop_repeated(body_md: str) -> tuple[str, list[int]]:
     return "".join(out), sorted(removed)
 
 
+# ------------------------------------------------------------------ what the reader sees (owner 2026-12-25)
+_TLD = "rs|com|net|org|eu|co|info|fr|de|it|uk|me|ba|hr|si|mk|at|ch|es|us|io|shop|store|beauty|jp|kr"
+_ADDRESS = (r"(?:https?://[^\s()\[\]]+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:" + _TLD + r")(?:/[^\s()\[\]]*)?)")
+# "(vichy.rs)", "(izvor: https://…)", "(a.rs, b.com)": addresses in brackets that are not the target of a Markdown link
+BRACKET_ADDRESS = re.compile(r"(?<!\])[ \t]*(?<!\])\((?:(?:izvori?|source|vidi)\s*:?\s*)?" + _ADDRESS
+                             + r"(?:\s*[,;]\s*" + _ADDRESS + r")*\s*\)", re.I)
+BROKEN_LINK = re.compile(r"(?<!!)\[([^\]\n]+)\]\((?!https?://|/|#|mailto:|tel:)[^)\n]*\)", re.I)
+HEADING = re.compile(r"(?m)^#{1,6}[ \t].*$")
+VISIBLE = ("intro", "body_md", "subtitle")   # reading order for "first mention"; a subtitle gives its link up first
+
+
+def strip_tracking(url: str) -> str:
+    """The same address without parameters that only follow the reader. Everything else stays byte for byte; an address
+    that may hold a secret is left for the owner's look, unchanged."""
+    if not url or "?" not in url or url_findings(url)[0]:
+        return url
+    base, _, frag = url.partition("#")
+    path, _, query = base.partition("?")
+    kept = [p for p in query.split("&") if p and not TRACKING.match(p.replace("amp;", "", 1).split("=", 1)[0])]
+    return path + ("?" + "&".join(kept) if kept else "") + ("#" + frag if frag else "")
+
+
+def tidy_visible(fields: dict[str, str], checked: dict | None = None) -> tuple[dict[str, str], list[dict], dict]:
+    """Owner 2026-12-25, for subtitle, intro and body alike, without any AI call: no domains or bare addresses in
+    brackets, no broken Markdown links, no tracking parameters, one link per page. The link in a subheading wins, else
+    the first mention. Every citation taken out keeps its record (source, sentence, check, field) for Dušan and Nina.
+    An address that may hold a secret is never removed quietly: it stays for the owner's look before approval.
+    Returns the fields, the citation records and what was done."""
+    out = {k: str(fields.get(k) or "") for k in VISIBLE}
+    cites: list[dict] = []
+    done: dict = {"tracking": 0, "repeated_links": 0, "bracket_addresses": [], "broken_links": 0}
+    for k in ("subtitle", "intro", "body_md"):
+        recs = citations(out[k], checked)
+        text, gone = drop_repeated(out[k], every=True)
+        for r in recs:
+            r["field"] = k
+        for i in gone:
+            recs[i]["removed_repeat" if recs[i]["maybe_redundant"] else "removed_display"] = True
+        cites += recs
+
+        def bracket(m: re.Match) -> str:
+            urls = ANY_URL.findall(m.group(0))
+            if any(url_findings(u)[0] for u in urls):
+                return m.group(0)
+            done["bracket_addresses"].append(mask_dangerous(m.group(0).strip())[:200])
+            return ""
+
+        text = BRACKET_ADDRESS.sub(bracket, text)
+        text, n = BROKEN_LINK.subn(r"\1", text)
+        done["broken_links"] += n
+
+        def clean(m: re.Match) -> str:
+            url = strip_tracking(m.group(2))
+            done["tracking"] += url != m.group(2)
+            return f"[{m.group(1)}]({url})"
+
+        out[k] = LINK.sub(clean, text)
+    in_heading = {norm(m.group(2)) for h in HEADING.finditer(out["body_md"]) for m in LINK.finditer(h.group(0))}
+    seen: set[str] = set()
+    for k in VISIBLE:
+        heads = [(h.start(), h.end()) for h in HEADING.finditer(out[k])] if k == "body_md" else []
+
+        def once(m: re.Match) -> str:
+            n = norm(m.group(2))
+            if DOMAIN_TEXT.match(m.group(1).strip()) or url_findings(m.group(2))[0]:
+                return m.group(0)
+            here = any(a <= m.start() < b for a, b in heads)
+            if n in seen or (n in in_heading and not here):
+                done["repeated_links"] += 1
+                return m.group(1)
+            seen.add(n)
+            return m.group(0)
+
+        out[k] = LINK.sub(once, out[k])
+    return out, cites, {k: x for k, x in done.items() if x}
+
+
 def summary(prods: list[dict], cites: list[dict]) -> dict:
     """Counts for the owner's warning line (Approvals, the decision slide)."""
     counts: dict[str, int] = {}
@@ -534,6 +617,7 @@ def summary(prods: list[dict], cites: list[dict]) -> dict:
     return {"by_status": counts, "warnings": warn, "citations": len(cites),
             "maybe_redundant": sum(1 for c in cites if c["maybe_redundant"] and not c.get("removed_repeat")),
             "removed_repeats": sum(1 for c in cites if c.get("removed_repeat")),
+            "removed_display": sum(1 for c in cites if c.get("removed_display")),
             "citation_warnings": sum(1 for c in cites if (c.get("check") or {}).get("warning"))}
 
 

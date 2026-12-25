@@ -165,6 +165,11 @@ def _horoscope_weekly(ctx: dict) -> dict:
 
 
 def _horoscope(ctx: dict) -> dict:
+    out = _horoscope_new(ctx)
+    return {**out, "changed_parts": ["ovan"]} if ctx.get("revision") else out
+
+
+def _horoscope_new(ctx: dict) -> dict:
     period = ctx.get("period", "daily")
     if period == "weekly":
         return _horoscope_weekly(ctx)
@@ -237,7 +242,8 @@ def _design(ctx: dict) -> dict:
 def _social(ctx: dict) -> dict:
     a = ctx.get("article") or {}
     title = (a.get("headline") or "").replace(T, "")
-    return {"instagram_feed": {"caption": f"{T}{title}\n\n{a.get('social_angle', '')}\n\nCeo tekst je na linku u biju.",
+    extra = {"topicality": {"status": "aktuelno", "reason": T + "tema nije vezana za datum."}} if ctx.get("osvezavanje") else {}
+    return {**extra, "instagram_feed": {"caption": f"{T}{title}\n\n{a.get('social_angle', '')}\n\nCeo tekst je na linku u biju.",
                                "hashtags": ["cliche", "clichemagazin", "beograd", "lifestyle", (a.get("category") or "trend").lower().replace(" ", "").replace("'", "")]},
             "instagram_carousel": {"caption": f"{T}{title} — u {4} slajda.", "hashtags": ["cliche", "beograd"],
                                    "slides": [{"title": _cut(title, 60), "text": ""}, {"title": "Zašto baš sada", "text": ""},

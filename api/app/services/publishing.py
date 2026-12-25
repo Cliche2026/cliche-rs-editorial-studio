@@ -11,7 +11,7 @@ from ..adapters import notify
 from ..adapters import tiktok as tiktok_ad
 from ..adapters import wordpress as wp_ad
 from ..adapters.base import DefiniteFailure, EndpointNotAllowed, UnknownOutcome, is_live
-from . import checks, products
+from . import checks, products, social_photos
 
 
 class ApprovalError(Exception):
@@ -239,35 +239,29 @@ def reject_article(article_id: str, user: dict, comment: str) -> None:
         db.audit("user", str(user["id"]), "article.rejected", "article", article_id, {"comment": comment}, c)
 
 
-def request_revision(article_id: str, user: dict, comment: str) -> None:
-    with db.tx() as c:
-        a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
-        h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
-        c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision, comment, approver_id)
-                     values ('article', %s, %s, 'website', %s, 'revision_requested', %s, %s)""",
-                  [article_id, a["current_version_id"], h, comment, user["id"]])
-        if a["state"] in ("approved", "scheduled"):
-            c.execute("update publication_jobs set state = 'cancelled' where article_id = %s and state = 'pending'", [article_id])
-            c.execute("update approvals set valid = false, invalidated_reason = 'revision_requested', invalidated_at = now() where article_id = %s and valid", [article_id])
-            c.execute("update articles set state = 'awaiting_approval' where id = %s", [article_id])
-        c.execute("update articles set state = 'revision' where id = %s", [article_id])
-        if a["kind"] == "article":
-            c.execute("""insert into tasks(agent_key, kind, category_id, brief, priority, article_id, topic_id, assigned_by)
-                         values ('content_writer', 'revision', %s, %s, 1, %s, %s, 'owner')""",
-                      [a["category_id"], Jsonb({"brief": "Revizija po zahtevu vlasnika: " + comment}), article_id, a["topic_id"]])
-        db.audit("user", str(user["id"]), "article.revision_requested", "article", article_id, {"comment": comment}, c)
+def request_revision(article_id: str, user: dict, comment: str = "", scope: str = "full") -> dict:
+    from . import revision
+    return revision.request(article_id, user, comment, scope)
 
 
 EDITABLE = ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug")
 
 
-def edit_article(article_id: str, user: dict, changes: dict, note: str = "") -> dict:
-    """Owner edit: new immutable version (author = human), approvals invalidated by the DB, deterministic checks rerun."""
+def edit_article(article_id: str, user: dict, changes: dict, note: str = "", base_version_id: str | None = None) -> dict:
+    """Owner edit: new immutable version (author = human), approvals invalidated by the DB, deterministic checks rerun.
+    base_version_id: „Vrati ovu verziju“ (owner 2026-12-25), the new version is a copy of an earlier one. Free.
+    A revision that has not started yet is stopped: what she wrote herself is never overwritten by a paid rewrite."""
+    from . import revision
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
         if a["state"] in ("publishing", "published"):
             raise ApprovalError("Objavljen tekst se ne menja ovde.")
-        v = c.execute("select * from article_versions where id = %s", [a["current_version_id"]]).fetchone()
+        if a["state"] == "revision":
+            revision.stop(c, a)
+        v = c.execute("select * from article_versions where id = %s and article_id = %s",
+                      [base_version_id or a["current_version_id"], article_id]).fetchone()
+        if not v:
+            raise NotFound("Verzija ne postoji.")
         new = {k: changes.get(k, v[k]) for k in EDITABLE}
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_user_id, headline, subtitle, intro, body_md,
                      category_id, tags, seo_title, meta_description, slug, sources, internal_links, visual_brief, social_angle, extra, change_note)
@@ -278,7 +272,8 @@ def edit_article(article_id: str, user: dict, changes: dict, note: str = "") -> 
         state = c.execute("select state::text from articles where id = %s", [article_id]).fetchone()["state"]
         if state == "awaiting_approval":
             c.execute("update articles set state = 'qc_review' where id = %s", [article_id])
-        db.audit("user", str(user["id"]), "article.edited", "article", article_id, {"fields": [k for k in changes if k in EDITABLE]}, c)
+        db.audit("user", str(user["id"]), "article.restored" if base_version_id else "article.edited", "article",
+                 article_id, {"fields": [k for k in changes if k in EDITABLE], **({"from_version": v["version_no"]} if base_version_id else {})}, c)
     from ..agents.handlers import review
     r = review(article_id, deterministic_only=True)
     with db.tx() as c:
@@ -289,7 +284,17 @@ def edit_article(article_id: str, user: dict, changes: dict, note: str = "") -> 
     return r
 
 
-def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = None, comment: str = "") -> dict:
+def restore_version(article_id: str, user: dict, version_id: str) -> dict:
+    v = db.one("select id, version_no from article_versions where id = %s and article_id = %s", [version_id, article_id])
+    if not v:
+        raise NotFound("Verzija ne postoji.")
+    if db.val("select current_version_id::text from articles where id = %s", [article_id]) == str(v["id"]):
+        raise ApprovalError("Ova verzija je već aktivna.")
+    return edit_article(article_id, user, {}, f"Vraćena verzija {v['version_no']}", base_version_id=str(v["id"]))
+
+
+def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = None, comment: str = "",
+                   confirm_no_photo: bool = False) -> dict:
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         s = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()
@@ -302,6 +307,13 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
         if danger:   # round 4: the same rule for social posts (single, "Odobri sve" and scheduled all pass here)
             raise ApprovalError("Objava ima link sa tajnim podatkom ili privatnom adresom: " + _list(danger)
                                 + ". Izmeni objavu, pa je odobri ponovo.")
+        _photo_gate(s, scheduled_for, c)
+        if str(s["channel"]) == "tiktok" and s["article_id"] is not None and not s["asset_ids"] and s["run_id"]:
+            raise ApprovalError("TikTok objava nema nijednu sliku. Upiši dozvolu u „Fotografije za mreže“ i napravi slike ponovo.")
+        # owner 2026-12-25: a post that stayed without a photo (no permission) never slips through "Odobri sve"
+        if not confirm_no_photo and social_photos.without_photo(s, c):
+            raise ApprovalError("Objava je bez fotografije jer nijedna fotografija teksta još nema dozvolu za ovu mrežu. Potvrdi "
+                                "dozvolu i napravi slike ponovo, ili posebno potvrdi objavu bez fotografije.")
         h = c.execute("select social_post_hash(%s) h", [post_id]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, social_post_id, social_version_no, channel, content_hash,
                           decision, comment, approver_id, scheduled_for) values ('social_post', %s, %s, %s, %s, %s, 'approved', %s, %s, %s)
@@ -313,6 +325,12 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
     if scheduled_for:
         out["job"] = schedule_social(post_id, user, scheduled_for)
     return out
+
+
+def _photo_gate(post: dict, when: datetime | None, c=None) -> None:
+    """Owner 2026-12-25: every photo of the post has a permission in force for this network on the day it goes out."""
+    if why := social_photos.blocked_now(post, when, c):
+        raise ApprovalError("Fotografija nema važeću dozvolu za ovu mrežu: " + " ".join(why) + " Potvrdi dozvolu ili napravi slike ponovo.")
 
 
 RESCHEDULE_REFUSED = {
@@ -333,6 +351,7 @@ def schedule_social(post_id: str, user: dict, when: datetime) -> dict:
                           order by created_at desc limit 1""", [post_id, s["version_no"]]).fetchone()
         if not ap:
             raise ApprovalError("Nema važećeg odobrenja za ovu verziju objave.")
+        _photo_gate(s, when, c)
         mode = _mode(s["channel"])
         key = f"{s['channel']}:{post_id}:{ap['id']}:{mode}"
         ex = c.execute("select * from publication_jobs where idempotency_key = %s for update", [key]).fetchone()
@@ -398,6 +417,13 @@ def process_job(job_id: str, worker: str = "api") -> dict:
         notify.send("Objava zaustavljena", "Sadržaj ima link sa tajnim podatkom ili privatnom adresom. Izmeni ga i "
                     "odobri ponovo.", "error", "/approvals")
         return {"ok": False, "reason": "unsafe_link", "error": _list(danger)}
+    # owner 2026-12-25: a permission may have been withdrawn or have run out since the approval
+    if job["content_type"] == "social_post":
+        why = social_photos.blocked_now(db.one("select channel::text channel, asset_ids from social_posts where id = %s", [job["social_post_id"]]))
+        if why:
+            db.exec("select fail_publication_job(%s, %s, true)", [job_id, ("fotografija bez dozvole: " + " ".join(why))[:500]])
+            notify.send("Objava zaustavljena", "Fotografija više nema važeću dozvolu za ovu mrežu. " + " ".join(why), "error", "/social")
+            return {"ok": False, "reason": "photo_permission", "error": " ".join(why)}
     # configuration problems are found BEFORE the job counts as sent: nothing left the server, so the outcome is a
     # definite failure that can be retried after the fix, never an "unknown" that needs reconciling (review 3)
     try:

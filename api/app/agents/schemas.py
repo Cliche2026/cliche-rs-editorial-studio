@@ -60,6 +60,8 @@ ARTICLE = {
         "internal_links": {"type": "array", "items": {"type": "object",
                            "properties": {"title": S, "url": S}, "required": ["title"]}},
         "visual_brief": S, "social_angle": S, "revision_notes": S,
+        # owner 2026-12-25: at least three concrete recommendations; why there are fewer, when there are
+        "recommendations_note": S,
         # owner 2026-12-21: the kind of text decides its structure and length (checks.LENGTHS); optional
         "article_format": {"type": "string", "enum": ["vest", "lista_proizvoda", "prica", "vodic", "intervju"]},
         # owner 2026-12-15: brands and products the text presents, each with the page where it can be bought
@@ -67,6 +69,8 @@ ARTICLE = {
                      "properties": {"brand": S, "name": S, "url": S, "price": S, "shop": S,
                                     # owner 2026-12-18: link rules (link order, second shop link, honest "no link")
                                     "product_type": S, "variant": S,
+                                    # owner 2026-12-25: a recommendation may also be a place or a service
+                                    "kind": {"type": "string", "enum": ["proizvod", "brend", "model", "mesto", "usluga"]},
                                     "link_kind": {"type": "string", "enum": ["zvanicna_srbija", "distributer_srbija", "prodavnica_srbija",
                                                                              "zvanicna_regionalna", "zvanicna_globalna"]},
                                     "shop_url": S,
@@ -120,12 +124,22 @@ HOROSCOPE_WEEKLY = {
         "visuals": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
             "slot": {"type": "string", "enum": ["cover", "sign"]}, "sign": SIGN_ENUM,
             "image_prompt": S,   # English scene for the AI image; never text, logos or real people
+            "stock_query": S,    # English query for the free photo libraries (Pixabay/Pexels), tried before AI
             "caption": S,        # Serbian one-liner printed on the card above the image (meme style)
             "alt_text": S}, "required": ["slot", "image_prompt", "caption", "alt_text"]}},
         "social_teaser": S, "disclaimer": S,
     },
     "required": ["period", "headline", "intro", "theme", "signs", "visual_style", "visuals", "disclaimer"],
 }
+
+
+
+def horoscope_revision(schema: dict) -> dict:
+    """Owner 2026-12-25: a revised horoscope names the parts it changed; the Studio keeps every other part word for word."""
+    parts = {"type": "array", "items": {"type": "string", "enum": SIGN_KEYS + ["headline", "intro", "theme", "spotlight"]}}
+    return {**schema, "properties": {**schema["properties"], "changed_parts": parts, "revision_notes": S},
+            "required": schema["required"] + ["changed_parts"]}
+
 
 # product link statuses, best first (Dušan and Studio); unverified is never the same as wrong
 LINK_STATUSES = ("potvrdjen", "nepotvrdjena_varijanta", "nije_provereno", "bez_linka", "nedostupan_link",
@@ -144,6 +158,9 @@ QC = {
         "recommendation": {"type": "string", "enum": ["pass", "revise", "reject"]},
         "summary": S,
         "seo_suggestions": {"type": "object", "properties": {"seo_title": S, "meta_description": S, "slug": S}},
+        # owner 2026-12-25: is the new version really better than previous_version (only when it was sent)
+        "revision_review": {"type": "object", "properties": {
+            "verdict": {"type": "string", "enum": ["bolje", "isto", "losije"]}, "note": S}, "required": ["verdict", "note"]},
         # owner 2026-12-18: one status per product link; link problems live here and never change the recommendation
         "product_review": {"type": "array", "items": {"type": "object", "properties": {
             "product": S, "link": S, "status": {"type": "string", "enum": list(LINK_STATUSES)}, "note": S},
@@ -204,6 +221,9 @@ SOCIAL = {
             "video_concept": S},
             "required": ["caption", "hashtags", "slides"]},
         "reel_concept": S,
+        # only for „Osveži društvene mreže“ (owner 2026-12-25): is the published text still worth posting
+        "topicality": {"type": "object", "properties": {"status": {"type": "string", "enum": ["aktuelno", "proveriti", "zastarelo"]},
+                                                        "reason": S}, "required": ["status", "reason"]},
     },
     "required": ["instagram_feed", "instagram_story", "facebook"],
 }

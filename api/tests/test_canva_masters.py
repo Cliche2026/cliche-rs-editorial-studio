@@ -815,6 +815,14 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     v = db.val("select current_version_id from articles where id = %s", [aid])
     runs = db.val("select count(*) from agent_runs")
     before = db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car])
+    # owner 2026-12-25: a photo's place on the site is not a permission for the networks or for Canva
+    refused = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr)
+    assert refused.status_code == 400 and "dozvola za Instagram" in refused.json()["detail"] and not canva
+    from app.services import social_photos
+    items = social_photos.of_article(aid)
+    for x in items:
+        social_photos.allow(items, x["sha"], ["instagram", "facebook", "tiktok"], {"id": db.val("select id from app_users where role = 'owner' limit 1")},
+                            evidence="Ugovor sa fotografom", edit_allowed=True, canva_allowed=True)
     res = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr)
     assert res.status_code == 200, res.text
     assert len(canva) == 1 and canva[0]["design"] == "DAHerL0t0N0"
@@ -863,7 +871,7 @@ def test_refresh_keeps_legacy_assets_when_canva_cannot_render(canva, monkeypatch
     hdr, aid = _owner(), _article("published")
     path, digest = storage.save(f"assets/{aid}/cover-approved.jpg", _img(1200, 1500))
     db.exec("""insert into visual_assets(article_id, format, storage_path, mime, origin, content_hash, is_primary)
-               values (%s,'web_featured',%s,'image/jpeg','owner_upload',%s,true)""", [aid, path, digest])
+               values (%s,'web_featured',%s,'image/jpeg','ai_generated',%s,true)""", [aid, path, digest])
     sp = db.one("""insert into social_posts(article_id, channel, caption, state)
                    values (%s,'instagram_feed','Original','awaiting_approval') returning id""", [aid])
     old = db.one("""insert into visual_assets(article_id, social_post_id, format, storage_path, origin, content_hash)

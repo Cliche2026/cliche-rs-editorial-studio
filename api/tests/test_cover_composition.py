@@ -402,7 +402,7 @@ def test_her_confirmation_counts_only_for_the_photos_she_looked_at(web, monkeypa
     aid, _ = _article(web, _all_products(web)[:5], sources=SOURCES(web))
     h.design(aid, move_state=False)
     seen = [x["id"] for x in publishing.photos_needing_rights(aid)]
-    h.design(aid, move_state=False)   # "Nove vizuale": new cover and photos
+    h.design(aid, trigger="manual", move_state=False)   # "Nove vizuale": new cover and photos
     assert set(x["id"] for x in publishing.photos_needing_rights(aid)).isdisjoint(seen)
     with pytest.raises(publishing.ApprovalError, match="dozvola nije potvrđena"):
         publishing.approve_article(aid, _owner(), confirm_photo_ids=seen)

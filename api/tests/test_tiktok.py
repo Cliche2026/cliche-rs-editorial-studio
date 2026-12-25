@@ -58,7 +58,8 @@ def test_tiktok_goes_through_gate_and_is_simulated_in_test_mode(owner):
     aid = social_ready_article("TikTok kroz kapiju")
     handlers.prepare_social(aid)
     sp = db.one("select * from social_posts where article_id = %s and channel = 'tiktok'", [aid])
-    publishing.approve_social(str(sp["id"]), owner, scheduled_for=PAST())
+    # this test text has no photo at all, so the post needs her separate word (owner 2026-12-25)
+    publishing.approve_social(str(sp["id"]), owner, scheduled_for=PAST(), confirm_no_photo=True)
     job = db.one("select * from publication_jobs where social_post_id = %s", [sp["id"]])
     assert job["mode"] == "simulated" and job["channel"] == "tiktok"
     # the article goes first; then the TikTok job runs

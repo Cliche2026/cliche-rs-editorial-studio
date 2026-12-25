@@ -6,8 +6,12 @@ import { api, patch, post } from "../api";
 import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
+import { PhotoCandidates } from "../components/PhotoCandidates";
 import { PhotoTestButton } from "../components/PhotoTest";
 import { Citations, ProductLinks } from "../components/ProductLinks";
+import { RevisionButton, RevisionNotes } from "../components/Revision";
+import { SocialPhotos } from "../components/SocialPhotos";
+import { RefreshButton } from "../components/SocialRefresh";
 import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
 
 export default function Approvals() {
@@ -83,8 +87,8 @@ export function ApprovalDetail() {
             {primary && <div className="mb-6"><img src={primary.url} className="w-full rounded-xl border border-[var(--color-line)]" alt={primary.alt_text} /><ThirdPartyNote a={primary} /></div>}
             <div className="kicker mb-2">{art.section || art.category}</div>
             <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
-            {v.subtitle && <p className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3">{v.subtitle}</p>}
-            {v.intro && <p className="mt-5 text-lg font-medium leading-relaxed">{v.intro}</p>}
+            {v.subtitle && <div className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.subtitle) }} />}
+            {v.intro && <div className="mt-5 text-lg font-medium leading-relaxed prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.intro) }} />}
             <div className="mt-4"><BodyWithImages parts={data.body_parts} body={v.body_md}
               md={(text, k) => <div key={k} className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />}
               onRemove={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
@@ -93,10 +97,14 @@ export function ApprovalDetail() {
                 ? (assetId) => <InlinePhoto id={id!} body={v.body_md} replaceId={assetId} onDone={refresh} /> : undefined} /></div>
             {can(u, "edit_content") && !["published", "publishing"].includes(art.state) &&
               <div className="mt-3"><InlinePhoto id={id!} body={v.body_md} onDone={refresh} /></div>}
+            {can(u, "edit_content") && !["published", "publishing"].includes(art.state) &&
+              <PhotoCandidates id={id!} list={data.photo_candidates} onDone={refresh} />}
             {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && art.meta?.social_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Mreže:</b> {art.meta.social_note}</div>}
+          {tab === "social" && art.kind === "article" && !working && <details className="card p-4 mb-4"><summary className="cursor-pointer font-semibold text-sm">Fotografije za mreže</summary>
+            <div className="mt-3"><SocialPhotos text={{ article_id: id! }} canRebuild={!["publishing", "rejected"].includes(art.state)} /></div></details>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
             {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
               <img src={data.reel_cover_url} alt="Naslovna za Reel" className="w-48 rounded-lg border border-[var(--color-line)]" />
@@ -142,7 +150,10 @@ export function ApprovalDetail() {
             <div key={x.id} className="flex flex-wrap items-center gap-3 py-2 border-b border-[var(--color-line)] last:border-0 text-sm">
               <b className="w-10">v{x.version_no}</b><span className="flex-1">{x.author_kind === "human" ? `👤 ${x.author_name}` : `AI · ${x.author_agent_key}`} — {x.change_note}</span>
               <span className="text-xs font-mono text-[var(--color-muted)]">{x.content_hash.slice(0, 10)}</span><span className="text-xs text-[var(--color-muted)]">{dt(x.created_at)}</span>
-              <button className="btn btn-ghost btn-sm" onClick={async () => setViewVersion(await api(`/api/articles/${id}/versions/${x.id}`))}>{t("preview")}</button></div>))}</Card>}
+              <button className="btn btn-ghost btn-sm" onClick={async () => setViewVersion(await api(`/api/articles/${id}/versions/${x.id}`))}>{t("preview")}</button>
+              {can(u, "edit_content") && x.id !== v?.id && !["published", "publishing", "writing"].includes(art.state) && <button className="btn btn-ghost btn-sm" disabled={a.busy}
+                title="Besplatno: pravi novu verziju sa ovim tekstom. Istorija ostaje cela."
+                onClick={() => confirm(`Vratiti verziju ${x.version_no}? Sadašnji tekst ostaje u istoriji.`) && act(`/api/articles/${id}/versions/${x.id}/restore`)}>Vrati ovu verziju</button>}</div>))}</Card>}
           {tab === "log" && <Card>
             <h3 className="text-lg mb-2">Odluke</h3>{data.approvals.length === 0 ? <Empty /> : data.approvals.map((p: any) => <div key={p.id} className="text-sm py-1">{dt(p.created_at)} · <b>{p.decision}</b> · {p.approver} · {CHANNEL_LABELS[p.channel]} {p.valid ? <span className="badge badge-ok">važeće</span> : p.invalidated_reason && <span className="badge">poništeno: {p.invalidated_reason}</span>} {p.comment && `— ${p.comment}`}</div>)}
             <h3 className="text-lg mt-4 mb-2">Objave</h3>{data.jobs.length === 0 ? <Empty /> : data.jobs.map((j: any) => <div key={j.id} className="text-sm py-1">{CHANNEL_LABELS[j.channel]} · <StateBadge s={j.state} /> · {j.mode === "simulated" ? t("simulated") : t("live")} · {dt(j.scheduled_for)} {j.last_error && <span className="text-[var(--color-err)]">{j.last_error}</span>}</div>)}
@@ -150,7 +161,14 @@ export function ApprovalDetail() {
           </Card>}
         </div>
         <aside className="space-y-4 lg:sticky lg:top-4 self-start">
+          {canApprove && art.state === "published" && <Card title="Društvene mreže">
+            <p className="text-xs text-[var(--color-muted)] mb-3">Nove objave za ovaj tekst. Članak na sajtu se ne menja, a stare objave ostaju u istoriji.</p>
+            <RefreshButton text={{ article_id: id! }} className="w-full" /></Card>}
+          {canApprove && art.state === "revision" && <Card title="Revizija čeka početak">
+            <p className="text-xs text-[var(--color-muted)] mb-3">Dok Milica ili horoskop agent ne počne da piše, reviziju možeš da zaustaviš. Tekst ostaje kakav jeste i ništa se ne plaća.</p>
+            <button className="btn btn-ghost btn-sm w-full justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/revision/cancel`)}>Zaustavi reviziju</button></Card>}
           {canApprove && inReview && <Card title="Odluka">
+            <RevisionNotes art={art} v={v} />
             {data.origin && <p className={`text-xs mb-3 ${data.origin.by === "user" || data.origin.by === "schedule" ? "text-[var(--color-muted)]" : "text-[var(--color-err)]"}`}>{data.origin.label}</p>}
             {danger.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328] px-3 py-2">
               <b>Link sa tajnim podatkom ili privatnom adresom ne sme na portal.</b> Ukloni tajni deo ili zameni link kroz „Izmeni tekst“; original ostaje u zaštićenoj istoriji verzija. Do tada odobrenje nije moguće.
@@ -177,9 +195,9 @@ export function ApprovalDetail() {
               <button className="btn btn-gold justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, ...confirmBody })}>{t("publishNow")}</button>
               <button className="btn btn-ghost justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { comment, ...confirmBody })}>Samo odobri (zakaži kasnije)</button>
             </div>
-            <textarea className="input mt-4" rows={3} placeholder="Komentar ili uputstvo za izmene…" value={comment} onChange={e => setComment(e.target.value)} />
+            <textarea className="input mt-4" rows={3} placeholder="Komentar (za izmene nije obavezan)…" value={comment} onChange={e => setComment(e.target.value)} />
             <div className="grid grid-cols-2 gap-2 mt-2">
-              <button className="btn btn-ghost btn-sm justify-center" disabled={a.busy || !comment.trim()} onClick={() => act(`/api/articles/${id}/revision`, { comment })}>{t("revision")}</button>
+              <RevisionButton id={id!} initialComment={comment} onDone={() => { setComment(""); refresh(); }} />
               <button className="btn btn-danger btn-sm justify-center" disabled={a.busy} onClick={() => confirm("Odbiti tekst?") && act(`/api/articles/${id}/reject`, { comment })}>{t("reject")}</button>
             </div>
             <p className="text-xs text-[var(--color-muted)] mt-3">Odobrenje važi samo za ovu tačnu verziju (hash {data.current_hash?.slice(0, 10)}). Svaka izmena teksta ili slike traži novo odobrenje. Objave za mreže odobravaš posebno.</p>
@@ -233,7 +251,7 @@ function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
     <b>Naslovna fotografija (preko celog formata, bez teksta; najmanje 1600 × 900 posle kropa 16:9)</b>
     <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
     <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija — koristi se i na mrežama</label>
-    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu potvrđujem pri odobravanju, ne ide na mreže</label>
+    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu za sajt potvrđujem pri odobravanju, a za mreže posebno</label>
     {own === "third_party" && <><input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />
       <input className="input text-xs" value={credit} onChange={e => setCredit(e.target.value)} placeholder="Autor / vlasnik (npr. Foto: Brend)" /></>}
     <button className="btn btn-ghost btn-sm" disabled={a.busy || !file || (own === "third_party" && !page.trim())} onClick={() => a.run(async () => {
@@ -347,6 +365,9 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
   const [i, setI] = useState(0); const [edit, setEdit] = useState(false); const [cap, setCap] = useState(s.caption); const [tags, setTags] = useState((s.hashtags || []).join(" "));
   const [when, setWhen] = useState(nextSlot());
   const assets = s.assets || [];
+  // owner 2026-12-25: a post that stayed without a photo is approved only when she says so for exactly these pictures
+  const noPhoto = assets.some((x: any) => x.render_report?.photo_missing); const photoNote = assets.find((x: any) => x.render_report?.photo_note)?.render_report?.photo_note;
+  const key = assets.map((x: any) => x.id).join(","); const [okFor, setOkFor] = useState("");
   const story = s.channel === "instagram_story" || s.channel === "tiktok";
   const act = (p: string, b: any = {}) => a.run(async () => { await post(p, b); onChange(); });
   return (
@@ -365,18 +386,20 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
           : <><p className="whitespace-pre-wrap">{s.caption || (s.slides || []).map((x: any) => x.title).join(" · ")}</p>
             <p className="text-[var(--color-champagne-2)] mt-2">{(s.hashtags || []).map((h: string) => "#" + h).join(" ")}</p></>}
         <ErrorBox error={a.error} />
+        {photoNote && ["awaiting_approval", "draft"].includes(s.state) && <p className="text-xs mt-3 text-[var(--color-warn)]">{photoNote}</p>}
         {can(u, "approve") && ["awaiting_approval", "draft"].includes(s.state) && !edit && <div className="mt-3 space-y-2">
+          {noPhoto && <label className="flex gap-2 items-start text-xs"><input type="checkbox" checked={okFor === key} onChange={e => setOkFor(e.target.checked ? key : "")} /><span>Želim ovu objavu i bez fotografije.</span></label>}
           <input type="datetime-local" className="input" value={when} onChange={e => setWhen(e.target.value)} />
-          <div className="flex flex-wrap gap-2"><button className="btn btn-primary btn-sm" disabled={a.busy} onClick={() => act(`/api/social/${s.id}/approve`, { scheduled_for: new Date(when).toISOString() })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+          <div className="flex flex-wrap gap-2"><button className="btn btn-primary btn-sm" disabled={a.busy} onClick={() => act(`/api/social/${s.id}/approve`, { scheduled_for: new Date(when).toISOString(), confirm_no_photo: noPhoto && okFor === key })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
             <button className="btn btn-ghost btn-sm" onClick={() => setEdit(true)}>{t("edit")}</button>
             <button className="btn btn-danger btn-sm" onClick={() => act(`/api/social/${s.id}/reject`)}>{t("reject")}</button></div></div>}
         {can(u, "edit_content") && ["awaiting_approval", "draft", "approved", "scheduled"].includes(s.state) && assets[i]?.id && !edit &&
           <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy} title="Samo ova slika, bez ponavljanja celog paketa"
             onClick={() => act(`/api/visual-assets/${assets[i].id}/regenerate`)}>Napravi ovu sliku ponovo</button>}
         {can(u, "edit_content") && ["draft", "awaiting_approval"].includes(s.state) &&
-          ["instagram_feed", "instagram_carousel", "instagram_story", "facebook", "tiktok"].includes(s.channel) && !edit &&
+          ["instagram_feed", "instagram_carousel", "instagram_story", "facebook", "tiktok"].includes(s.channel) && s.article_id && !edit &&
           <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy}
-            title="Koristi postojeće odobrene fotografije, bez izmene teksta, copyja ili objavljivanja"
+            title="Koristi fotografije iz teksta koje smeju na ovu mrežu i u Canvu, bez izmene teksta, copyja ili objavljivanja"
             onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, {}); setI(0); onChange(); })}>
             Osveži po novom Canva šablonu
           </button>}
@@ -409,7 +432,7 @@ function ReadyCover({ id, onDone }: { id: string; onDone: () => void }) {
       if (bad >= 0) throw new Error(`Red ${bad + 1}: upiši brend, naziv proizvoda i adresu stranice (Brend | Naziv | https://…).`);
       const fd = new FormData(); fd.append("file", file!); fd.append("parts", JSON.stringify(parts)); fd.append("processing", processing);
       await api(`/api/articles/${id}/ready-cover`, { method: "POST", form: fd }); setOpen(false); onDone(); })}>Postavi</button>
-    <p className="text-[11px] text-[var(--color-muted)]">Besplatno. Menja samo naslovnu; ne ide na društvene mreže ni u Canvu. Izvori se beleže po proizvodu, a dozvole ostaju nepotvrđene dok ih ne potvrdiš pri odobravanju.</p>
+    <p className="text-[11px] text-[var(--color-muted)]">Besplatno. Menja samo naslovnu; bez tvoje posebne dozvole ne ide na društvene mreže ni u Canvu. Izvori se beleže po proizvodu, a dozvole ostaju nepotvrđene dok ih ne potvrdiš pri odobravanju.</p>
     <ErrorBox error={a.error} /></div>;
 }
 
