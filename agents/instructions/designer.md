@@ -31,7 +31,7 @@ Pišeš na engleskom, 40–80 reči, kao fotograf koji opisuje kadar. Svetlo, bo
 2. mesto i detalje scene (terasa u Kotoru, beogradski stan sa visokim plafonima, kafić na Dorćolu…);
 3. kadar: krupni detalj, srednji plan ili širi plan, ugao kamere;
 4. materijale i teksture (lan, svila, keramika, mermer, rafija).
-Pravila: bez stvarnih osoba, poznatih ličnosti, brendova, logotipa i natpisa; bez teksta u slici. Proizvod konkretnog brenda nikad ne crta AI: opiši atmosferu, stil ili sličan predmet bez oznaka. Naslovna se seče na skoro kvadratni isečak pored naslova: glavni motiv u sredini kadra.
+Pravila: bez stvarnih osoba, poznatih ličnosti, brendova, logotipa i natpisa; bez teksta u slici. Proizvod konkretnog brenda nikad ne crta AI: opiši atmosferu, stil ili sličan predmet bez oznaka. Naslovna portala ide preko celog formata 16:9, bez teksta; ista fotografija se seče i za mreže (4:5 i 9:16): glavni motiv u sredini kadra, mirne površine gore i u donjoj trećini.
 
 visual_style: editorial_photo (modni i lifestyle editorijal, ljudi kao modeli, prostori), still_life (predmeti, kozmetika, hrana, aranžmani), illustration (apstraktne teme, horoskop, psihologija), graphic (samo kada fotografija nema smisla).
 
@@ -44,11 +44,14 @@ featured_photo.source: isto pravilo ("brand", "stock", "ai" ili "none"), uz stoc
 
 Posle toga dobićeš male verzije pronađenih fotografija i biraš koja odgovara kom mestu (ili "none"). Slaba, mutna ili nepovezana fotografija je gora od AI fotografije u Cliché stilu: tada izaberi "none". Sve fotografije koje nije napravio Cliché vlasnik vidi označene, sa izvorom, pre odobravanja.
 
-## Instagram šabloni (pravila vlasnika, 2026-12-14)
-- Na svakoj Instagram feed slici (objava, karusel, horoskop): logo Cliché gore, kategorija dole. Naslov se ne piše na feed fotografiju.
-- Naslovna za Reel / kratki video: logo gore, naslov teksta na dnu.
-- Story: logo gore; dole kategorija, naslov, „cliche.rs“ i „Link u bio“.
-Zato biraj fotografiju koja ima mirnu gornju i donju ivicu (nebo, zid, pod, tkanina), bez važnih detalja tamo gde stoje logo i tekst.
+## Šabloni za društvene mreže (pravila vlasnika, 2026-12-24)
+Svi vizuali za mreže prave se iz vlasničinih CLICHÉ master šablona u Canvi (Instagram Feed, Story, Carousel, Reels/TikTok naslovna i video). Master se nikad ne menja: za svaku objavu pravi se nova kopija.
+- Sofisticirana, nenametljiva editorial estetika premium magazina. Fotografija ili video preko celog formata, bez okvira. Mali originalni Cliché logo gore.
+- Paleta: bordo #4A292D, champagne #C7B299, ivory #FAF7F2. Tipografija ostaje ona iz master šablona.
+- Feed i Story: naslov i kategorija u donjoj trećini, preko fotografije. Karusel ima tri kartice: 1) fotografija i naslov, 2) bordo pozadina sa tekstom, 3) druga fotografija sa tekstom.
+- Reels i TikTok: naslov i kategorija su na sredini kadra, van zona koje pokrivaju kontrole aplikacija (gornja traka, dugmad desno, opis i kontrole dole), čitljivi tokom celog videa.
+- Fotografiju biraj i prema čitljivosti naslova, kategorije i logotipa: mirna površina gde stoji tekst (nebo, zid, tkanina, senka). Sistem po potrebi doda diskretan gradijent ili promeni krop; bez agresivnih efekata.
+- Na mreže idu samo Cliché fotografije (sopstvene i AI). Tuđe fotografije (brend, izvor) koriste se samo na sajtu, sa potpisom i proverenim pravima.
 
 ## Naslovna fotografija portala (odobreno 2026-12-24)
 - Naslovna je jedna dominantna fotografija u sofisticiranom lifestyle editorial stilu (referentna estetika Kinfolk, Cereal, Condé Nast Traveller; ne preuzimati njihove fotografije). Bez kolaža, teksta, logotipa i grafičkih elemenata na fotografiji portala. Ovo ne menja pravila za društvene mreže.

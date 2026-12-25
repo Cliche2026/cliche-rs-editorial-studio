@@ -21,9 +21,17 @@ def make_article(title="Gate test") -> str:
     a = db.one("insert into articles(kind, title, state) values ('article', %s, 'writing') returning id", [title])
     db.exec("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title, meta_description)
                values (%s, 0, 'agent', %s, 'Telo teksta', %s, 'SEO', 'Meta')""", [a["id"], title, "gate-" + str(a["id"])[:8]])
+    give_cover(str(a["id"]))
     for s in ("qc_review", "visuals", "awaiting_approval"):
         db.exec("update articles set state = %s where id = %s", [s, a["id"]])
     return str(a["id"])
+
+
+def give_cover(aid: str) -> None:
+    """A real (test) cover photo: since PR 41 no text is approved without one."""
+    db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin, license, content_hash, is_primary)
+               values (%s, 'web_featured', 1600, 900, 'assets/test-cover.jpg', 'image/jpeg', 'template_render', 'Cliché', 'h', true)""",
+            [aid])
 
 
 def test_direct_publication_insert_blocked():
@@ -187,49 +195,70 @@ def test_canva_only_for_designer_agent():
     assert canva.ALLOWED_AGENTS == {"designer"}
     for agent in ("content_writer", "social_media", "editor_in_chief", "horoscope", "commercial", ""):
         with _pt.raises(canva.CanvaNotAllowed):
-            canva.autofill_and_export("tpl", {"TITLE": "x"}, "x", agent=agent)
+            canva.fill_master("DAHerL2_MB0", {"TITLE": "x"}, {}, "x", agent=agent)
+        with _pt.raises(canva.CanvaNotAllowed):
+            canva.export_design("DAHerL2_MB0", agent=agent)
         with _pt.raises(canva.CanvaNotAllowed):
             canva.upload_asset("x.png", b"x", agent=agent)
 
 
-def test_canva_autofill_sends_only_template_fields(monkeypatch):
-    """Canva rejects unknown data fields, so the Designer only sends what the brand template defines."""
+def test_canva_master_copy_sends_only_master_fields(monkeypatch):
+    """Owner 2026-12-24: a NEW design from the master (create_from_design); Canva rejects unknown data fields, so only
+    the master's own fields are sent, and a missing photo/video field is an error (never silently dropped)."""
+    import pytest as _pt
     from app.adapters import canva
     calls = []
 
     def fake_req(method, path, **kw):
         calls.append((method, path, kw))
         if path.endswith("/dataset"):
-            return {"dataset": {"TITLE": {"type": "text"}, "KICKER": {"type": "text"}}}
+            return {"dataset": {"TITLE": {"type": "text"}, "KICKER": {"type": "text"}, "IMAGE": {"type": "image"}}}
         if path == "/autofills":
             return {"job": {"id": "a1"}}
         if path == "/exports":
             return {"job": {"id": "e1"}}
+        if path == "/asset-uploads":
+            return {"job": {"id": "u1"}}
         return {}
 
     def fake_poll(path, key="job", tries=30):
-        return {"result": {"design": {"id": "D1"}}} if "autofills" in path else {"urls": ["https://x/img.png"]}
+        if "autofills" in path:
+            return {"result": {"design": {"id": "DNEWCOPY001"}}}
+        if "asset-uploads" in path:
+            return {"asset": {"id": "MVIDEO1"}}
+        return {"urls": ["https://x/1.mp4"]}
 
     class R:
-        content = b"png"
+        content = b"mp4"
         def raise_for_status(self):
             pass
 
     monkeypatch.setattr(canva, "_req", fake_req)
     monkeypatch.setattr(canva, "_poll", fake_poll)
     monkeypatch.setattr(canva.httpx, "get", lambda *a, **k: R())
-    out = canva.autofill_and_export("EAHdaKUXIFs", {"TITLE": "Naslov", "KICKER": "MODA", "BODY": "tekst"}, "t",
-                                    image=b"img", agent="designer")
-    assert out == b"png"
-    sent = next(kw["json"]["data"] for m, p, kw in calls if p == "/autofills")
-    assert set(sent) == {"TITLE", "KICKER"}  # no BODY, no IMAGE upload: the template has neither
-    assert not any(p == "/asset-uploads" for _, p, _ in calls)
+    files, new_id = canva.fill_master("DAHerYVsXJs", {"TITLE": "Naslov", "KICKER": "MODA", "BODY": "tekst"},
+                                      {"IMAGE": (b"clip", "video", "reel.mp4")}, "t", export="mp4", width=1080, height=1920,
+                                      agent="designer")
+    assert files == [b"mp4"] and new_id == "DNEWCOPY001"
+    body = next(kw["json"] for m, p, kw in calls if p == "/autofills")
+    assert body["type"] == "create_from_design" and body["design_id"] == "DAHerYVsXJs"   # the master itself is never edited
+    assert set(body["data"]) == {"TITLE", "KICKER", "IMAGE"}          # no BODY: the master has none
+    assert body["data"]["IMAGE"] == {"type": "video", "asset_id": "MVIDEO1"}
+    ex = next(kw["json"] for m, p, kw in calls if p == "/exports")
+    assert ex["design_id"] == "DNEWCOPY001" and ex["format"] == {"type": "mp4", "quality": "vertical_1080p"}
+    assert all(m == "GET" for m, p, _ in calls if p.startswith("/designs/"))
+    with _pt.raises(DefiniteFailure):
+        canva.fill_master("DAHerYVsXJs", {}, {"IMAGE2": (b"x", "image", "x.jpg")}, "t", agent="designer")
 
 
-def test_seed_maps_every_template_to_a_canva_brand_template():
+def test_old_brand_templates_are_no_longer_used():
     from app import seed
-    # Instagram formats take their (new-layout) Canva template from IG_TEMPLATE_UPGRADES; the rest from the old map
-    assert set(seed.CANVA_BRAND_TEMPLATES) | set(seed.IG_TEMPLATE_UPGRADES) == {key for key, *_ in seed.TEMPLATES} - seed.CANVA_PENDING
+    from app.services import canva_masters
+    assert seed.CANVA_BRAND_TEMPLATES == {} and not any(seed.IG_TEMPLATE_UPGRADES.values())
+    assert db.val("select count(*) from design_templates where canva_brand_template_id is not null or engine = 'canva'") == 0
+    keys = {key for key, *_ in seed.TEMPLATES}
+    assert set(canva_masters.MASTERS) <= keys   # every social photo format has a CLICHÉ master, from one place only
+    assert {m["design_id"] for m in canva_masters.MASTERS.values()} == {"DAHerL2_MB0", "DAHerPmFms8", "DAHerYVsXJs", "DAHerL0t0N0"}
 
 
 def test_passed_checks_do_not_carry_failure_text():

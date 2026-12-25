@@ -51,10 +51,7 @@ function Templates() {
     <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">{data.map((tpl: any) => <Card key={tpl.key} title={<span className="text-lg">{tpl.name}</span>}>
       <div className="bg-[var(--color-ivory-2)] rounded-lg flex items-center justify-center" style={{ aspectRatio: `${tpl.width}/${tpl.height}`, maxHeight: 360 }}>
         {prev[tpl.key] ? <img src={prev[tpl.key]} className="max-h-full max-w-full" /> : <span className="text-xs text-[var(--color-muted)]">{tpl.width}×{tpl.height}</span>}</div>
-      <div className="text-xs text-[var(--color-muted)] mt-2">Motor: {tpl.engine === "canva" ? `Canva (${tpl.canva_brand_template_id || "bez ID šablona"})` : "Cliché šablon"} · v{tpl.version}</div>
-      {can(u, "agents") && <div className="flex gap-2 mt-2">
-        <input className="input text-xs" placeholder="Canva brand template ID" defaultValue={tpl.canva_brand_template_id || ""} onBlur={e => e.target.value !== (tpl.canva_brand_template_id || "") && x.run(async () => { await patch(`/api/templates/${tpl.key}`, { canva_brand_template_id: e.target.value, engine: e.target.value ? "canva" : "internal" }); qc.invalidateQueries({ queryKey: ["templates"] }); })} />
-      </div>}
+      <div className="text-xs text-[var(--color-muted)] mt-2">{tpl.canva_master ? <>Canva master: <a className="underline" target="_blank" rel="noreferrer" href={`https://www.canva.com/design/${tpl.canva_master.design_id}/edit`}>{tpl.canva_master.name}</a> (svaka objava je nova kopija)</> : "Cliché šablon Studija"} · v{tpl.version}</div>
     </Card>)}</div>
   </div>;
 }
@@ -65,7 +62,7 @@ function CanvaInfo() {
   const c = data?.find((i: any) => i.key === "canva");
   return <Card title="Canva Pro">
     <div className="text-sm space-y-2 max-w-3xl">
-      <p>Prema Canva dokumentaciji (provereno 10. 12. 2026), <b>Autofill i brend šabloni su dostupni na Canva Pro</b> nalogu (uz uključenu dvostepenu potvrdu). Tok: napraviš šablon u Canvi sa poljima <code>TITLE</code>, <code>KICKER</code>, <code>BODY</code> i slikom <code>IMAGE</code>, Studio popuni polja, izveze PNG i sačuva ga kao vizual.</p>
+      <p>Prema Canva dokumentaciji (provereno 10. 12. 2026), <b>Autofill i brend šabloni su dostupni na Canva Pro</b> nalogu (uz uključenu dvostepenu potvrdu). Tok (od 24. 12. 2026): tvoji master šabloni su u Canva folderu „CLICHÉ — Social Media Templates“ sa poljima <code>IMAGE</code>, <code>TITLE</code>, <code>KICKER</code> (karusel i <code>BODY_TITLE</code>, <code>BODY</code>, <code>IMAGE2</code>, <code>TITLE2</code>). Za svaku objavu Canva pravi <b>novu kopiju</b> mastera i popuni je; master ostaje netaknut. Studio izveze PNG (ili MP4) i sačuva ga kao vizual.</p>
       <p className="rounded-lg bg-[var(--color-ivory-2)] px-3 py-2"><b>Canvu koristi samo agent „Art direktor i dizajner“.</b> Ostali agenti nemaju pristup; to je zaključano u kodu i pokriveno testom.</p>
       <p>Gde Canva nije povezana ili ne uspe, Studio automatski koristi sopstvene Cliché šablone (bez dodatnog troška). Ništa se ne kupuje bez tvog odobrenja.</p>
       <details className="mt-2"><summary className="cursor-pointer font-medium">Kako povezati (jednom, oko 10 minuta)</summary>

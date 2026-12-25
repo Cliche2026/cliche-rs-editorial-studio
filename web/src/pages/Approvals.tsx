@@ -45,6 +45,7 @@ export function ApprovalDetail() {
   // a new version or a changed photo shows an unticked box again
   const [okUnsafeFor, setOkUnsafeFor] = useState("");
   const [okPhotosFor, setOkPhotosFor] = useState("");
+  const [okVideosFor, setOkVideosFor] = useState("");
   if (isLoading || !data) return <Loading />;
   const { article: art, version: v } = data;
   const refresh = () => { qc.invalidateQueries(); };
@@ -54,13 +55,17 @@ export function ApprovalDetail() {
   const danger = (data.unsafe_links || []).filter((x: any) => x.level === "opasno");
   const toReview = (data.unsafe_links || []).filter((x: any) => x.level !== "opasno");
   const working = ["writing", "qc_review", "revision", "visuals", "social_prep"].includes(art.state);
-  const primary = data.assets.find((x: any) => x.active && x.is_primary) || data.assets.find((x: any) => x.active);
+  const primary = data.assets.find((x: any) => x.active && x.is_primary) || data.assets.find((x: any) => x.active && x.mime?.startsWith("image/"));
   const review = data.reviews[0];
   const photoRights: any[] = data.photo_rights || [];
   const photosKey = photoRights.map((x: any) => x.id).join(",");
   const okUnsafe = !!v?.id && okUnsafeFor === v.id;
   const okPhotos = photosKey !== "" && okPhotosFor === photosKey;
-  const confirmBody = { confirm_link_review: okUnsafe, confirm_photo_ids: okPhotos ? photoRights.map((x: any) => x.id) : [] };
+  const videoReview: any[] = data.video_review || [];
+  const videosKey = videoReview.map((x: any) => x.id).join(",");
+  const okVideos = videosKey !== "" && okVideosFor === videosKey;
+  const confirmBody = { confirm_link_review: okUnsafe, confirm_photo_ids: okPhotos ? photoRights.map((x: any) => x.id) : [],
+                        confirm_video_ids: okVideos ? videoReview.map((x: any) => x.id) : [] };
   const extra = v?.extra || {};
   return (
     <Page kicker={`${art.section || art.category || ""} · v${v?.version_no}`} title={(v?.headline || art.title)}
@@ -87,12 +92,17 @@ export function ApprovalDetail() {
             {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
+          {tab === "social" && art.meta?.social_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Mreže:</b> {art.meta.social_note}</div>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
             {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
               <img src={data.reel_cover_url} alt="Naslovna za Reel" className="w-48 rounded-lg border border-[var(--color-line)]" />
               {art.meta?.reel_concept && <p className="text-sm mt-3">{art.meta.reel_concept}</p>}
               <p className="text-xs text-[var(--color-muted)] mt-2">Reel se ne objavljuje automatski (nema videa). Ovu naslovnu, sa naslovom teksta na dnu, koristiš kad ga postavljaš.</p>
-              <a href={data.reel_cover_url} download className="btn btn-ghost btn-sm mt-3">Preuzmi naslovnu</a></Card>}</div>}
+              <a href={data.reel_cover_url} download className="btn btn-ghost btn-sm mt-3">Preuzmi naslovnu</a>
+              {Object.entries(data.videos || {}).map(([k, url]: any) => <div key={k} className="mt-3"><div className="label">{k === "reels_video" ? "Reels video" : "TikTok video"}</div>
+                <video src={url} controls className="w-48 rounded-lg border border-[var(--color-line)]" />
+                {art.meta?.[k]?.readability_note && <p className="text-xs text-[var(--color-warn)] mt-1">{art.meta[k].readability_note}</p>}</div>)}
+              {can(u, "edit_content") && !["published", "publishing"].includes(art.state) && <CleanVideo id={id!} onDone={refresh} />}</Card>}</div>}
           {tab === "seo" && <Card>
             <dl className="grid sm:grid-cols-[160px_1fr] gap-x-4 gap-y-3 text-sm">
               <dt className="text-[var(--color-muted)]">SEO naslov</dt><dd>{v.seo_title} <span className="text-xs text-[var(--color-muted)]">({v.seo_title?.length})</span></dd>
@@ -146,6 +156,11 @@ export function ApprovalDetail() {
               <ul className="list-disc ml-4 mt-1">{toReview.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul>
               <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okUnsafe} onChange={e => setOkUnsafeFor(e.target.checked ? v.id : "")} />
                 <span>Pogledala sam ove linkove: nema tajnih podataka.</span></label></div>}
+            {videoReview.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
+              <b>Video traži obaveznu ručnu kontrolu</b>
+              <ul className="list-disc ml-4 mt-1">{videoReview.map((x: any) => <li key={x.id}>{x.label}</li>)}</ul>
+              <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okVideos} onChange={e => setOkVideosFor(e.target.checked ? videosKey : "")} />
+                <span>Pogledala sam ceo video: naslov, kategorija i logo se vide od početka do kraja.</span></label></div>}
             {photoRights.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
               <b>Tuđe fotografije: dozvola nije potvrđena.</b> Biblioteka brendova beleži izvore, a ne dozvolu za konkretnu fotografiju. Izvori su uz svaku fotografiju u pregledu.
               <ul className="list-disc ml-4 mt-1">{photoRights.map((x: any) => <li key={x.id}>{x.label}</li>)}</ul>
@@ -200,14 +215,47 @@ export function ApprovalDetail() {
   );
 }
 
+/** Owner 2026-12-24: the photo becomes the portal cover as it is (clean 1600×900, no text). „Moja“ may also go on the
+ *  social cards; „tuđa“ needs its source page, its permission is confirmed at approval and it never goes on social. */
 function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
   const a = useAsync();
-  return <label className="btn btn-ghost justify-center cursor-pointer">{a.busy ? "…" : "Postavi svoju fotografiju"}
-    <input type="file" accept="image/*" className="hidden" onChange={e => {
-      const f = e.target.files?.[0]; if (!f) return;
-      const fd = new FormData(); fd.append("file", f);
-      a.run(async () => { await api(`/api/articles/${id}/assets?alt=${encodeURIComponent(f.name)}`, { method: "POST", form: fd }); onDone(); });
-    }} /><ErrorBox error={a.error} /></label>;
+  const [open, setOpen] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [own, setOwn] = useState<"own" | "third_party">("own");
+  const [page, setPage] = useState("");
+  const [credit, setCredit] = useState("");
+  if (!open) return <button className="btn btn-ghost justify-center" onClick={() => setOpen(true)}>Postavi svoju fotografiju</button>;
+  return <div className="rounded-lg border border-[var(--color-line)] p-2 grid gap-1.5 text-xs">
+    <b>Naslovna fotografija (preko celog formata, bez teksta; najmanje 1600 × 900 posle kropa 16:9)</b>
+    <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
+    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija — koristi se i na mrežama</label>
+    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu potvrđujem pri odobravanju, ne ide na mreže</label>
+    {own === "third_party" && <><input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />
+      <input className="input text-xs" value={credit} onChange={e => setCredit(e.target.value)} placeholder="Autor / vlasnik (npr. Foto: Brend)" /></>}
+    <button className="btn btn-ghost btn-sm" disabled={a.busy || !file || (own === "third_party" && !page.trim())} onClick={() => a.run(async () => {
+      const fd = new FormData(); fd.append("file", file!);
+      const q = new URLSearchParams({ alt: file!.name, ownership: own, source_page: page.trim(), credit: credit.trim() });
+      await api(`/api/articles/${id}/assets?${q}`, { method: "POST", form: fd }); setOpen(false); setFile(null); onDone();
+    })}>{a.busy ? "…" : "Postavi kao naslovnu"}</button>
+    <ErrorBox error={a.error} /></div>;
+}
+
+/** Owner 2026-12-24: Reels/TikTok video from the CLICHÉ master — upload a clean clip (no text in the picture). */
+function CleanVideo({ id, onDone }: { id: string; onDone: () => void }) {
+  const a = useAsync();
+  const [target, setTarget] = useState("reels_video");
+  const [rights, setRights] = useState(false);
+  return <div className="mt-3 grid gap-1.5 text-xs">
+    <b>Video iz CLICHÉ mastera</b>
+    <select className="input text-xs" value={target} onChange={e => setTarget(e.target.value)}><option value="reels_video">Reels</option><option value="tiktok_video">TikTok</option></select>
+    <label className="flex gap-1.5 items-center"><input type="checkbox" checked={rights} onChange={e => setRights(e.target.checked)} /> Potvrđujem da Cliché ima pravo da koristi ovaj snimak</label>
+    <label className={`btn btn-ghost btn-sm justify-center ${rights ? "cursor-pointer" : "opacity-50 pointer-events-none"}`}>{a.busy ? "Canva pravi video…" : "Pošalji čist snimak (MP4, bez teksta)"}
+      <input type="file" accept="video/mp4,video/quicktime" className="hidden" disabled={!rights} onChange={e => {
+        const f = e.target.files?.[0]; if (!f) return;
+        const fd = new FormData(); fd.append("file", f); fd.append("target", target); fd.append("rights_confirmed", "true");
+        a.run(async () => { await api(`/api/articles/${id}/clean-video`, { method: "POST", form: fd }); onDone(); });
+      }} /></label>
+    <ErrorBox error={a.error} /></div>;
 }
 
 function FeedbackBox({ articleId }: { articleId: string }) {
@@ -271,6 +319,9 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
           <div className="flex flex-wrap gap-2"><button className="btn btn-primary btn-sm" disabled={a.busy} onClick={() => act(`/api/social/${s.id}/approve`, { scheduled_for: new Date(when).toISOString() })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
             <button className="btn btn-ghost btn-sm" onClick={() => setEdit(true)}>{t("edit")}</button>
             <button className="btn btn-danger btn-sm" onClick={() => act(`/api/social/${s.id}/reject`)}>{t("reject")}</button></div></div>}
+        {can(u, "edit_content") && ["awaiting_approval", "draft", "approved", "scheduled"].includes(s.state) && assets[i]?.id && !edit &&
+          <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy} title="Samo ova slika, bez ponavljanja celog paketa"
+            onClick={() => act(`/api/visual-assets/${assets[i].id}/regenerate`)}>Napravi ovu sliku ponovo</button>}
         {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}
         {s.channel === "tiktok" && <div className="text-xs text-[var(--color-muted)] mt-2">TikTok foto objava: slike se listaju, zvuk se bira u TikToku. Link do teksta ide u profil (TikTok ne pravi link u opisu).</div>}
       </div>
