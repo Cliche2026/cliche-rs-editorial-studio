@@ -1082,6 +1082,117 @@ def _commit_regenerated(old, inp, content, rep, tpl, path, h, jpeg, origin, user
     return str(new["id"])
 
 
+
+# A published article's existing photos are approved by the owner for reuse in its social visuals.
+# This replaces only the selected pending social post's images, including legacy posts with no render report.
+SOCIAL_REFRESH_MASTERS = {"instagram_feed": "ig_post", "instagram_carousel": "ig_carousel",
+                          "instagram_story": "ig_story"}
+
+
+def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
+    sp = db.one("select * from social_posts where id = %s", [post_id])
+    if not sp:
+        raise LookupError("Objava nije pronađena.")
+    key = SOCIAL_REFRESH_MASTERS.get(sp["channel"])
+    if not key or sp["state"] not in ("draft", "awaiting_approval"):
+        raise PermissionError("Osvežavanje je dostupno samo za Instagram nacrte koji čekaju odobrenje.")
+    aid = str(sp["article_id"])
+    a = db.one("select * from articles where id = %s", [aid])
+    if not a or a["kind"] == "horoscope" or not a["current_version_id"]:
+        raise ValueError("Za ovaj tip teksta koristi namenske šablone.")
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
+    # Use stored article photos, never old flattened social images or a fresh web search.
+    candidates = db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
+                          and format in ('web_featured', 'web_inline') and mime in ('image/jpeg','image/png','image/webp')
+                          order by (format = 'web_featured' and is_primary) desc, sort, created_at, id""", [aid])
+    need = 2 if key == "ig_carousel" else 1
+    import hashlib
+    picked, seen = [], set()
+    for r in candidates:
+        # Owner's explicitly approved policy: published article photographs can be reused.
+        # Before publication use only known own/licensed stock images, never unknown origin.
+        if a["state"] != "published" and not (r["origin"] in ("owner_upload", "ai_generated", "stock_photo")
+                                                 and not r["third_party"]):
+            continue
+        try:
+            raw = storage.read(r["storage_path"])
+        except FileNotFoundError:
+            continue
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest not in seen:
+            picked.append((r, raw))
+            seen.add(digest)
+        if len(picked) == need:
+            break
+    if len(picked) != need:
+        raise ValueError("Nema dovoljno različitih odobrenih fotografija uz tekst; postojeći vizuali nisu menjani.")
+    spec = a["design_spec"] or {}
+    title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
+    category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
+    content = {"title": title, "category": category}
+    if key == "ig_carousel":
+        slides = sp["slides"] or []
+        mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
+        end = slides[-1] if len(slides) > 2 else {}
+        content.update(body_title=mid.get("title") or v["subtitle"] or title,
+                       body=mid.get("text") or v["intro"] or title,
+                       title2=end.get("title") or end.get("text") or v["subtitle"] or title)
+    claim = f"refresh-social:{post_id}"
+    if not _claim(aid, claim):
+        raise PermissionError("Ovi vizuali se već prave; sačekaj.")
+    saved = []
+    try:
+        photos = {f: raw for f, (_, raw) in zip(("IMAGE", "IMAGE2"), picked)}
+        tpl, pages, origin, rep = _render_pages(key, content, photos, canva_ok=True)
+        # Do not silently substitute a locally drawn approximation when the owner requests Canva.
+        if origin != "canva" or len(pages) != canva_masters.master_for(key)["pages"]:
+            raise ValueError("Canva nije vratila kompletan novi dizajn; postojeći vizuali nisu menjani.")
+        paths = {f: _src_path(aid, raw) for f, raw in photos.items()}
+        for i, data in enumerate(pages):
+            saved.append(storage.save(f"assets/{aid}/{key}-refresh-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{i}.png", data))
+        with db.tx() as c:
+            now_a = c.execute("select state::text, current_version_id from articles where id = %s for update", [aid]).fetchone()
+            now = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()
+            if (not now_a or now_a["current_version_id"] != a["current_version_id"] or now_a["state"] != a["state"]
+                    or not now or now["state"] not in ("draft", "awaiting_approval")
+                    or now["version_no"] != sp["version_no"] or now["asset_ids"] != sp["asset_ids"]):
+                raise PermissionError("Tekst ili objava su se u međuvremenu promenili; vizuali nisu zamenjeni.")
+            for r, _ in picked:
+                source = c.execute("select active, content_hash from visual_assets where id = %s for update", [r["id"]]).fetchone()
+                if not source or not source["active"] or source["content_hash"] != r["content_hash"]:
+                    raise PermissionError("Fotografija se promenila; vizuali nisu zamenjeni.")
+            ids = []
+            for i, (path, digest) in enumerate(saved):
+                # The burgundy middle card is text only; photo cards retain their real source and credit.
+                source = (picked[0][0] if i == 0 else picked[1][0] if key == "ig_carousel" and i == 2 else {})
+                inp = {"template": key, "content": content, "photos": paths, "local": False, "page": i}
+                row = c.execute("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height,
+                               storage_path, mime, origin, license, credit, alt_text, content_hash, source_url, source_page_url,
+                               third_party, render_report)
+                               values (%s,%s,%s,%s,%s,%s,%s,'image/png','canva',%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                                [aid, post_id, tpl["id"], tpl["format"], tpl["width"], tpl["height"], path,
+                                 source.get("license") or "Cliché šablon", source.get("credit") or "Cliché",
+                                 title, digest, source.get("source_url"), source.get("source_page_url"),
+                                 bool(source.get("third_party")), _j({**rep, "page": i, "input": inp,
+                                  "source_asset_ids": [str(r["id"]) for r, _ in picked]})]).fetchone()
+                ids.append(str(row["id"]))
+            c.execute("update visual_assets set active = false where social_post_id = %s and id = any(%s::uuid[])",
+                      [post_id, sp["asset_ids"]])
+            c.execute("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, post_id])
+            db.audit("user", str(user_id), "social.visuals_refreshed", "social_post", post_id,
+                     {"master": rep.get("master"), "source_asset_ids": [str(r["id"]) for r, _ in picked],
+                      "new": ids}, conn=c)
+        return {"asset_ids": ids, "origin": origin, "canva_design": rep.get("canva_design")}
+    except Exception:
+        for path, _ in saved:
+            if f := storage.resolve(path):
+                f.unlink()
+        raise
+    finally:
+        _release(aid, claim)
+
+
 def _research_enabled() -> bool:
     """Reading brand pages and free photo libraries happens only when the Designer really runs (not in simulation/test mode)
     and the owner has not switched it off (Podešavanja → production.image_research)."""
