@@ -564,7 +564,7 @@ def test_empty_carousel_text_never_goes_to_canva(canva):
 
 
 def test_text_reads_on_light_and_dark_photos_and_stays_inside_side_safe_zones():
-    for key in ("ig_post", "ig_story", "ig_reel_cover"):
+    for key in ("ig_post", "ig_story", "ig_reel_cover", "tiktok_cover"):
         _, rep = master_look.prepare_photo(_img(1200, 1600, (250, 250, 245)), key)     # very light photo
         assert rep["scrim"] > 0 and rep["readable"] and rep["after"]["contrast"] >= master_look.MIN_CONTRAST, (key, rep)
         _, rep = master_look.prepare_photo(_img(1200, 1600, (25, 25, 30)), key)        # dark photo: untouched
@@ -577,7 +577,7 @@ def test_text_reads_on_light_and_dark_photos_and_stays_inside_side_safe_zones():
     assert n * 0.52 * m["title_px"] <= (1 - 0.24) * 1080
     png = master_look.render_local("tiktok_cover", t, {"IMAGE": _img(1080, 1920, (20, 20, 20))})[0]
     im = Image.open(io.BytesIO(png)).convert("L")
-    y0, y1 = int(1920 * 0.49), int(1920 * 0.66)
+    y0, y1 = 1350, 1655
     side = [im.getpixel((x, y)) for y in range(y0, y1, 4) for x in list(range(0, 130, 4)) + list(range(950, 1080, 4))]
     assert max(side) < 120          # no white title pixel under the apps' side buttons
 
@@ -788,7 +788,8 @@ def test_export_check_reads_short_categories_in_real_letters_and_still_catches_u
 
 
 def test_refresh_legacy_social_uses_published_article_photos_only(canva):
-    hdr, aid = _owner(), _article("published", title="Sto za dvoje")
+    hdr, aid = _owner(), _article("published", title="Sto za dvoje: gde na prazničnu večeru u Beogradu")
+    db.exec("update articles set design_spec = %s where id = %s", [Jsonb({"overlay_title": "Sto za dvoje"}), aid])
     photos = []
     for i, fmt in enumerate(("web_featured", "web_inline")):
         path, digest = storage.save(f"assets/{aid}/approved-{i}.jpg", _img(1200, 1500, (i*100, 80, 120)))
@@ -809,6 +810,8 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     feed, old_feed = legacy("instagram_feed")
     car, old_car = legacy("instagram_carousel")
     story, old_story = legacy("instagram_story")
+    facebook, old_fb = legacy("facebook")
+    tiktok, old_tt = legacy("tiktok")
     v = db.val("select current_version_id from articles where id = %s", [aid])
     runs = db.val("select count(*) from agent_runs")
     before = db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car])
@@ -818,12 +821,18 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     from app.services import social_photos
     items = social_photos.of_article(aid)
     for x in items:
-        social_photos.allow(items, x["sha"], ["instagram"], {"id": db.val("select id from app_users where role = 'owner' limit 1")},
+        social_photos.allow(items, x["sha"], ["instagram", "facebook", "tiktok"], {"id": db.val("select id from app_users where role = 'owner' limit 1")},
                             evidence="Ugovor sa fotografom", edit_allowed=True, canva_allowed=True)
     res = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr)
     assert res.status_code == 200, res.text
     assert len(canva) == 1 and canva[0]["design"] == "DAHerL0t0N0"
+    assert canva[0]["texts"]["TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
+    assert canva[0]["texts"]["BODY_TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
+    assert canva[0]["texts"]["BODY"] == "Uvod o kaputima."
     assert len(res.json()["asset_ids"]) == 3
+    middle_report = db.val("select render_report from visual_assets where id = %s", [res.json()["asset_ids"][1]])
+    assert middle_report["fit"][1]["heading"]["lines"] == []
+    assert middle_report["fit"][1]["body"]["lines"] == ["Uvod o kaputima."]
     assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car]) == before
     assert db.val("select state from social_posts where id = %s", [car]) == "awaiting_approval"
     assert db.val("select current_version_id from articles where id = %s", [aid]) == v
@@ -831,9 +840,31 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     assert db.val("select count(*) from agent_runs") == runs
     assert not db.val("select active from visual_assets where id = %s", [old_car])
     assert all(db.val("select active from visual_assets where id = %s", [i]) for i in [old_feed, old_story, *photos])
-    for post_id, master in [(feed, "DAHerL2_MB0"), (story, "DAHerPmFms8")]:
+    for post_id, master in [(feed, "DAHerL2_MB0"), (story, "DAHerPmFms8"), (facebook, "DAHerL2_MB0")]:
         assert c.post(f"/api/social/{post_id}/refresh-visuals", headers=hdr).status_code == 200
         assert canva[-1]["design"] == master
+        assert canva[-1]["texts"]["TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
+    before_tt = db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok])
+    tt = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr)
+    assert tt.status_code == 200, tt.text
+    assert len(tt.json()["asset_ids"]) == 2
+    assert all(x["design"] == "DAHerYVsXJs" for x in canva[-2:])
+    assert all(" ".join(x["texts"]["TITLE"].split()) == "Sto za dvoje: gde na prazničnu večeru u Beogradu" for x in canva[-2:])
+    report1, report2 = [db.val("select render_report from visual_assets where id = %s", [i]) for i in tt.json()["asset_ids"]]
+    assert " ".join(report1["fit"][0]["title"]["lines"]) == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
+    assert report2["fit"][0]["title"]["lines"] == []
+    assert report1["fit"][0]["category"] == report2["fit"][0]["category"]
+    assert report2["input"]["content"]["photo_only"] is True
+    assert report1["fit"][0]["category"]["box"][1] == master_look.LAYOUTS["ig_story"][1][1]
+    # Check actual saved pixels, not just the report.
+    second_path = db.val("select storage_path from visual_assets where id = %s", [tt.json()["asset_ids"][1]])
+    second_img = Image.open(io.BytesIO(storage.read(second_path))).convert("RGB")
+    assert not any(min(p) > 230 for p in second_img.crop(tuple(report2["fit"][0]["title"]["box"])).getdata())
+    assert any(min(p) > 230 for p in second_img.crop(tuple(report2["fit"][0]["category"]["box"])).getdata())
+    assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok]) == before_tt
+    assert db.val("select state from social_posts where id = %s", [tiktok]) == "awaiting_approval"
+    assert not db.val("select active from visual_assets where id = %s", [old_tt])
+    assert not db.val("select active from visual_assets where id = %s", [old_fb])
 
 
 def test_refresh_keeps_legacy_assets_when_canva_cannot_render(canva, monkeypatch):
@@ -852,3 +883,35 @@ def test_refresh_keeps_legacy_assets_when_canva_cannot_render(canva, monkeypatch
     assert db.val("select asset_ids[1] from social_posts where id = %s", [sp["id"]]) == old["id"]
     assert db.val("select active from visual_assets where id = %s", [old["id"]])
     assert not canva
+
+
+def test_headline_is_never_shortened_for_social_visual():
+    headline = "Pun naslov: " + "Ovo je tačan naslov članka, bez skraćivanja. " * 4
+    assert canva_masters.fields("ig_post", {"title": headline, "category": "Moda"})["TITLE"] == headline
+    assert " ".join(canva_masters.fields("tiktok_cover", {"title": headline, "category": "Moda"})["TITLE"].split()) == " ".join(headline.split())
+
+
+def test_fitted_title_and_category_have_distinct_boxes_on_every_master():
+    title = "Sto za dvoje: gde na prazničnu večeru u Beogradu — i kako da odaberete savršeno mesto za dvoje"
+    for key in master_look.LAYOUTS:
+        w, height = canva_masters.MASTERS[key]["size"]
+        photo = _img(w, height, (35, 40, 45))
+        texts = {"TITLE": title, "KICKER": "THE BELGRADE EDIT", "BODY_TITLE": "Iz teksta",
+                 "BODY": "Prva rečenica iz odobrenog članka. Druga rečenica iz istog teksta.", "TITLE2": title}
+        pages, report = master_look.render_fitted(key, texts, {"IMAGE": photo, "IMAGE2": photo})
+        assert " ".join(report[0]["title"]["lines"]) == title
+        assert " ".join(report[0]["category"]["lines"]) == "THE BELGRADE EDIT"
+        assert report[0]["title"]["box"][3] < report[0]["category"]["box"][1]
+        im = Image.open(io.BytesIO(pages[0])).convert("RGB")
+        for field in ("title", "category"):
+            box = report[0][field]["box"]
+            assert any(min(p) > 230 for p in im.crop(tuple(box)).getdata())
+        if key == "ig_carousel":
+            assert " ".join(report[1]["body"]["lines"]) == texts["BODY"]
+            assert report[1]["heading"]["lines"] == []
+
+
+def test_carousel_excerpt_is_from_article_not_social_copy():
+    intro = "Praznična večera ne mora da bude rezervisana za 31. decembar. Izaberite mesto za svoje veče."
+    assert h._carousel_excerpt({"intro": intro, "subtitle": "Drugo"}) == intro
+    assert h._carousel_excerpt({"intro": "", "subtitle": "Odobren podnaslov."}) == "Odobren podnaslov."

@@ -308,6 +308,8 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
             raise ApprovalError("Objava ima link sa tajnim podatkom ili privatnom adresom: " + _list(danger)
                                 + ". Izmeni objavu, pa je odobri ponovo.")
         _photo_gate(s, scheduled_for, c)
+        if str(s["channel"]) == "tiktok" and s["article_id"] is not None and not s["asset_ids"] and s["run_id"]:
+            raise ApprovalError("TikTok objava nema nijednu sliku. Upiši dozvolu u „Fotografije za mreže“ i napravi slike ponovo.")
         # owner 2026-12-25: a post that stayed without a photo (no permission) never slips through "Odobri sve"
         if not confirm_no_photo and social_photos.without_photo(s, c):
             raise ApprovalError("Objava je bez fotografije jer nijedna fotografija teksta još nema dozvolu za ovu mrežu. Potvrdi "

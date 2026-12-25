@@ -272,3 +272,39 @@ def test_archive_reads_every_page(monkeypatch):
     monkeypatch.setattr(R, "json", lambda self: [{"id": 0, "title": {"rendered": ""}, "slug": "", "link": "", "categories": [],
                                                   "excerpt": {"rendered": ""}, "date": None}] * len(self.rows))
     assert wordpress.import_archive()["imported"] == 640 and pages == list(range(1, 8))
+
+
+def test_new_visuals_of_pr_48_to_50_follow_the_permission_of_each_network(user, canva, monkeypatch):
+    aid = _article()
+    a, b = _photo(aid, "Naslovna", (5, 60, 5), fmt="web_featured"), _photo(aid, "Sala", (90, 6, 6))
+    _allow(aid, a, user, ["instagram", "facebook"], canva_allowed=True)
+    _allow(aid, b, user, ["tiktok"], canva_allowed=True)
+    h.prepare_social(aid)
+    posts = _posts("article_id", aid)
+    assert _inputs(posts["facebook"])[0]["inp"]["rights"] == [a] and _inputs(posts["facebook"])[0]["inp"]["template"] == "ig_post"
+    assert [x["inp"]["rights"] for x in _inputs(posts["tiktok"])] == [[b]]
+    # „Osveži po novom Canva šablonu“ for Facebook and TikTok uses the same rule
+    for channel, sha in (("facebook", a), ("tiktok", b)):
+        ids = h.refresh_social_visuals(str(posts[channel]["id"]), user_id=user["id"])["asset_ids"]
+        assert [db.val("select render_report->'input'->'rights' from visual_assets where id = %s", [i]) for i in ids] == [[sha]]
+    for p in db.all("select id from photo_permissions where content_hash = %s and revoked_at is null", [b]):
+        social_photos.revoke(str(p["id"]), user)
+    monkeypatch.setattr(h, "_teodora_simulated", lambda: False)   # as in production: no black text cards
+    h.prepare_social(aid)
+    tiktok = _posts("article_id", aid)["tiktok"]
+    assert tiktok["asset_ids"] == []
+    with pytest.raises(publishing.ApprovalError, match="nema nijednu sliku"):
+        publishing.approve_social(str(tiktok["id"]), user, confirm_no_photo=True)
+
+
+def test_every_tiktok_card_carries_its_own_photo_and_the_carousel_quotes_the_article(user):
+    aid = _article()
+    for i, c in enumerate([(5, 60, 5), (90, 6, 6), (6, 6, 90)]):
+        _photo(aid, f"F{i}", c, fmt="web_inline" if i else "web_featured", origin="ai_generated", third=False)
+    h.prepare_social(aid)
+    posts = _posts("article_id", aid)
+    cards = [x["inp"] for x in _inputs(posts["tiktok"])]
+    assert [x["content"]["photo_only"] for x in cards] == [False, True, True] and len({x["photos"]["IMAGE"] for x in cards}) == 3
+    assert posts["instagram_carousel"]["slides"][1] == {"title": "", "text": "Uvod."}
+    headline = _version(aid)["headline"]
+    assert all(x["inp"]["content"]["title"] == headline for ch in ("instagram_feed", "instagram_story", "facebook") for x in _inputs(posts[ch]))

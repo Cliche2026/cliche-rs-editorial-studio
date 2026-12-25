@@ -142,8 +142,8 @@ def test_social_package_gets_reel_cover_and_category(monkeypatch):
     db.exec("update articles set current_version_id = %s where id = %s", [v["id"], a["id"]])
     seen = []
     from app.services import master_look
-    real = master_look.render_local
-    monkeypatch.setattr(master_look, "render_local", lambda key, texts, photos: seen.append((key, texts)) or real(key, texts, photos))
+    real = master_look.render_fitted
+    monkeypatch.setattr(master_look, "render_fitted", lambda key, texts, photos, **k: seen.append((key, texts)) or real(key, texts, photos, **k))
     h.prepare_social(str(a["id"]))
     meta = db.val("select meta from articles where id = %s", [a["id"]])
     assert meta["reel_cover"]["path"] and storage.read(meta["reel_cover"]["path"])
@@ -155,11 +155,14 @@ def test_social_package_gets_reel_cover_and_category(monkeypatch):
 
 def test_owner_canva_masters_used_for_ig_and_never_without_photo(monkeypatch):
     calls = []
+    b = io.BytesIO()
+    Image.new("RGB", (1080, 1350), (200, 30, 30)).save(b, "PNG")   # Canva's export; the Studio fits the texts on it (PR 49)
     monkeypatch.setattr(h, "is_live", lambda k: True)
     monkeypatch.setattr(h.canva_masters, "reserve", lambda *a, **k: True)
-    monkeypatch.setattr(h.canva_ad, "fill_master", lambda did, texts, media, title, **k: calls.append((did, texts, media)) or ([b"png"], "DCOPY000001"))
+    monkeypatch.setattr(h.canva_ad, "fill_master", lambda did, texts, media, title, **k: calls.append((did, texts, media)) or ([b.getvalue()], "DCOPY000001"))
     _, data, origin = h._render_png("ig_post", {"category": "Moda", "title": "T"}, _photo())
-    assert origin == "canva" and data == b"png"
+    top = Image.open(io.BytesIO(data)).convert("RGB").getpixel((540, 20))
+    assert origin == "canva" and top == (200, 30, 30)   # the top of Canva's own export is kept
     did, texts, media = calls[-1]
     assert did == "DAHerL2_MB0" and texts == {"TITLE": "T", "KICKER": "MODA"} and set(media) == {"IMAGE"}
     n = len(calls)
