@@ -132,6 +132,7 @@ def test_brand_photo_needs_a_permission_for_exactly_that_network(user, canva):
     ig, fb = _inputs(now["instagram_feed"])[0], _inputs(now["facebook"])[0]
     assert ig["inp"]["rights"] == [sha] and ig["third_party"] and "Brend" in ig["credit"]
     assert not fb["inp"]["photos"] and fb["render_report"]["photo_missing"]
+    assert fb["inp"]["template"] == "ig_post"      # never a drawn stand-in picture
     assert now["instagram_feed"]["caption"].endswith("Foto: Brend")
     assert not canva and ig["origin"] == "template_render"      # Canva was not part of the permission
     publishing.approve_social(str(now["instagram_feed"]["id"]), user)

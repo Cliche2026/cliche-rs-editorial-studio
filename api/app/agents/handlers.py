@@ -2771,7 +2771,11 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
          [("ig_story", {"category": category, "title": title if i == 0 else (f.get("title") or title),
                         "body": f.get("text", ""), "palette": pal}, nth("instagram", i) or nth("instagram", 0))
           for i, f in enumerate(frames)])
-    post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, nth("facebook", 0))])
+    # without a photo Facebook gets the plain CLICHÉ card: its own template would draw a stand-in picture there
+    fb = nth("facebook", 0)
+    post("facebook", o["facebook"]["text"], [], [],
+         [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, fb) if fb else
+          ("ig_post", {"category": category, "title": title, "palette": pal}, None)])
     # an older agent version without a TikTok part: the carousel slides (or story frames) become the TikTok slides
     tslides = (tt.get("slides") or car.get("slides") or frames)[:TIKTOK_SLIDES_MAX]
     if tslides:
