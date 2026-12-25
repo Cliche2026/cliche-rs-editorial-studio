@@ -5,7 +5,7 @@ Two checks, both with ffmpeg/ffprobe on the server, no AI and no credits:
   the background (75th percentile), on frames spread over the whole clip plus the frames where the picture changes
   (scene/lighting changes);
 - the final Canva export: in each zone the element must stand out from the picture behind it (its brightest pixels
-  against the zone's median), on the same kind of frames.
+  — the top 0.5 %, so a short category like AUTO still counts — against the zone's median), on the same kind of frames.
 Contrast at least 3:1 (WCAG for large text and graphics). Time and server use are bounded: one thread, lower priority,
 small frames, a total time budget. Whenever a check cannot run, runs out of time or finds a frame where something
 does not read, the video is marked for the owner's mandatory manual review."""
@@ -139,7 +139,7 @@ def check_export(data: bytes, master: dict, clip_duration: float | None = None) 
         return _not_checked("izvoz", str(e)[:120])
     if not ims:
         return _not_checked("izvoz", "kadrovi nisu pročitani")
-    per = [{el: _ratio(_pct(z := _zone(im, box), 0.98), _pct(z, 0.5)) for el, (box, _c) in master["elements"].items()}
+    per = [{el: _ratio(_pct(z := _zone(im, box), 0.995), _pct(z, 0.5)) for el, (box, _c) in master["elements"].items()}
            for im in ims]
     rep = _verdict("izvoz", per, dur, t0)
     if clip_duration and abs(dur - clip_duration) > 1.0:

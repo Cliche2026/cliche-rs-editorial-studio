@@ -755,3 +755,33 @@ def test_video_marked_for_manual_review_needs_her_confirmation_to_approve(canva,
                files={"file": ("c.mp4", _video("0x151515", text=False), "video/mp4")})
     assert r.status_code == 200 and not r.json()["readability"]["manual_review"], r.json()
     assert c.get(f"/api/articles/{bid}", headers=hdr).json()["video_review"] == []
+
+
+def _lettered_video(words: str, base=(21, 21, 21), seconds=2.0) -> bytes:
+    """A 270x480 test video with real letters (the Studio's sans font) in the master's category zone."""
+    import os
+    import subprocess
+    import tempfile
+    from PIL import ImageDraw
+    from app.services import renderer
+    (y0, y1, x0, x1), _c = canva_masters.MASTERS["reels_video"]["elements"]["category"]
+    im = Image.new("RGB", (270, 480), base)
+    d = ImageDraw.Draw(im)
+    f = renderer.font("sans", int(1080 * 0.026 / 4))     # the master's category size, at a quarter scale
+    tw = d.textlength(words, font=f)
+    d.text((135 - tw / 2, int(480 * (y0 + y1) / 2) - 4), words, font=f, fill=(255, 255, 255))
+    with tempfile.TemporaryDirectory() as t:
+        im.save(os.path.join(t, "f.png"))
+        out = os.path.join(t, "v.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-loop", "1", "-i", os.path.join(t, "f.png"), "-t", str(seconds), "-r", "24",
+                        "-pix_fmt", "yuv420p", "-y", out], check=True, timeout=60)
+        return open(out, "rb").read()
+
+
+def test_export_check_reads_short_categories_in_real_letters_and_still_catches_unreadable_ones():
+    m = canva_masters.MASTERS["reels_video"]
+    for word in ("AUTO", "MODA", "L E P O T A"):
+        r = video_check.check_export(_lettered_video(word), m)
+        assert r["checked"] and r["worst_contrast"]["category"] >= video_check.MIN_CONTRAST, (word, r["worst_contrast"])
+    pale = video_check.check_export(_lettered_video("AUTO", base=(235, 235, 235)), m)   # white letters on a light frame
+    assert "category" in pale["low"]
