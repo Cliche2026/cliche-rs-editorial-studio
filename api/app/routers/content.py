@@ -394,6 +394,19 @@ def regenerate_visual(asset_id: str, body: RegenerateBody | None = None, user: d
         raise HTTPException(400, str(e))
 
 
+@router.post("/social/{post_id}/refresh-visuals")
+def refresh_social_visuals(post_id: str, user: dict = Depends(require("edit_content"))):
+    """Replace only the selected pending Instagram post's visuals with current Canva masters."""
+    try:
+        return {"ok": True, **h.refresh_social_visuals(post_id, user_id=user["id"])}
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 MAX_VIDEO_BYTES = 200 * 1024 * 1024
 
 
