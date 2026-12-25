@@ -1,0 +1,52 @@
+name: Nina social visual regression tests
+on:
+  pull_request:
+    paths:
+      - 'api/**'
+      - 'db/**'
+      - 'web/**'
+      - '.github/workflows/nina-social-tests.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Start isolated PostgreSQL with pgvector (no exposed port)
+        run: |
+          mkdir -p /tmp/pg
+          chmod 777 /tmp/pg
+          docker run --detach --name cliche-test-db -e POSTGRES_HOST_AUTH_METHOD=trust -v /tmp/pg:/var/run/postgresql pgvector/pgvector:pg17
+          for i in $(seq 1 60); do
+            docker exec cliche-test-db pg_isready -U postgres && test -S /tmp/pg/.s.PGSQL.5432 && exit 0
+            sleep 2
+          done
+          docker logs cliche-test-db
+          exit 1
+      - name: Install API test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          python -m pip install -r api/requirements.txt
+      - name: Test Canva masters and targeted visual refresh
+        working-directory: api
+        run: python -m pytest -q tests/test_canva_masters.py
+      - name: Test and build Studio frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Stop isolated database
+        if: always()
+        run: docker rm -f cliche-test-db || true
