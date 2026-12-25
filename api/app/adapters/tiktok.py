@@ -13,7 +13,7 @@ post_mode (integration config):
 The publish_id is stored on the job (publication_jobs.progress) as soon as TikTok returns it, so an interrupted
 job is reconciled by asking TikTok for that id's status, never by posting again.
 
-Sign-in: TikTok Login Kit (authorization code, scopes user.info.basic, video.upload, video.publish). The access token
+Sign-in: TikTok Login Kit (authorization code, scopes user.info.basic and video.upload; video.publish only for an explicitly configured Direct Post mode). The access token
 lives 24 h, the refresh token about a year; the newest refresh token is kept in the Studio's secrets directory.
 
 Test mode: no TikTok call; the job is simulated and labelled as such.
@@ -39,7 +39,7 @@ from .base import (DefiniteFailure, PublishResult, UnknownOutcome, connection_lo
 
 API = "https://open.tiktokapis.com"   # fixed: the token is never sent to an address set in the dashboard
 AUTHORIZE = "https://www.tiktok.com/v2/auth/authorize/"
-SCOPES = ["user.info.basic", "video.upload", "video.publish"]
+SCOPES = ["user.info.basic", "video.upload"]
 TITLE_MAX = 90            # UTF-16 units
 DESCRIPTION_MAX = 4000
 PHOTOS_MAX = 35
@@ -67,8 +67,9 @@ def start_oauth() -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     state = pysecrets.token_urlsafe(24)
     write_rotating_secret("TIKTOK_PKCE", json.dumps({"verifier": verifier, "state": state, "ts": time.time()}))
+    scopes = SCOPES + (["video.publish"] if _cfg().get("post_mode") == "DIRECT_POST" else [])
     return AUTHORIZE + "?" + urlencode({"client_key": secret("TIKTOK_CLIENT_KEY"), "response_type": "code",
-                                        "scope": ",".join(SCOPES), "redirect_uri": redirect_uri(), "state": state,
+                                        "scope": ",".join(scopes), "redirect_uri": redirect_uri(), "state": state,
                                         "code_challenge": challenge, "code_challenge_method": "S256"})
 
 
@@ -140,6 +141,21 @@ def _call(path: str, body: dict, *, sent: bool) -> dict:
             _token.clear()
         raise DefiniteFailure(f"tiktok {r.status_code} {err}: {(data.get('error') or {}).get('message', r.text)[:250]}")
     return data.get("data") or {}
+
+
+def basic_profile() -> dict:
+    """Draft-only connection check: no Direct Post permission required."""
+    try:
+        r = httpx.get(_api("/v2/user/info/"), params={"fields": "open_id,display_name"},
+                      headers={"Authorization": f"Bearer {_access()}"}, timeout=get_settings().http_timeout)
+        body = r.json()
+    except (httpx.HTTPError, ValueError) as e:
+        raise DefiniteFailure("TikTok profile check failed") from e
+    error = (body.get("error") or {}).get("code", "ok")
+    user = (body.get("data") or {}).get("user") or {}
+    if r.status_code >= 400 or error != "ok" or not user.get("open_id"):
+        raise DefiniteFailure(f"TikTok profile check failed ({r.status_code}, {error})")
+    return user
 
 
 def creator_info() -> dict:
