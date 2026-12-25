@@ -40,22 +40,30 @@ BEAUTY_WORDS = re.compile(
     r"lak\w* za nokte)\b", re.I)
 
 
+HOST = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
+
+
 def _host(h: str) -> str:
-    h = (h or "").strip().lower()
+    h = (h if isinstance(h, str) else "").strip().lower()
     h = re.sub(r"^https?://", "", h).split("/")[0].strip(",; ")
     return h.removeprefix("www.")
 
 
 def domestic_shops() -> list[dict]:
-    """The owner's list (setting "domestic_shops": [{"host", "kind"}]), else the checked default."""
+    """The owner's list (setting "domestic_shops": [{"host", "kind"}]), else the checked default. A saved list with no
+    usable entry also gives the default, so a broken setting never leaves a beauty text without shops."""
     value = db.setting("domestic_shops", None)
-    rows = value if isinstance(value, list) and value else DEFAULT_SHOPS
+    out = _clean(value) if isinstance(value, list) else []
+    return out or _clean(DEFAULT_SHOPS)
+
+
+def _clean(rows: list) -> list[dict]:
     out, seen, compare = [], set(), comparison_hosts()
     for r in rows:
         if not isinstance(r, dict):
             continue
         h = _host(r.get("host", ""))
-        if not h or "." not in h or h in seen or h in compare:
+        if not HOST.match(h) or h in seen or h in compare:
             continue
         seen.add(h)
         out.append({"host": h, "kind": r.get("kind") if r.get("kind") in KINDS else "beauty_prodavnica"})

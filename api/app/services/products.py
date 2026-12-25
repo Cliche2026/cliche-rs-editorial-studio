@@ -267,7 +267,11 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
             return verdict[n]
         host = (urlsplit(url).hostname or "").lower()
         own = host == "cliche.rs" or host.endswith(".cliche.rs")
-        if own or (n in keep_n and n not in product_n and n not in cite_n):
+        if not own and comparison and is_media(url, comparison):
+            # owner 2026-12-22/25: a price-comparison site is never the reader's link, also when the topic lists it as
+            # a source (the page stays among the sources; only the link in the text goes)
+            res = (False, "sajt za poređenje cena, nije stranica proizvoda")
+        elif own or (n in keep_n and n not in product_n and n not in cite_n):
             res = (True, "izvor")
         elif n in keep_n:
             # a product page or a citation that is also a source of the text: opened, never removed (it is a source)
@@ -275,9 +279,6 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
             res = (True, "izvor")
         elif is_media(url):
             res = (False, "medijski sajt, nije stranica proizvoda")
-        elif comparison and is_media(url, comparison):
-            # owner 2026-12-22: a price-comparison site may help to find a shop, it is never the reader's link
-            res = (False, "sajt za poređenje cena, nije stranica proizvoda")
         else:
             r = fetch(url, n)
             if r["kind"] == "limit":
