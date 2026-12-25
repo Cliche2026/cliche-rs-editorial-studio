@@ -1629,6 +1629,8 @@ def ready_cover(article_id: str, data: bytes, parts: list[dict], processing: str
         product, page, brand = (p.get("product") or "").strip(), (p.get("page_url") or "").strip(), (p.get("brand") or "").strip()
         if not brand or not product or not page.startswith("https://"):
             raise ValueError(f"red {i + 1}: treba brend, naziv proizvoda i adresa stranice (https://…)")
+        if why := photo_checks.source_page_error(page, https_only=True):
+            raise ValueError(f"red {i + 1}: {why}")
         rights = cover.source_rights(page, brand)
         ok, why = cover.eligible(rights)
         if not ok:

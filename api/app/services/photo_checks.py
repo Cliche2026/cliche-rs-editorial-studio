@@ -235,3 +235,35 @@ def scrub_text(text: str) -> str:
     """Every address inside a message with its secret parts masked, and bare secrets too (for notes kept in the
     database, reports and the screen)."""
     return BARE_SECRET.sub("[skriveno]", URL_IN_TEXT.sub(lambda m: safe_url(m.group(0)), text or ""))
+
+
+def source_page_error(page: str, https_only: bool = False) -> str:
+    """Why an address cannot stand as the source page of someone else's photo, or "" when it can (owner 2026-12-25,
+    check before release): a public web page with a real host. Refused: no host, spaces, a broken address, a user
+    name/password, localhost, a local name or a private/local IP. Only the form is checked here; nothing is opened."""
+    import ipaddress
+    page = (page or "").strip()
+    if not page.lower().startswith(("https://",) if https_only else ("https://", "http://")):
+        return "adresa mora da počne sa https://" if https_only else "adresa mora da počne sa https:// ili http://"
+    if any(ch.isspace() for ch in page):
+        return "adresa ne sme da sadrži razmak"
+    try:
+        p = urlsplit(page)
+        host = (p.hostname or "").lower().rstrip(".")
+        p.port   # raises on a bad port
+    except ValueError:
+        return "adresa nije ispravna"
+    if p.username or p.password:
+        return "adresa ne sme da sadrži korisničko ime ili lozinku"
+    if not host:
+        return "u adresi nedostaje sajt (npr. https://www.primer.rs/stranica)"
+    try:
+        if not ipaddress.ip_address(host.strip("[]")).is_global:
+            return "lokalna ili privatna IP adresa nije javni izvor"
+        return ""
+    except ValueError:
+        pass
+    if host == "localhost" or "." not in host or host.endswith(
+            (".local", ".internal", ".lan", ".localhost", ".intranet", ".corp", ".home.arpa")):
+        return "lokalna adresa nije javni izvor"
+    return ""
