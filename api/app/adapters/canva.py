@@ -169,13 +169,17 @@ def upload_asset(name: str, data: bytes, *, agent: str) -> str:
 
 
 def export_design(design_id: str, kind: str = "png", width: int | None = None, height: int | None = None, *,
-                  agent: str) -> list[bytes]:
+                  agent: str, page: int | None = None) -> list[bytes]:
     """Exports a design: one file per page (PNG), or one MP4 for a video design."""
     _require_agent(agent)
     fmt: dict = {"type": kind}
     if kind == "mp4":
         fmt["quality"] = "vertical_1080p" if (height or 0) > (width or 0) else "horizontal_1080p"
-    elif width and height:
+    if kind == "jpg":
+        fmt["quality"] = 92          # required by the Export API for JPG
+    if page:
+        fmt["pages"] = [page]
+    if kind != "mp4" and width and height:
         fmt.update(width=width, height=height)
     ex = _req("POST", "/exports", json={"design_id": design_id, "format": fmt})["job"]
     exd = _poll(f"/exports/{ex['id']}", tries=90 if kind == "mp4" else 30)
@@ -185,6 +189,14 @@ def export_design(design_id: str, kind: str = "png", width: int | None = None, h
         r.raise_for_status()
         out.append(r.content)
     return out
+
+
+def design_from_image(asset_id: str, title: str, *, agent: str) -> str:
+    """A new design holding one image the owner has in Canva (Create design API with asset_id: "a single flat
+    image"); returns its id, so the image can be exported as JPG. Nothing is generated, no AI is used."""
+    _require_agent(agent)
+    d = _req("POST", "/designs", json={"asset_id": asset_id, "title": title[:255] or "Cliché"})
+    return d["design"]["id"]
 
 
 def design_dataset(design_id: str, *, agent: str) -> dict:

@@ -683,12 +683,154 @@ def remove_inline_asset(aid: str, asset_id: str, user: dict = Depends(require("e
         raise HTTPException(404, "article_not_found")
     if a["state"] in ("publishing", "published"):
         raise HTTPException(409, "Objavljen tekst se ne menja.")
-    r = db.one("""update visual_assets set active = false where id = %s and article_id = %s and social_post_id is null
-                  and format in ('web_inline', 'web_embed') and active returning id""", [asset_id, aid])
-    if not r:
-        raise HTTPException(404, "asset_not_found")
-    db.audit("user", str(user["id"]), "asset.removed", "visual_asset", asset_id, {"article_id": aid})
-    return {"ok": True}
+    with db.tx() as c:
+        r = c.execute("""update visual_assets set active = false where id = %s and article_id = %s and social_post_id is null
+                         and format in ('web_inline', 'web_embed') and active returning id, storage_path""",
+                      [asset_id, aid]).fetchone()
+        if not r:
+            raise HTTPException(404, "asset_not_found")
+        withdrawn = _withdraw_posts_with_photo(c, aid, r["storage_path"]) if r["storage_path"] else 0
+        db.audit("user", str(user["id"]), "asset.removed", "visual_asset", asset_id, {"article_id": aid}, conn=c)
+    return {"ok": True, "withdrawn_posts": withdrawn}
+
+
+CANVA_DESIGN_RE = r"(?:/design/|^)(D[A-Za-z0-9_-]{10})(?:[/?#]|$)"
+CANVA_IMAGE_RE = r"^(M[A-Za-z0-9_-]{10})$"
+
+
+def _canva_photo(ref: str, page: int, title: str) -> tuple[bytes, str]:
+    """A photo the owner has in Canva: a design link/ID (that page exported as JPG) or the ID of an uploaded image
+    (put alone into a new design, then exported). Export only: no AI, no credits. Returns (bytes, design id)."""
+    import re as _re
+    from ..adapters.base import is_live
+    from ..services import canva_masters
+    ref = (ref or "").strip()
+    if "canva.link/" in ref:
+        raise HTTPException(400, "Kratki canva.link se ne može otvoriti iz Studija: otvori ga i kopiraj pun link "
+                                 "(canva.com/design/D…), ili ID slike (M…).")
+    dm, im = _re.search(CANVA_DESIGN_RE, ref), _re.match(CANVA_IMAGE_RE, ref)
+    if not (dm or im):
+        raise HTTPException(400, "Upiši link Canva dizajna (canva.com/design/D…) ili ID Canva slike (M…).")
+    if not is_live("canva"):
+        raise HTTPException(409, "Canva nije uključena (Integracije → Canva → Uživo); pošalji fotografiju sa računara.")
+    if not canva_masters.reserve("web_inline", dm.group(1) if dm else im.group(1)):
+        raise HTTPException(429, "Dnevni limit za Canvu je dostignut (Podešavanja → canva_limits).")
+    try:
+        did = dm.group(1) if dm else h.canva_ad.design_from_image(im.group(1), title, agent="designer")
+        files = h.canva_ad.export_design(did, "jpg", agent="designer", page=max(1, page))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Canva nije izvezla fotografiju: {str(e)[:200]}")
+    if not files:
+        raise HTTPException(502, "Canva nije vratila fotografiju.")
+    return files[0], did
+
+
+@router.post("/articles/{aid}/inline-photos")
+def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str = Form(""), canva_page: int = Form(1),
+                           ownership: str = Form("own"), source_page: str = Form(""), credit: str = Form(""),
+                           alt: str = Form(""), caption: str = Form(""), placement: str = Form(""),
+                           replace_id: str = Form(""), user: dict = Depends(require("edit_content"))):
+    """Owner 2026-12-25: adds one photo to the text, or replaces one (replace_id: it takes that photo's place),
+    from her computer or straight from Canva, for every article. The photo goes in as it is (no text, logo or AI;
+    only scaled down, never up). Without a placement it is spread evenly between the sections; a heading puts it at
+    the end of that section. Cover, text and SEO stay untouched; the change sends an approved text back to approval.
+    Someone else's photo needs its source page, and its permission is confirmed by the owner at approval."""
+    if ownership not in ("own", "third_party"):
+        raise HTTPException(400, "ownership: own ili third_party")
+    page = source_page.strip()
+    third = ownership == "third_party"
+    if third and not page.lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Za tuđu fotografiju upiši adresu stranice sa koje je (izvor).")
+    if bool(file) == bool(canva.strip()):
+        raise HTTPException(400, "Pošalji fotografiju sa računara ili upiši Canva link — jedno od ta dva.")
+    a = db.one("select a.*, v.headline from articles a left join article_versions v on v.id = a.current_version_id "
+               "where a.id = %s", [aid])
+    if not a:
+        raise HTTPException(404, "article_not_found")
+    if a["state"] in ("publishing", "published"):
+        raise HTTPException(409, "Objavljen tekst se ne menja.")
+    old = None
+    if replace_id:
+        old = db.one("""select * from visual_assets where id = %s and article_id = %s and social_post_id is null and active
+                        and format in ('web_inline', 'web_embed')""", [replace_id, aid])
+        if not old:
+            raise HTTPException(404, "Fotografija koju menjaš nije (više) u tekstu.")
+    canva_design = None
+    if not old and placement.strip() and db.val("""select 1 from visual_assets where article_id = %s and active
+            and social_post_id is null and format in ('web_inline', 'web_embed') and placement = %s""", [aid, placement.strip()]):
+        raise HTTPException(409, f"Na kraju odeljka „{placement.strip()}“ već je fotografija: izaberi drugi odeljak, "
+                                 "ravnomeran raspored ili „Zameni sliku“.")
+    if file:   # a plain (not async) route: FastAPI runs it in a worker thread, so Canva never stops the Studio (PR 42)
+        data = file.file.read(15_000_001)
+        if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
+            raise HTTPException(400, "bad_image")
+    else:
+        data, canva_design = _canva_photo(canva, canva_page, a["headline"] or a["title"] or "")
+    try:
+        jpg, w, hh = images.normalize(data)      # header checked before decoding; at most 2000 px wide, never enlarged
+    except images.ImageRejected as e:
+        raise HTTPException(400, f"Fotografija: {e}")
+    if not credit.strip():
+        from urllib.parse import urlsplit
+        credit = f"Foto: {(urlsplit(page).hostname or '').removeprefix('www.')}" if third else "Cliché"
+    origin = "canva" if canva_design else "owner_upload"
+    path, hsh = storage.save(f"assets/{aid}/inline-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", jpg)
+    try:
+        with db.tx() as c:
+            st = c.execute("select state::text from articles where id = %s for update", [aid]).fetchone()["state"]
+            if st in ("publishing", "published"):
+                raise HTTPException(409, "Objavljen tekst se ne menja.")
+            withdrawn = 0
+            if old:
+                if not c.execute("""update visual_assets set active = false where id = %s and active returning id""",
+                                 [old["id"]]).fetchone():
+                    raise HTTPException(409, "Fotografija koju menjaš je u međuvremenu promenjena.")
+                where, sort = old["placement"], old["sort"]
+                withdrawn = _withdraw_posts_with_photo(c, aid, old["storage_path"])
+            else:
+                where = placement.strip()
+                sort = (c.execute("""select coalesce(max(sort), 0) + 1 n from visual_assets where article_id = %s and active
+                                     and social_post_id is null and format in ('web_inline', 'web_embed')""",
+                                  [aid]).fetchone()["n"])
+            row = c.execute("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin, license,
+                               credit, alt_text, caption, content_hash, placement, sort, third_party, source_page_url,
+                               render_report)
+                               values (%s,'web_inline',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                            [aid, w, hh, path, origin, "tuđa fotografija — dozvolu potvrđuje vlasnik" if third else "vlasnik",
+                             credit.strip(), alt.strip() or (a["headline"] or ""), caption.strip(), hsh, where, sort, third,
+                             photo_checks.safe_url(page) or None,
+                             Jsonb({"input": {"from": "canva" if canva_design else "računar",
+                                              **({"canva_design": canva_design} if canva_design else {}),
+                                              **({"replaces": str(old["id"])} if old else {})}})]).fetchone()
+            back = st in ("approved", "scheduled")   # the DB trigger sends it back to approval and stops its jobs
+            db.audit("user", str(user["id"]), "inline_photo.replaced" if old else "inline_photo.added", "article", aid,
+                     {"asset_id": str(row["id"]), "third_party": third, "from": origin,
+                      **({"replaced": str(old["id"])} if old else {})}, conn=c)
+    except Exception:
+        if f := storage.resolve(path):
+            f.unlink()
+        raise
+    return {"ok": True, "asset_id": str(row["id"]), "width": w, "height": hh, "back_to_approval": back,
+            "withdrawn_posts": withdrawn}
+
+
+def _withdraw_posts_with_photo(c, aid: str, path: str) -> int:
+    """Social posts (not yet published) made with this photo of the text — card 3 of the carousel takes Cliché's own
+    photo from the text — are withdrawn when the photo is replaced or removed (PR 42)."""
+    ids = [r["id"] for r in c.execute(
+        """select distinct sp.id from social_posts sp join visual_assets va on va.id = any(sp.asset_ids)
+           where sp.article_id = %s and sp.state not in ('published', 'publishing', 'rejected')
+             and exists (select 1 from jsonb_each_text(coalesce(va.render_report->'input'->'photos', '{}'::jsonb)) p
+                         where p.value = %s)""", [aid, path]).fetchall()]
+    if ids:
+        c.execute("update publication_jobs set state = 'cancelled' where social_post_id = any(%s) and state = 'pending'", [ids])
+        c.execute("""update approvals set valid = false, invalidated_reason = 'photo_replaced', invalidated_at = now()
+                     where social_post_id = any(%s) and valid""", [ids])
+        c.execute("update social_posts set state = 'rejected' where id = any(%s)", [ids])
+        c.execute("update articles set meta = meta || %s where id = %s",
+                  [Jsonb({"social_note": f"{len(ids)} objava sa fotografijom iz teksta je povučeno jer je ta fotografija "
+                                         "zamenjena ili uklonjena; napravi objave ponovo („Nove vizuale“)."}), aid])
+    return len(ids)
 
 
 def body_parts(body_md: str, assets: list[dict]) -> list[dict]:
