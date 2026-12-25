@@ -88,7 +88,11 @@ export function ApprovalDetail() {
             <div className="mt-4"><BodyWithImages parts={data.body_parts} body={v.body_md}
               md={(text, k) => <div key={k} className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />}
               onRemove={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
-                ? (assetId) => confirm("Ukloniti ovu sliku iz teksta?") && act(`/api/articles/${id}/assets/${assetId}/remove`) : undefined} /></div>
+                ? (assetId) => confirm("Ukloniti ovu sliku iz teksta?") && act(`/api/articles/${id}/assets/${assetId}/remove`) : undefined}
+              replace={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
+                ? (assetId) => <InlinePhoto id={id!} body={v.body_md} replaceId={assetId} onDone={refresh} /> : undefined} /></div>
+            {can(u, "edit_content") && !["published", "publishing"].includes(art.state) &&
+              <div className="mt-3"><InlinePhoto id={id!} body={v.body_md} onDone={refresh} /></div>}
             {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
@@ -237,6 +241,50 @@ function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
       const q = new URLSearchParams({ alt: file!.name, ownership: own, source_page: page.trim(), credit: credit.trim() });
       await api(`/api/articles/${id}/assets?${q}`, { method: "POST", form: fd }); setOpen(false); setFile(null); onDone();
     })}>{a.busy ? "…" : "Postavi kao naslovnu"}</button>
+    <ErrorBox error={a.error} /></div>;
+}
+
+/** Owner 2026-12-25: one photo in the text — added or replaced, from the computer or straight from Canva (design link
+ *  or image ID), for every article. Without a section it is spread evenly between the sections. */
+function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string; replaceId?: string; onDone: () => void }) {
+  const a = useAsync();
+  const [open, setOpen] = useState(false);
+  const [from, setFrom] = useState<"file" | "canva">("file");
+  const [file, setFile] = useState<File | null>(null);
+  const [canva, setCanva] = useState("");
+  const [own, setOwn] = useState<"own" | "third_party">("own");
+  const [page, setPage] = useState("");
+  const [credit, setCredit] = useState("");
+  const [alt, setAlt] = useState("");
+  const [where, setWhere] = useState("");
+  const heads = (body || "").split("\n").map(l => l.trim().match(/^#{2,4}\s+(.*)$/)?.[1]).filter(Boolean) as string[];
+  if (!open) return <button className={`btn btn-ghost btn-sm ${replaceId ? "!py-0.5 mt-1.5" : ""}`} onClick={() => setOpen(true)}>
+    {replaceId ? "Zameni sliku" : "Dodaj fotografiju u tekst"}</button>;
+  const ready = (from === "file" ? !!file : !!canva.trim()) && (own === "own" || !!page.trim());
+  return <div className="rounded-lg border border-[var(--color-line)] p-2 grid gap-1.5 text-xs w-full">
+    <b>{replaceId ? "Nova fotografija na mestu ove" : "Fotografija u tekstu"} (bez teksta, logotipa i grafike; najmanje 800 px širine, ne uvećava se)</b>
+    <div className="flex gap-3">
+      <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "file"} onChange={() => setFrom("file")} /> Sa računara</label>
+      <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "canva"} onChange={() => setFrom("canva")} /> Iz Canve</label></div>
+    {from === "file" ? <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
+      : <input className="input text-xs" value={canva} onChange={e => setCanva(e.target.value)} placeholder="Link Canva dizajna (canva.com/design/D…) ili ID slike (M…)" />}
+    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija</label>
+    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu potvrđujem pri odobravanju</label>
+    {own === "third_party" && <><input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />
+      <input className="input text-xs" value={credit} onChange={e => setCredit(e.target.value)} placeholder="Autor / vlasnik (npr. Foto: Brend)" /></>}
+    <input className="input text-xs" value={alt} onChange={e => setAlt(e.target.value)} placeholder="Opis fotografije (alt tekst)" />
+    {!replaceId && <select className="input text-xs" value={where} onChange={e => setWhere(e.target.value)}>
+      <option value="">Ravnomerno između odeljaka (automatski)</option>
+      {heads.map(hd => <option key={hd} value={hd}>Na kraju odeljka: {hd}</option>)}</select>}
+    <div className="flex gap-2"><button className="btn btn-ghost btn-sm" disabled={a.busy || !ready} onClick={() => a.run(async () => {
+      const fd = new FormData();
+      if (from === "file") fd.append("file", file!); else fd.append("canva", canva.trim());
+      fd.append("ownership", own); fd.append("source_page", page.trim()); fd.append("credit", credit.trim());
+      fd.append("alt", alt.trim() || (file?.name ?? "")); fd.append("placement", where);
+      if (replaceId) fd.append("replace_id", replaceId);
+      await api(`/api/articles/${id}/inline-photos`, { method: "POST", form: fd }); setOpen(false); setFile(null); setCanva(""); onDone();
+    })}>{a.busy ? "…" : replaceId ? "Zameni" : "Dodaj u tekst"}</button>
+      <button className="btn btn-ghost btn-sm" onClick={() => setOpen(false)}>Odustani</button></div>
     <ErrorBox error={a.error} /></div>;
 }
 

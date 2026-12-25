@@ -54,8 +54,8 @@ export function ThirdPartyNote({ a }: { a: any }) {
   </div>;
 }
 
-export function BodyWithImages({ parts, body, md, onRemove }: { parts?: Part[]; body: string; md: (text: string, key: number) => ReactNode;
-  onRemove?: (assetId: string) => void }) {
+export function BodyWithImages({ parts, body, md, onRemove, replace }: { parts?: Part[]; body: string; md: (text: string, key: number) => ReactNode;
+  onRemove?: (assetId: string) => void; replace?: (assetId: string) => ReactNode }) {
   const list: Part[] = parts?.length ? parts : [{ md: body }];
   return <>{list.map((p, i) => p.md !== undefined ? md(p.md, i) : <figure key={i} className="my-6">
     {p.asset.format === "web_embed"
@@ -67,6 +67,7 @@ export function BodyWithImages({ parts, body, md, onRemove }: { parts?: Part[]; 
     {(p.asset.caption || (p.asset.third_party && p.asset.credit)) &&
       <figcaption className="text-xs text-[var(--color-muted)] mt-1.5">{[p.asset.caption, p.asset.third_party ? p.asset.credit : ""].filter(Boolean).join(" · ")}</figcaption>}
     <div className="flex flex-wrap items-center gap-2"><ThirdPartyNote a={p.asset} />
-      {onRemove && <button className="btn btn-ghost btn-sm !py-0.5 mt-1.5" onClick={() => onRemove(p.asset.id)}>Ukloni sliku</button>}</div>
+      {onRemove && <button className="btn btn-ghost btn-sm !py-0.5 mt-1.5" onClick={() => onRemove(p.asset.id)}>Ukloni sliku</button>}
+      {replace && replace(p.asset.id)}</div>
   </figure>)}</>;
 }
