@@ -177,8 +177,9 @@ def reconcile(job: dict) -> PublishResult | None:
     return PublishResult(str(p["id"]), p.get("link"), {"reconciled": True})
 
 
-def import_archive(pages: int = 5) -> dict:
-    """Read-only import of existing cliche.rs posts (public REST) for duplicate detection and internal links."""
+def import_archive(pages: int = 50) -> dict:
+    """Read-only import of existing cliche.rs posts (public REST) for duplicate detection and internal links: all of them,
+    up to `pages` pages of 100."""
     i = integration("wp_archive")
     if i["mode"] != "live":
         return _simulate_archive()
@@ -191,11 +192,14 @@ def import_archive(pages: int = 5) -> dict:
                                                "_fields": "id,title,slug,link,date,categories,excerpt"})
             if r.status_code >= 400:
                 break
-            for p in r.json():
+            rows = r.json()
+            for p in rows:
                 n += db.exec("""insert into wp_archive(wp_post_id, title, slug, url, categories, excerpt, published_at)
                                 values (%s,%s,%s,%s,%s,%s,%s) on conflict (wp_post_id) do update set title = excluded.title""",
                              [p["id"], md_strip(p["title"]["rendered"]), p["slug"], p["link"],
                               [cats.get(cid, str(cid)) for cid in p["categories"]], md_strip(p["excerpt"]["rendered"])[:500], p["date"]])
+            if len(rows) < 100:
+                break
     return {"imported": n, "simulated": False}
 
 

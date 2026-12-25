@@ -116,6 +116,8 @@ def needs_work(article: dict, version: dict) -> bool:
     """Must Nina work on this article's visuals now? Used by the pipeline instead of comparing headlines."""
     from . import revision
     rev = revision.active(article)
+    if (article.get("meta") or {}).get("visuals_stale"):   # a horoscope that got another theme
+        return True
     spec = article.get("design_spec") or {}
     asked = bool(rev and rev["scope"] in ("full", "photos"))
     a = audit(article, version, asked=asked)
@@ -141,6 +143,8 @@ def no_longer_shown(article_id: str) -> str:
     f = audit(a, v)
     names = [x["asset"]["alt_text"] for x in f["flagged"] if x["drop"]]
     out = f"ovih proizvoda više nema u tekstu, a njihove fotografije su ostale: {', '.join(names)}." if names else ""
+    if (a["meta"] or {}).get("visuals_stale"):
+        out += "tema horoskopa je promenjena, a slike su ostale od prethodne teme."
     return out + (f" {f['cover_why'][:1].upper()}{f['cover_why'][1:]}." if f["cover_drop"] else "")
 
 
@@ -269,6 +273,7 @@ def _download(r: dict) -> tuple[bytes, int, int]:
 def use(article_id: str, cid: str, user: dict, *, place: str = "u_tekstu", identity_checked: bool = False) -> dict:
     """She takes a suggestion. A photo from a refused source can't be taken; one whose product Nina could not confirm
     needs her explicit look first. Nothing is enlarged. Free: no agent, no AI."""
+    from ..agents.handlers import retire_social_photo, save_social_photo
     from ..routers.content import _withdraw_posts_with_photo   # the same rule as for a photo replaced by hand
     from . import master_look
     if place not in ("naslovna", "u_tekstu"):
@@ -313,6 +318,7 @@ def use(article_id: str, cid: str, user: dict, *, place: str = "u_tekstu", ident
             if place == "naslovna":
                 old = c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
                                    and format = 'web_featured' returning storage_path, sort""", [article_id]).fetchall()
+                retire_social_photo(article_id, conn=c)   # the posts follow the cover she chose
             else:   # the photo that stands at the same place gives way, unless she put it there herself
                 old = [x for x in c.execute("""select * from visual_assets where article_id = %s and social_post_id is null and active
                                                and format in ('web_inline', 'web_embed') and placement = %s and placement <> ''""",
@@ -347,5 +353,7 @@ def use(article_id: str, cid: str, user: dict, *, place: str = "u_tekstu", ident
             if f := storage.resolve(p):
                 f.unlink()
         raise
+    if place == "naslovna" and r["stock"]:   # its licence covers the networks (the horoscope's cards read it from here)
+        save_social_photo(article_id, data, r["stock"])
     return {"asset_id": str(new["id"]), "place": place, "withdrawn_posts": withdrawn, "needs_permission": not r["stock"]}
 

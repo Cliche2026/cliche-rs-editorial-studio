@@ -443,7 +443,15 @@ def test_budget_is_strict_under_parallel_requests(monkeypatch):
     import time as _t
     from concurrent.futures import ThreadPoolExecutor
     calls = []
-    monkeypatch.setattr(images, "_get", lambda url, accept, limit, timeout=None, **k: (calls.append(limit), _t.sleep(0.01), (b"x" * min(limit, 400), "text/html", url))[2])
+
+    def fake(url, accept, limit, timeout=None, stats=None, **k):   # reports what it read, as the real one does
+        calls.append(limit)
+        _t.sleep(0.01)
+        n = min(limit, 400)
+        if stats is not None:
+            stats["bytes"] = stats.get("bytes", 0) + n
+        return b"x" * n, "text/html", url
+    monkeypatch.setattr(images, "_get", fake)
     b = ps.Budget(requests=10, max_bytes=1_000, seconds=30, per_request=5)
 
     def one(i):

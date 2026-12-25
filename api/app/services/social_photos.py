@@ -18,6 +18,9 @@ PLATFORMS = {"instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok
 STOCK_PAGE = ("pixabay.com", "pexels.com")
 
 
+STOCK_PAGE_OF = {"pixabay": "https://pixabay.com/", "pexels": "https://www.pexels.com/"}
+
+
 def platform_of(channel: str) -> str:
     return "instagram" if channel.startswith("instagram") else channel
 
@@ -49,7 +52,9 @@ def of_article(article_id: str) -> list[dict]:
     cover last (a collage is a poor vertical picture). Nothing is judged here."""
     from ..agents import handlers as h
     out, last = [], []
-    if own := h.social_photo(article_id):   # Cliché's own (or free-library) cover photo, kept in full size
+    own = h.social_photo(article_id)   # Cliché's own (or free-library) cover photo, kept in full size
+    lib = db.val("select meta->'social_photo'->>'from' from articles where id = %s", [article_id]) if own else ""
+    if own and lib not in STOCK_PAGE_OF:
         out.append(_item(own[0], own[1], kind="own", where="naslovna", label="Naslovna fotografija", credit="Cliché"))
     for r in db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
                        and format in ('web_featured', 'web_inline') and mime like 'image/%%' and origin <> 'placeholder'
@@ -72,6 +77,9 @@ def of_article(article_id: str) -> list[dict]:
             storage.read(path), path, kind=kind, where="naslovna" if cover else "u tekstu", label=r["alt_text"] or "",
             credit=(r["credit"] or "").removeprefix("Foto: "), page_url=r["source_page_url"] or "", image_url=r["source_url"] or "",
             stock=("pexels" if "pexels" in (r["source_page_url"] or "") else "pixabay") if stock else ""))
+    if own and lib in STOCK_PAGE_OF and not any(x["where"] == "naslovna" for x in out):   # normally the cover's own row names its author
+        out.insert(0, _item(own[0], own[1], kind="stock", where="naslovna", label="Naslovna fotografija", credit=lib.capitalize(),
+                            page_url=STOCK_PAGE_OF[lib], stock=lib))
     return _unique(out + last)
 
 
@@ -206,8 +214,10 @@ def _withdraw(sha: str, platforms: list[str]) -> int:
             c.execute("""update approvals set valid = false, invalidated_reason = 'photo_permission_revoked', invalidated_at = now()
                          where social_post_id = any(%s) and valid""", [ids])
             c.execute("update social_posts set state = 'rejected' where id = any(%s)", [ids])
-        if "instagram" in platforms:
+        if {"instagram", "tiktok"} & set(platforms):   # a Reel cover goes on both
             c.execute("update articles set meta = meta - 'reel_cover' where meta->'reel_cover'->'rights' ? %s", [sha])
+            c.execute("""update social_refreshes set source = source #- '{extras,reel_cover}'
+                         where source->'extras'->'reel_cover'->'rights' ? %s""", [sha])
     return len(ids)
 
 
@@ -216,8 +226,10 @@ def blocked_now(post: dict, when: datetime | None = None, conn=None) -> list[str
     approval, at scheduling and once more right before sending."""
     day = when.astimezone(ZoneInfo("Europe/Belgrade")).date() if when else _today()
     platform, out = platform_of(str(post["channel"])), []
-    for r in db.all("select credit, render_report->'input'->'rights' rights from visual_assets where id = any(%s::uuid[])",
-                    [post["asset_ids"] or []], conn):
+    for r in db.all("""select credit, origin::text origin, third_party, source_page_url, render_report->'input'->'rights' rights
+                       from visual_assets where id = any(%s::uuid[])""", [post["asset_ids"] or []], conn):
+        if r["third_party"] and r["rights"] is None and not _is_stock(r):   # made before permissions were recorded per photo
+            out.append(f"{r['credit']}: dozvola za ovu fotografiju nije zabeležena; u „Fotografije za mreže“ upiši dozvolu i napravi slike ponovo")
         for sha in r["rights"] or []:
             p = permission(sha, platform, max(day, _today()), conn)
             if not p or not p["edit_allowed"]:

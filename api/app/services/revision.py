@@ -50,6 +50,10 @@ def request(article_id: str, user: dict, comment: str = "", scope: str = "full")
             raise ApprovalError("Revizija ovog teksta je već u toku. Sačekaj da se vrati na odobravanje.")
         if a["state"] not in OPEN and not (a["state"] in WORKING and scope in ("full", "text")):
             raise ApprovalError("Revizija nije pokrenuta: tekst je u izradi. Sačekaj da stigne na odobravanje.")
+        # between two steps she may decide at any stage, but a step that is running would overtake her request with its own
+        # result (independent review of PR 47, point 7); the lock also keeps the next step waiting until this is recorded
+        if a["state"] in WORKING and not c.execute("select pg_try_advisory_xact_lock(777001) ok").fetchone()["ok"]:
+            raise ApprovalError("Revizija nije pokrenuta: Studio upravo radi na paketu. Pokušaj ponovo za nekoliko minuta.")
         if a["state"] == "revision":   # Dušan's own round has not started yet: hers takes its place
             if c.execute("select 1 from tasks where article_id = %s and kind = 'revision' and status = 'in_progress' limit 1",
                          [article_id]).fetchone():

@@ -216,14 +216,21 @@ def _run(r: dict, execution_id: str | None = None) -> dict:
                            "danas": datetime.now(ZoneInfo("Europe/Belgrade")).date().isoformat(),
                            "ranije_objave": [{**x, "caption": x["caption"][:400]} for x in earlier]}
     user_id = str(r["requested_by"]) if r["requested_by"] else None
-    res = h._social_run(task, task["article"], trigger="manual", user_id=user_id, execution_id=execution_id)
-    o, alt = res.output, src.get("alternative")
+    # a repeated attempt uses the texts already paid for, whatever she changed in the meantime
+    run_id = src.get("social_run")
+    o = db.val("select output from agent_runs where id = %s and status = 'succeeded'", [run_id]) if run_id else None
+    if not o:
+        res = h._social_run(task, task["article"], trigger="manual", user_id=user_id, execution_id=execution_id)
+        o, run_id = res.output, res.run_id
+        src = {**src, "social_run": str(run_id)}
+        db.exec("update social_refreshes set source = %s where id = %s", [Jsonb(src), r["id"]])
+    alt = src.get("alternative")
     if alt is None and look["kind"] == "article" and h._networks_without_photo(look):
         alt = h._social_alternative(look, task["article"], trigger="manual", user_id=user_id, execution_id=execution_id)
         src = {**src, "alternative": alt}   # kept, so a repeated attempt never pays for the look again
         db.exec("update social_refreshes set source = %s where id = %s", [Jsonb(src), r["id"]])
     left = db.all(f"""select distinct s.channel::text channel from social_posts s where {col} and s.state in ('approved', 'scheduled')""", [val])
-    notes = _make(look, o, res.run_id, r["url"], alt, old_sql=col, old_val=val)
+    notes = _make(look, o, run_id, r["url"], alt, old_sql=col, old_val=val)
     if left:
         notes.append("Ranije odobrene i zakazane objave nisu menjane; proveri da se termini ne poklope.")
     src["extras"] = _extras(look, o, alt, (src.get("extras") or {}))
@@ -231,10 +238,10 @@ def _run(r: dict, execution_id: str | None = None) -> dict:
     topic = f"{TOPICALITY[t['status']]}. {t.get('reason') or ''}".strip() if t.get("status") in TOPICALITY else ""
     old = t.get("status") in ("proveriti", "zastarelo")
     db.exec("""update social_refreshes set status = 'gotovo', finished_at = now(), error = '', note = %s, topicality = %s, run_id = %s, source = %s
-               where id = %s""", [" ".join(notes), topic, res.run_id, Jsonb(src), r["id"]])
+               where id = %s""", [" ".join(notes), topic, run_id, Jsonb(src), r["id"]])
     db.notify("Nove objave čekaju tvoje odobrenje", f"„{look['headline']}“" + (f": {topic}" if old else ": osvežene objave za mreže su spremne."),
               "warning" if old else "info", "/social")
-    return {"refresh_id": str(r["id"]), "run_id": res.run_id}
+    return {"refresh_id": str(r["id"]), "run_id": run_id}
 
 
 def _make(look: dict, o: dict, run_id: str | None, url: str, alt: list[dict] | None, *, old_sql: str, old_val, skip: set[str] | None = None,
