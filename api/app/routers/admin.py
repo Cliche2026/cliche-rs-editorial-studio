@@ -429,10 +429,15 @@ def check_integration(key: str, user: dict = Depends(require("integrations_view"
             return {"ok": ok, "me": r.json()}
         if key == "tiktok":
             from ..adapters import tiktok
-            info = tiktok.creator_info()
+            mode = integration("tiktok")["config"].get("post_mode", "MEDIA_UPLOAD")
+            if mode == "DIRECT_POST":
+                info = tiktok.creator_info()
+                result = {"account": info.get("creator_username"), "privacy_options": info.get("privacy_level_options")}
+            else:
+                info = tiktok.basic_profile()
+                result = {"account": info.get("display_name")}
             set_status(key, "connected")
-            return {"ok": True, "account": info.get("creator_username"), "privacy_options": info.get("privacy_level_options"),
-                    "post_mode": integration("tiktok")["config"].get("post_mode", "MEDIA_UPLOAD")}
+            return {"ok": True, **result, "post_mode": mode}
         if key == "pixabay":
             r = httpx.get("https://pixabay.com/api/", params={"key": secret("PIXABAY_API_KEY") or "", "q": "fashion", "per_page": 3},
                           timeout=20)
