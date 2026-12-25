@@ -10,6 +10,9 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     STUDIO_WEB_DIST=/app/web/dist STUDIO_STORAGE_DIR=/data/storage STUDIO_ENV=production
 WORKDIR /app
+# ffmpeg + ffprobe (owner 2026-12-25): readability check of Reels/TikTok videos, frame by frame (services/video_check.py)
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/* \
+    && ffmpeg -version >/dev/null && ffprobe -version >/dev/null
 COPY api/requirements.txt api/requirements.txt
 RUN pip install --no-cache-dir -r api/requirements.txt
 COPY api/ api/

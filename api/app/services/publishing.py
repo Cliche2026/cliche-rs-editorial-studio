@@ -60,7 +60,8 @@ def _list(found: list[dict]) -> str:
 
 
 def approve_article(article_id: str, user: dict, comment: str = "", scheduled_for: datetime | None = None,
-                    confirm_link_review: bool = False, confirm_photo_ids: list[str] | None = None) -> dict:
+                    confirm_link_review: bool = False, confirm_photo_ids: list[str] | None = None,
+                    confirm_video_ids: list[str] | None = None) -> dict:
     """Owner 2026-12-19, round 3: a dangerous link (secret, credentials, private address) is never approved, whatever
     is ticked: it must be removed or replaced through "Izmeni tekst" (a new version; the original stays in the
     immutable history). A link that only may hold a secret needs her explicit confirmation after a look."""
@@ -93,6 +94,13 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
             raise ApprovalError("Tekst ima tuđe fotografije čija dozvola nije potvrđena: "
                                 + "; ".join(x["label"] for x in missing[:5]) + ". Proveri stvarne dozvole za te fotografije "
                                 "i potvrdi ih, ili ih zameni.")
+        # owner 2026-12-25: a video whose readability check could not run or found a frame where the title, category or
+        # logo does not read is approved only after she has watched it (by id: a new video is a new confirmation)
+        vids = videos_needing_review(article_id, c)
+        unseen = [x for x in vids if x["id"] not in set(confirm_video_ids or [])]
+        if unseen:
+            raise ApprovalError("Video za mreže traži obaveznu ručnu kontrolu: " + "; ".join(x["label"] for x in unseen[:3])
+                                + " Pogledaj ceo video i potvrdi, ili ga napravi ponovo.")
         # control of PR 41, point 1: no text goes to the portal without a real cover photo (never a title card)
         if not c.execute("""select 1 from visual_assets where article_id = %s and active and social_post_id is null
                             and format = 'web_featured' and is_primary""", [article_id]).fetchone():
@@ -106,10 +114,28 @@ def approve_article(article_id: str, user: dict, comment: str = "", scheduled_fo
         db.audit("user", str(user["id"]), "article.approved", "article", article_id,
                  {"version_id": str(a["current_version_id"]), "hash": h,
                   **({"confirmed_link_review": review} if review else {}),
-                  **({"confirmed_photo_rights": [x["id"] for x in need]} if need else {})}, c)
+                  **({"confirmed_photo_rights": [x["id"] for x in need]} if need else {}),
+                  **({"confirmed_video_review": [x["id"] for x in vids]} if vids else {})}, c)
     out = {"approval_id": str(ap["id"]), "content_hash": h}
     if scheduled_for:
         out["job"] = schedule_article(article_id, user, scheduled_for)
+    return out
+
+
+def videos_needing_review(article_id: str, conn=None) -> list[dict]:
+    """The article's active Reels/TikTok videos marked for the owner's mandatory manual review (owner 2026-12-25)."""
+    rows = db.all("""select id, format, render_report from visual_assets
+                     where article_id = %s and active and mime = 'video/mp4'
+                       and coalesce(render_report->>'manual_review', 'false') = 'true'
+                     order by created_at""", [article_id], conn)
+    names = {"reels_video": "Reels", "tiktok_video": "TikTok"}
+    from . import video_check
+    out = []
+    for r in rows:
+        look = (r["render_report"] or {}).get("readability") or {}
+        why = video_check.summary(look.get("clip") or {}, look.get("export") or {}) if look else None
+        out.append({"id": str(r["id"]), "label": f"{names.get(r['format'], r['format'])} video. "
+                    + (why or "Obavezna ručna kontrola videa.")})
     return out
 
 

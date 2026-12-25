@@ -242,6 +242,7 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
             "current_hash": current_hash, "topic": topic, "origin": article_origin(a),
             "unsafe_links": publishing.unsafe_links_of(v) if a["kind"] == "article" else [],
             "photo_rights": publishing.photos_needing_rights(aid),
+            "video_review": publishing.videos_needing_review(aid),
             "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None,
             "videos": {k: media_url(x["path"]) for k in ("reels_video", "tiktok_video")
                        if isinstance(x := (a.get("meta") or {}).get(k), dict) and x.get("path")}}
@@ -305,13 +306,14 @@ class ApproveBody(BaseModel):
     publish_now: bool = False
     confirm_link_review: bool = False    # owner 2026-12-19: her look at links that MAY hold a secret (dangerous ones: never)
     confirm_photo_ids: list[str] = []    # owner 2026-12-21: the others' photos whose real permission she checked (by id)
+    confirm_video_ids: list[str] = []    # owner 2026-12-25: videos marked for manual review that she watched (by id)
 
 
 @router.post("/articles/{aid}/approve")
 def approve(aid: str, body: ApproveBody, user: dict = Depends(require("approve"))):
     when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
     return _guard(publishing.approve_article, aid, user, body.comment, when, body.confirm_link_review,
-                  body.confirm_photo_ids)
+                  body.confirm_photo_ids, body.confirm_video_ids)
 
 
 class ScheduleBody(BaseModel):
@@ -420,11 +422,8 @@ def clean_video(aid: str, target: str = Form("reels_video"), rights_confirmed: b
     m = canva_masters.master_for(target)
     if not canva_masters.text_in_safe_zone(m):
         raise HTTPException(409, "Tekst u masteru je u zoni koju pokrivaju kontrole aplikacije; popravi master.")
-    from ..services import master_look
-    look = master_look.video_readability(data, target)
-    if look.get("checked") and look["low"]:
-        raise HTTPException(422, f"Beli tekst ne bi bio čitljiv u {look['low']} od {look['frames']} proverenih kadrova "
-                                 "(svetao ili šaren deo kadra gde stoji naslov). Izaberi snimak sa mirnijim srednjim delom.")
+    from ..services import video_check
+    clip_check = video_check.check_clip(data, m)   # bounded in time; no AI, no credits
     version = a["current_version_id"]
     v = db.one("select headline from article_versions where id = %s", [version])
     spec = a["design_spec"] or {}
@@ -442,6 +441,9 @@ def clean_video(aid: str, target: str = Form("reels_video"), rights_confirmed: b
                                                    required_texts=m["texts"])
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f"Canva nije napravila video: {str(e)[:200]}")
+        export_check = video_check.check_export(files[0], m, clip_check.get("duration_s"))
+        note = video_check.summary(clip_check, export_check)
+        look = {"clip": clip_check, "export": export_check, "manual_review": note is not None}
         tpl = db.one("select * from design_templates where key = %s", [target])
         path, hsh = storage.save(f"assets/{aid}/{target}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.mp4", files[0])
         with db.tx() as c:
@@ -458,9 +460,7 @@ def clean_video(aid: str, target: str = Form("reels_video"), rights_confirmed: b
                             [aid, tpl["id"] if tpl else None, target, path, content["title"], hsh,
                              Jsonb({"master": m["design_id"], "canva_design": new_id, "texts": sorted(texts),
                                     "rights_confirmed_by": str(user["id"]), "readability": look,
-                                    "for_version": str(version)})]).fetchone()
-            note = None if look.get("checked") else ("Čitljivost teksta tokom videa nije automatski proverena ("
-                                                       + look.get("why", "") + "); pogledaj ceo video pre odobravanja.")
+                                    "manual_review": look["manual_review"], "for_version": str(version)})]).fetchone()
             c.execute("update articles set meta = meta || %s where id = %s",
                       [Jsonb({target: {"path": path, "asset_id": str(row["id"]), "readability_note": note}}), aid])
             db.audit("user", str(user["id"]), "video.made_from_master", "article", aid,

@@ -35,7 +35,11 @@ VERTICAL = {"design_id": "DAHerYVsXJs", "name": "CLICHÉ MASTER — Reels i TikT
             "text_zone": (0.49, 0.66),
             # the master's title box (left 120, width 840 px) reaches 0.889 of the width, under TikTok's buttons: the
             # title is broken into lines short enough (at most 0.76 of the width, centred) to stay inside 0.12–0.88
-            "text_x": (0.111, 0.889), "title_px": 80, "wrap_title": True}
+            "text_x": (0.111, 0.889), "title_px": 80, "wrap_title": True,
+            # where each element of the master sits (y0, y1, x0, x1 as parts of the frame) and its colour, for the
+            # readability check of videos; the logo zone is generous, so a small shift in the master is still covered
+            "elements": {"title": ((0.49, 0.62, 0.12, 0.88), "#FFFFFF"), "category": ((0.60, 0.67, 0.20, 0.80), "#FFFFFF"),
+                         "logo": ((0.07, 0.15, 0.36, 0.64), "#C7B299")}}
 CAROUSEL = {"design_id": "DAHerL0t0N0", "name": "CLICHÉ MASTER — Instagram Carousel", "size": (1080, 1350),
             # page 1: photo + title + category; page 2: burgundy with heading and text; page 3: second photo + text
             "images": ("IMAGE", "IMAGE2"), "texts": ("TITLE", "KICKER", "BODY_TITLE", "BODY", "TITLE2"),

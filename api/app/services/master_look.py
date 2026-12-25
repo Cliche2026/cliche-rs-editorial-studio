@@ -182,38 +182,3 @@ def render_local(key: str, texts: dict, photos: dict[str, bytes | None]) -> list
                 _photo_page(_page_photo(photos.get("IMAGE2"), key), key, texts.get("TITLE2", ""), "više na cliche.rs")]
     return [_photo_page(_page_photo(photos.get("IMAGE"), key), key, texts.get("TITLE", ""), texts.get("KICKER", ""))]
 
-
-def video_readability(data: bytes, key: str, frames: int = 8) -> dict:
-    """White text over the owner's clip, checked on `frames` frames spread over the whole video (ffmpeg, when the
-    server has it). The text zone of the master is measured as for photos; Canva adds no gradient to a video, so a frame
-    where white text does not read is reported."""
-    import shutil
-    import subprocess
-    import tempfile
-    from pathlib import Path
-    if not shutil.which("ffmpeg"):
-        return {"checked": False, "why": "na serveru nema alata za čitanje kadrova videa (ffmpeg)"}
-    m = MASTERS[key]
-    with tempfile.TemporaryDirectory() as d:
-        src = Path(d) / "clip.mp4"
-        src.write_bytes(data)
-        try:
-            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(src)],
-                                       capture_output=True, text=True, timeout=30).stdout.strip() or 0)
-        except (ValueError, subprocess.SubprocessError):
-            dur = 0
-        if dur <= 0:
-            return {"checked": False, "why": "trajanje snimka nije pročitano"}
-        out = []
-        for i in range(frames):
-            t = dur * (i + 0.5) / frames
-            f = Path(d) / f"f{i}.jpg"
-            subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
-                            "-vf", "scale=270:480:force_original_aspect_ratio=increase,crop=270:480", "-y", str(f)],
-                           capture_output=True, timeout=30)
-            if f.exists():
-                out.append(readability(_open(f.read_bytes()), m["text_zone"], m.get("text_x", (0.1, 0.9))))
-    if not out:
-        return {"checked": False, "why": "kadrovi nisu pročitani"}
-    low = [r for r in out if r["contrast"] < MIN_CONTRAST]
-    return {"checked": True, "frames": len(out), "low": len(low), "worst_contrast": min(r["contrast"] for r in out)}

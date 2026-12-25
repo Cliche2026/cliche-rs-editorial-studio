@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from app import db
 from app.agents import handlers as h
 from app.main import app
-from app.services import canva_masters, master_look, publishing, storage
+from app.services import canva_masters, master_look, publishing, storage, video_check
 
 c = TestClient(app)
 
@@ -495,14 +495,13 @@ def test_video_needs_rights_and_readable_text_and_is_not_saved_over_a_new_versio
     r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video"},
                files={"file": ("c.mp4", mp4, "video/mp4")})
     assert r.status_code == 400 and "pravo" in r.json()["detail"] and not calls
-    if shutil.which("ffmpeg"):
-        r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
-                   files={"file": ("c.mp4", _clip("white"), "video/mp4")})
-        assert r.status_code == 422 and "čitljiv" in r.json()["detail"] and not calls
-        r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
-                   files={"file": ("c.mp4", _clip("0x202020"), "video/mp4")})
-        assert r.status_code == 200 and r.json()["readability"]["checked"] and r.json()["readability"]["low"] == 0
-        assert calls[-1]["required_texts"] == ("TITLE", "KICKER")
+    assert video_check.available(), "ffmpeg/ffprobe moraju postojati (produkcijska slika ih instalira)"
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
+               files={"file": ("c.mp4", _clip("0x202020"), "video/mp4")})
+    assert r.status_code == 200 and calls[-1]["required_texts"] == ("TITLE", "KICKER")
+    look = r.json()["readability"]
+    assert look["clip"]["checked"] and not look["clip"]["low"]           # the dark clip itself is fine
+    assert look["export"]["checked"] is False and look["manual_review"]   # Canva's answer is no real video: manual review
     # a new version of the text while Canva works: nothing is saved, the claim is released
     def change_meanwhile(did, texts, media, title, **k):
         v2 = db.one("""insert into article_versions(article_id, version_no, author_kind, headline, body_md, slug, seo_title,
@@ -647,3 +646,112 @@ def test_many_parallel_reservations_do_not_starve_the_connection_pool(canva):
     assert not errors and got.count(True) == 3 and len(got) == 40
     assert time.monotonic() - t0 < 25          # no request waited out the pool's 30 s timeout
     db.exec("delete from notifications where title = 'Dnevni limit za Canvu je dostignut'")
+
+
+
+# ------------------------------------------------------------------ owner 2026-12-25: video readability with ffmpeg
+def _video(base: str, *, text: bool = True, flash_at: float | None = None, seconds: float = 4.0) -> bytes:
+    """A small 9:16 test video: a background colour, optionally the master's white title and category and the
+    champagne logo drawn where the master has them, optionally a white flash (a lighting change) from `flash_at`."""
+    import os
+    import subprocess
+    import tempfile
+    W, H = 270, 480
+    els = canva_masters.MASTERS["reels_video"]["elements"]
+    vf = []
+    if flash_at is not None:
+        vf.append(f"drawbox=x=0:y=0:w={W}:h={H}:color=white@1:t=fill:enable='gte(t,{flash_at})'")
+    if text:
+        for _el, ((y0, y1, x0, x1), color) in els.items():
+            bw, bh = int(W * (x1 - x0) * 0.6), max(4, int(H * (y1 - y0) * 0.35))
+            vf.append(f"drawbox=x={int(W * (x0 + x1) / 2 - bw / 2)}:y={int(H * (y0 + y1) / 2 - bh / 2)}:w={bw}:h={bh}"
+                      f":color=0x{color.lstrip('#')}@1:t=fill")
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "v.mp4")
+        cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c={base}:s={W}x{H}:d={seconds}:r=24"]
+        if vf:
+            cmd += ["-vf", ",".join(vf)]
+        subprocess.run(cmd + ["-pix_fmt", "yuv420p", "-y", f], check=True, timeout=60)
+        return open(f, "rb").read()
+
+
+def test_ffmpeg_is_on_the_server_image():
+    assert video_check.available(), "ffmpeg i ffprobe nisu instalirani"
+    docker = open(__file__.rsplit("/api/", 1)[0] + "/Dockerfile").read()
+    assert "apt-get install" in docker and "ffmpeg" in docker and "ffprobe -version" in docker
+
+
+def test_clip_check_follows_title_category_and_logo_through_lighting_changes():
+    m = canva_masters.MASTERS["reels_video"]
+    dark = video_check.check_clip(_video("0x151515", text=False), m)
+    assert dark["checked"] and not dark["low"] and not dark["manual_review"]
+    assert set(dark["worst_contrast"]) == {"title", "category", "logo"}
+    flash = video_check.check_clip(_video("0x151515", text=False, flash_at=2.5), m)   # the light changes half-way
+    assert flash["checked"] and flash["manual_review"]
+    assert set(flash["low"]) == {"title", "category", "logo"} and 0 < flash["low"]["title"] < flash["frames"]
+    assert flash["seconds"] < video_check.BUDGET_S
+
+
+def test_export_check_sees_whether_the_text_really_stands_out_in_canvas_mp4():
+    m = canva_masters.MASTERS["reels_video"]
+    good = video_check.check_export(_video("0x151515"), m, clip_duration=4.0)
+    assert good["checked"] and not good["manual_review"], good
+    gone = video_check.check_export(_video("0x151515", flash_at=2.0), m, clip_duration=4.0)   # washed out by light
+    assert gone["manual_review"] and "title" in gone["low"]
+    short = video_check.check_export(_video("0x151515", seconds=2.0), m, clip_duration=4.0)  # Canva cut the clip
+    assert short["manual_review"] and short["duration_mismatch"] == 4.0
+    assert "Obavezna ručna kontrola" in video_check.summary(good, gone)
+    assert video_check.summary(good, good) is None
+
+
+def test_processing_is_bounded_and_a_check_that_cannot_run_means_manual_review(monkeypatch):
+    m = canva_masters.MASTERS["reels_video"]
+    monkeypatch.setattr(video_check, "BUDGET_S", 0.5)
+    slow = video_check.check_clip(_video("0x151515", seconds=4.0), m)
+    assert slow["checked"] is False and slow["manual_review"] and "prekinuta" in slow["why"]
+    monkeypatch.setattr(video_check, "BUDGET_S", 45)
+    broken = video_check.check_export(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64, m)
+    assert broken["checked"] is False and broken["manual_review"]
+    monkeypatch.setattr(video_check.shutil, "which", lambda name: None)
+    none = video_check.check_clip(b"x", m)
+    assert none == {"checked": False, "kind": "snimak", "why": "na serveru nema ffmpeg/ffprobe", "manual_review": True}
+    # one thread, lower priority, small frames
+    seen, clip = [], _video("0x151515", seconds=2.0)
+    monkeypatch.setattr(video_check.shutil, "which", lambda name: "/usr/bin/" + name)
+    real = video_check.subprocess.run
+    monkeypatch.setattr(video_check.subprocess, "run", lambda cmd, **k: seen.append(cmd) or real(cmd, **k))
+    video_check.check_clip(clip, m)
+    ff = [c for c in seen if "ffmpeg" in c]
+    assert ff and all(c[:3] == ["nice", "-n", "10"] and "-threads" in c and "1" in c for c in ff)
+    assert all(any("scale=270:480" in x for x in c) for c in ff)
+
+
+def test_video_marked_for_manual_review_needs_her_confirmation_to_approve(canva, monkeypatch):
+    hdr, aid = _owner(), _article("awaiting_approval")
+    real = h.is_live
+    monkeypatch.setattr("app.adapters.base.is_live", lambda k: True if k == "canva" else real(k))
+    give = _video("0x151515", flash_at=2.0)          # Canva's export loses the text in the light
+    monkeypatch.setattr(h.canva_ad, "fill_master", lambda *a, **k: ([give], "DVIDEO00009"))
+    r = c.post(f"/api/articles/{aid}/clean-video", headers=hdr, data={"target": "reels_video", "rights_confirmed": "true"},
+               files={"file": ("c.mp4", _video("0x151515", text=False), "video/mp4")})
+    assert r.status_code == 200 and r.json()["readability"]["manual_review"]
+    vid = r.json()["asset_id"]
+    art = c.get(f"/api/articles/{aid}", headers=hdr).json()
+    assert [x["id"] for x in art["video_review"]] == [vid] and "naslov" in art["video_review"][0]["label"]
+    assert "Obavezna ručna kontrola" in art["article"]["meta"]["reels_video"]["readability_note"]
+    owner = db.one("select * from app_users where email = 'owner-masters@test.rs'")
+    h.save_social_photo(aid, _img(1920, 1080, fmt="PNG"), "test")
+    from app.services import publishing as pub
+    with pytest.raises(pub.ApprovalError, match="ručnu kontrolu"):
+        pub.approve_article(aid, owner, confirm_video_ids=[])
+    try:
+        pub.approve_article(aid, owner, confirm_video_ids=[vid])
+    except pub.ApprovalError as e:            # only other checks (e.g. the cover) may still stop it, never the video
+        assert "ručnu kontrolu" not in str(e)
+    # a good export needs no confirmation
+    monkeypatch.setattr(h.canva_ad, "fill_master", lambda *a, **k: ([_video("0x151515")], "DVIDEO00010"))
+    bid = _article("awaiting_approval")
+    r = c.post(f"/api/articles/{bid}/clean-video", headers=hdr, data={"target": "tiktok_video", "rights_confirmed": "true"},
+               files={"file": ("c.mp4", _video("0x151515", text=False), "video/mp4")})
+    assert r.status_code == 200 and not r.json()["readability"]["manual_review"], r.json()
+    assert c.get(f"/api/articles/{bid}", headers=hdr).json()["video_review"] == []

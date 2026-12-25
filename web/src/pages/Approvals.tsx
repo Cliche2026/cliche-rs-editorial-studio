@@ -45,6 +45,7 @@ export function ApprovalDetail() {
   // a new version or a changed photo shows an unticked box again
   const [okUnsafeFor, setOkUnsafeFor] = useState("");
   const [okPhotosFor, setOkPhotosFor] = useState("");
+  const [okVideosFor, setOkVideosFor] = useState("");
   if (isLoading || !data) return <Loading />;
   const { article: art, version: v } = data;
   const refresh = () => { qc.invalidateQueries(); };
@@ -60,7 +61,11 @@ export function ApprovalDetail() {
   const photosKey = photoRights.map((x: any) => x.id).join(",");
   const okUnsafe = !!v?.id && okUnsafeFor === v.id;
   const okPhotos = photosKey !== "" && okPhotosFor === photosKey;
-  const confirmBody = { confirm_link_review: okUnsafe, confirm_photo_ids: okPhotos ? photoRights.map((x: any) => x.id) : [] };
+  const videoReview: any[] = data.video_review || [];
+  const videosKey = videoReview.map((x: any) => x.id).join(",");
+  const okVideos = videosKey !== "" && okVideosFor === videosKey;
+  const confirmBody = { confirm_link_review: okUnsafe, confirm_photo_ids: okPhotos ? photoRights.map((x: any) => x.id) : [],
+                        confirm_video_ids: okVideos ? videoReview.map((x: any) => x.id) : [] };
   const extra = v?.extra || {};
   return (
     <Page kicker={`${art.section || art.category || ""} · v${v?.version_no}`} title={(v?.headline || art.title)}
@@ -151,6 +156,11 @@ export function ApprovalDetail() {
               <ul className="list-disc ml-4 mt-1">{toReview.map((x: any, i: number) => <li key={i}>„{x.text}“ · {x.url} · {x.reasons.join(", ")}</li>)}</ul>
               <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okUnsafe} onChange={e => setOkUnsafeFor(e.target.checked ? v.id : "")} />
                 <span>Pogledala sam ove linkove: nema tajnih podataka.</span></label></div>}
+            {videoReview.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
+              <b>Video traži obaveznu ručnu kontrolu</b>
+              <ul className="list-disc ml-4 mt-1">{videoReview.map((x: any) => <li key={x.id}>{x.label}</li>)}</ul>
+              <label className="flex gap-2 items-start mt-2"><input type="checkbox" checked={okVideos} onChange={e => setOkVideosFor(e.target.checked ? videosKey : "")} />
+                <span>Pogledala sam ceo video: naslov, kategorija i logo se vide od početka do kraja.</span></label></div>}
             {photoRights.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E9D9B5] bg-[#FBF4E4] text-[#7A5A16] px-3 py-2">
               <b>Tuđe fotografije: dozvola nije potvrđena.</b> Biblioteka brendova beleži izvore, a ne dozvolu za konkretnu fotografiju. Izvori su uz svaku fotografiju u pregledu.
               <ul className="list-disc ml-4 mt-1">{photoRights.map((x: any) => <li key={x.id}>{x.label}</li>)}</ul>
