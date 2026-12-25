@@ -87,8 +87,12 @@ def estimate(article_id: str | None = None, wp_post_id: int | None = None) -> di
     parts = [{"label": "Teodora: tekstovi objava", **_run_estimate("social_media", 1)}]
     # Nina looks at free photos only when the text has none that may go on some network
     items = social_photos.of_article(s["article_id"]) if s["article_id"] else []
-    kind = db.val("select kind from articles where id = %s", [s["article_id"]]) if s["article_id"] else "article"
-    if kind == "article" and any(not social_photos.split(items, p)[0] for p in social_photos.PLATFORMS):
+    look_for = True   # never for a horoscope or a text about real products (no stand-in for a product)
+    if s["article_id"]:
+        from ..agents.handlers import _is_product_text
+        a = db.one("select a.kind, v.extra from articles a join article_versions v on v.id = a.current_version_id where a.id = %s", [s["article_id"]])
+        look_for = a["kind"] == "article" and not _is_product_text(a)
+    if look_for and any(not social_photos.split(items, p)[0] for p in social_photos.PLATFORMS):
         look = _run_estimate("designer", 1)
         parts.append({"label": "Nina: izbor dozvoljene fotografije", **look})
     col, val = _where(s)

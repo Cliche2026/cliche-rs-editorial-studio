@@ -396,6 +396,13 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
         {can(u, "edit_content") && ["awaiting_approval", "draft", "approved", "scheduled"].includes(s.state) && assets[i]?.id && !edit &&
           <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy} title="Samo ova slika, bez ponavljanja celog paketa"
             onClick={() => act(`/api/visual-assets/${assets[i].id}/regenerate`)}>Napravi ovu sliku ponovo</button>}
+        {can(u, "edit_content") && ["draft", "awaiting_approval"].includes(s.state) &&
+          ["instagram_feed", "instagram_carousel", "instagram_story"].includes(s.channel) && s.article_id && !edit &&
+          <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy}
+            title="Koristi fotografije iz teksta koje smeju na Instagram i u Canvu, bez izmene teksta, copyja ili objavljivanja"
+            onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, {}); setI(0); onChange(); })}>
+            Osveži po novom Canva šablonu
+          </button>}
         {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}
         {s.channel === "tiktok" && <div className="text-xs text-[var(--color-muted)] mt-2">TikTok foto objava: slike se listaju, zvuk se bira u TikToku. Link do teksta ide u profil (TikTok ne pravi link u opisu).</div>}
       </div>

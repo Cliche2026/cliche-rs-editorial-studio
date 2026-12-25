@@ -785,3 +785,70 @@ def test_export_check_reads_short_categories_in_real_letters_and_still_catches_u
         assert r["checked"] and r["worst_contrast"]["category"] >= video_check.MIN_CONTRAST, (word, r["worst_contrast"])
     pale = video_check.check_export(_lettered_video("AUTO", base=(235, 235, 235)), m)   # white letters on a light frame
     assert "category" in pale["low"]
+
+
+def test_refresh_legacy_social_uses_published_article_photos_only(canva):
+    hdr, aid = _owner(), _article("published", title="Sto za dvoje")
+    photos = []
+    for i, fmt in enumerate(("web_featured", "web_inline")):
+        path, digest = storage.save(f"assets/{aid}/approved-{i}.jpg", _img(1200, 1500, (i*100, 80, 120)))
+        photos.append(db.one("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                              license, credit, content_hash, third_party, is_primary)
+                              values (%s,%s,1200,1500,%s,'image/jpeg','licensed','Potvrđeno','Fotograf',%s,true,%s) returning id""",
+                              [aid, fmt, path, digest, i == 0])["id"])
+    def legacy(channel):
+        sp = db.one("""insert into social_posts(article_id, channel, caption, hashtags, slides, state)
+                        values (%s,%s,'Naš copy',array['ClicheRS'],%s,'awaiting_approval') returning id""",
+                    [aid, channel, Jsonb([{"title": "Prvi", "text": "Drugi"}])])
+        path, digest = storage.save(f"assets/{aid}/{channel}-old.png", _img(1080, 1350, fmt="PNG"))
+        old = db.one("""insert into visual_assets(article_id, social_post_id, format, storage_path, origin, content_hash)
+                        values (%s,%s,'ig_post',%s,'template_render',%s) returning id""",
+                     [aid, sp["id"], path, digest])["id"]
+        db.exec("update social_posts set asset_ids = %s::uuid[] where id = %s", [[old], sp["id"]])
+        return sp["id"], old
+    feed, old_feed = legacy("instagram_feed")
+    car, old_car = legacy("instagram_carousel")
+    story, old_story = legacy("instagram_story")
+    v = db.val("select current_version_id from articles where id = %s", [aid])
+    runs = db.val("select count(*) from agent_runs")
+    before = db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car])
+    # owner 2026-12-25: a photo's place on the site is not a permission for the networks or for Canva
+    refused = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr)
+    assert refused.status_code == 400 and "dozvola za Instagram" in refused.json()["detail"] and not canva
+    from app.services import social_photos
+    items = social_photos.of_article(aid)
+    for x in items:
+        social_photos.allow(items, x["sha"], ["instagram"], {"id": db.val("select id from app_users where role = 'owner' limit 1")},
+                            evidence="Ugovor sa fotografom", edit_allowed=True, canva_allowed=True)
+    res = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr)
+    assert res.status_code == 200, res.text
+    assert len(canva) == 1 and canva[0]["design"] == "DAHerL0t0N0"
+    assert len(res.json()["asset_ids"]) == 3
+    assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car]) == before
+    assert db.val("select state from social_posts where id = %s", [car]) == "awaiting_approval"
+    assert db.val("select current_version_id from articles where id = %s", [aid]) == v
+    assert db.val("select state from articles where id = %s", [aid]) == "published"
+    assert db.val("select count(*) from agent_runs") == runs
+    assert not db.val("select active from visual_assets where id = %s", [old_car])
+    assert all(db.val("select active from visual_assets where id = %s", [i]) for i in [old_feed, old_story, *photos])
+    for post_id, master in [(feed, "DAHerL2_MB0"), (story, "DAHerPmFms8")]:
+        assert c.post(f"/api/social/{post_id}/refresh-visuals", headers=hdr).status_code == 200
+        assert canva[-1]["design"] == master
+
+
+def test_refresh_keeps_legacy_assets_when_canva_cannot_render(canva, monkeypatch):
+    hdr, aid = _owner(), _article("published")
+    path, digest = storage.save(f"assets/{aid}/cover-approved.jpg", _img(1200, 1500))
+    db.exec("""insert into visual_assets(article_id, format, storage_path, mime, origin, content_hash, is_primary)
+               values (%s,'web_featured',%s,'image/jpeg','ai_generated',%s,true)""", [aid, path, digest])
+    sp = db.one("""insert into social_posts(article_id, channel, caption, state)
+                   values (%s,'instagram_feed','Original','awaiting_approval') returning id""", [aid])
+    old = db.one("""insert into visual_assets(article_id, social_post_id, format, storage_path, origin, content_hash)
+                   values (%s,%s,'ig_post',%s,'template_render',%s) returning id""", [aid, sp["id"], path, digest])
+    db.exec("update social_posts set asset_ids = %s::uuid[] where id = %s", [[old["id"]], sp["id"]])
+    db.set_setting("canva_limits", {"daily_autofills": 0})
+    res = c.post(f"/api/social/{sp['id']}/refresh-visuals", headers=hdr)
+    assert res.status_code == 400
+    assert db.val("select asset_ids[1] from social_posts where id = %s", [sp["id"]]) == old["id"]
+    assert db.val("select active from visual_assets where id = %s", [old["id"]])
+    assert not canva

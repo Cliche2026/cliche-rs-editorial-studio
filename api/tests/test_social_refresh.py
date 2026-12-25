@@ -386,3 +386,13 @@ def test_permission_needs_evidence_and_a_photo_of_that_text(api, user):
     assert api.post("/api/social-photos/permission", json={**body, "evidence": "Mejl PR-a", "platforms": ["x"]}).status_code == 409
     assert api.post("/api/social-photos/permission", json={**body, "evidence": "Mejl PR-a"}).status_code == 200
     assert api.post("/api/social-photos/rebuild", json={"article_id": aid}).status_code == 409   # still being made
+
+
+def test_product_text_never_gets_a_stand_in(user, monkeypatch):
+    aid = _article(extra={"products": [{"brand": "Brendić", "name": "Krem Alfa", "url": "https://brendic.example.com/alfa"}]})
+    _photo(aid, "krem alfa", (90, 200, 90), fmt="web_featured")
+    monkeypatch.setattr(h, "_research_enabled", lambda: True)
+    monkeypatch.setattr(h, "_stocks", lambda: [("pixabay", "k")])
+    monkeypatch.setattr(images, "stock_search", lambda *a: pytest.fail("bez zamene za proizvod"))
+    h.prepare_social(aid)
+    assert _inputs(_posts("article_id", aid)["facebook"])[0]["render_report"]["photo_missing"]

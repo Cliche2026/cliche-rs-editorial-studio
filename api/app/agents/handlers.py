@@ -1179,6 +1179,107 @@ def _commit_regenerated(old, inp, content, rep, tpl, path, h, jpeg, origin, user
     return str(new["id"])
 
 
+
+# This replaces only the selected pending social post's images, including legacy posts with no render report.
+SOCIAL_REFRESH_MASTERS = {"instagram_feed": "ig_post", "instagram_carousel": "ig_carousel",
+                          "instagram_story": "ig_story"}
+
+
+def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
+    sp = db.one("select * from social_posts where id = %s", [post_id])
+    if not sp:
+        raise LookupError("Objava nije pronađena.")
+    key = SOCIAL_REFRESH_MASTERS.get(sp["channel"])
+    if not key or sp["state"] not in ("draft", "awaiting_approval"):
+        raise PermissionError("Osvežavanje je dostupno samo za Instagram nacrte koji čekaju odobrenje.")
+    if not sp["article_id"]:   # a post of an older cliche.rs text
+        raise ValueError("Za stariji tekst sa sajta koristi „Fotografije za mreže“ → „Napravi slike objava ponovo“.")
+    aid = str(sp["article_id"])
+    a = db.one("select * from articles where id = %s", [aid])
+    if not a or a["kind"] == "horoscope" or not a["current_version_id"]:
+        raise ValueError("Za ovaj tip teksta koristi namenske šablone.")
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
+    # Use stored article photos, never old flattened social images or a fresh web search. Which of them may be used is
+    # decided per photo and network (services/social_photos): being on the site is not a permission for the networks, and
+    # this button always sends the photos to Canva, so the permission must cover that too.
+    need = 2 if key == "ig_carousel" else 1
+    items = social_photos.of_article(aid)
+    allowed, _ = social_photos.split(items, "instagram")
+    picked = [x for x in allowed if x["canva_ok"]][:need]
+    if len(picked) != need:
+        why = social_photos.missing_note(items, ["instagram"]) or (
+            "za neke fotografije dozvola ne pokriva Canvu; za njih koristi „Napravi slike objava ponovo“" if len(allowed) >= need else
+            "uz tekst nema dovoljno različitih fotografija")
+        raise ValueError(f"Vizuali nisu menjani: {why}. Dozvolu upisuješ u kartici „Fotografije za mreže“.")
+    spec = a["design_spec"] or {}
+    title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
+    category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
+    content = {"title": title, "category": category}
+    if key == "ig_carousel":
+        slides = sp["slides"] or []
+        mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
+        end = slides[-1] if len(slides) > 2 else {}
+        content.update(body_title=mid.get("title") or v["subtitle"] or title,
+                       body=mid.get("text") or v["intro"] or title,
+                       title2=end.get("title") or end.get("text") or v["subtitle"] or title)
+    claim = f"refresh-social:{post_id}"
+    if not _claim(aid, claim):
+        raise PermissionError("Ovi vizuali se već prave; sačekaj.")
+    saved = []
+    try:
+        photos = {f: x["data"] for f, x in zip(("IMAGE", "IMAGE2"), picked)}
+        tpl, pages, origin, rep = _render_pages(key, content, photos, canva_ok=True)
+        # Do not silently substitute a locally drawn approximation when the owner requests Canva.
+        if origin != "canva" or len(pages) != canva_masters.master_for(key)["pages"]:
+            raise ValueError("Canva nije vratila kompletan novi dizajn; postojeći vizuali nisu menjani.")
+        paths = {f: x["path"] for f, x in zip(photos, picked)}
+        rights = [x["sha"] for x in picked if x["permission"]]
+        for i, data in enumerate(pages):
+            saved.append(storage.save(f"assets/{aid}/{key}-refresh-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{i}.png", data))
+        with db.tx() as c:
+            now_a = c.execute("select state::text, current_version_id from articles where id = %s for update", [aid]).fetchone()
+            now = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()
+            if (not now_a or now_a["current_version_id"] != a["current_version_id"] or now_a["state"] != a["state"]
+                    or not now or now["state"] not in ("draft", "awaiting_approval")
+                    or now["version_no"] != sp["version_no"] or now["asset_ids"] != sp["asset_ids"]):
+                raise PermissionError("Tekst ili objava su se u međuvremenu promenili; vizuali nisu zamenjeni.")
+            still = {x["sha"] for x in social_photos.of_article(aid)}
+            if any(x["sha"] not in still for x in picked):
+                raise PermissionError("Fotografija se promenila; vizuali nisu zamenjeni.")
+            if any(not social_photos.permission(sha, "instagram", conn=c) for sha in rights):
+                raise PermissionError("Dozvola za fotografiju je u međuvremenu povučena; vizuali nisu zamenjeni.")
+            ids = []
+            for i, (path, digest) in enumerate(saved):
+                # The burgundy middle card is text only; photo cards retain their real source and credit.
+                source = social_photos.source_of(picked[0] if i == 0 else picked[1] if key == "ig_carousel" and i == 2 else None) or {}
+                inp = {"template": key, "content": content, "photos": paths, "local": False, "page": i,
+                       **({"rights": rights} if rights else {})}
+                row = c.execute("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height,
+                               storage_path, mime, origin, license, credit, alt_text, content_hash, source_url, source_page_url,
+                               third_party, render_report)
+                               values (%s,%s,%s,%s,%s,%s,%s,'image/png','canva',%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                                [aid, post_id, tpl["id"], tpl["format"], tpl["width"], tpl["height"], path,
+                                 images.license_for(source) if source else "Cliché šablon", images.credit_for(source) if source else "Cliché",
+                                 title, digest, photo_checks.safe_url(source.get("image_url")) or None,
+                                 photo_checks.safe_url(source.get("page_url")) or None,
+                                 bool(source), _j({**rep, "page": i, "input": inp})]).fetchone()
+                ids.append(str(row["id"]))
+            c.execute("update visual_assets set active = false where social_post_id = %s and id = any(%s::uuid[])",
+                      [post_id, sp["asset_ids"]])
+            c.execute("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, post_id])
+            db.audit("user", str(user_id), "social.visuals_refreshed", "social_post", post_id,
+                     {"master": rep.get("master"), "photos": [x["sha"] for x in picked], "new": ids}, conn=c)
+        return {"asset_ids": ids, "origin": origin, "canva_design": rep.get("canva_design")}
+    except Exception:
+        for path, _ in saved:
+            if f := storage.resolve(path):
+                f.unlink()
+        raise
+    finally:
+        _release(aid, claim)
+
+
 def _research_enabled() -> bool:
     """Reading brand pages and free photo libraries happens only when the Designer really runs (not in simulation/test mode)
     and the owner has not switched it off (Podešavanja → production.image_research)."""
@@ -2528,7 +2629,8 @@ def _social_alternative(look: dict, art: dict, *, trigger: str, user_id: str | N
     an empty card: up to two photos of the free libraries, looked at once (one small call). It is never presented as the
     product or place of the text, and it gives way as soon as the real photo's permission is recorded. Returns what is
     saved ([{path, credit, page_url, image_url, stock, alt}]); nothing is looked for in test mode or without a library."""
-    stocks = _stocks() if _research_enabled() else []
+    # her standing rule: a text about real products never gets a free-library stand-in, on the networks either
+    stocks = _stocks() if _research_enabled() and not look["product_text"] else []
     query = (look["version"].get("extra") or {}).get("stock_query") or f"{look['category']} {look['title']}"
     if not stocks:
         return []

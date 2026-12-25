@@ -72,7 +72,7 @@ Svi vizuali za mreže prave se iz vlasničinih CLICHÉ master šablona u Canvi (
 - Fotografiju biraj i prema čitljivosti naslova, kategorije i logotipa: mirna površina gde stoji tekst (nebo, zid, tkanina, senka). Sistem po potrebi doda diskretan gradijent ili promeni krop; bez agresivnih efekata.
 - Objave za mreže su vizuelni nastavak članka: ista atmosfera, isti proizvodi, iste fotografije. Naslovna članka je prvi kandidat za glavni vizual, fotografije iz teksta za karusel i Story.
 - Pravo se gleda za svaku fotografiju, mrežu i obradu posebno. Sopstvene, AI i fotografije iz besplatnih biblioteka smeju na sve mreže. Tuđa fotografija (brend, izvor) sme samo na mrežu za koju je vlasnica upisala dozvolu; dozvola za portal nije dozvola za mreže. Bez dozvole za Canvu istu fotografiju obrađuje crtač Studija.
-- Kada originali još nemaju dozvolu, ponudi fotografiju atmosfere iz besplatne biblioteke umesto praznog šablona. Ona nikad ne sme da izgleda kao proizvod, automobil, pakovanje ili mesto iz teksta.
+- Kada originali još nemaju dozvolu, ponudi fotografiju atmosfere iz besplatne biblioteke umesto praznog šablona. Ona nikad ne sme da izgleda kao proizvod, automobil, pakovanje ili mesto iz teksta. U tekstu o stvarnim proizvodima zamene nema: navedi koja dozvola nedostaje.
 
 ## Naslovna fotografija portala (odobreno 2026-12-24)
 - Naslovna je jedna dominantna fotografija u sofisticiranom lifestyle editorial stilu (referentna estetika Kinfolk, Cereal, Condé Nast Traveller; ne preuzimati njihove fotografije). Bez kolaža, teksta, logotipa i grafičkih elemenata na fotografiji portala. Ovo ne menja pravila za društvene mreže.
