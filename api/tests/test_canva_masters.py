@@ -839,20 +839,33 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     before_tt = db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok])
     tt = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr)
     assert tt.status_code == 200, tt.text
-    assert len(tt.json()["asset_ids"]) == 2
+    assert len(tt.json()["asset_ids"]) == 3
     assert all(x["design"] == "DAHerYVsXJs" for x in canva[-2:])
     assert all(" ".join(x["texts"]["TITLE"].split()) == "Sto za dvoje: gde na prazničnu večeru u Beogradu" for x in canva[-2:])
-    report1, report2 = [db.val("select render_report from visual_assets where id = %s", [i]) for i in tt.json()["asset_ids"]]
+    report1, report2, report3 = [db.val("select render_report from visual_assets where id = %s", [i]) for i in tt.json()["asset_ids"]]
     assert " ".join(report1["fit"][0]["title"]["lines"]) == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
-    assert report2["fit"][0]["title"]["lines"] == []
-    assert report1["fit"][0]["category"] == report2["fit"][0]["category"]
-    assert report2["input"]["content"]["photo_only"] is True
+    assert report2["role"] == "excerpt"
+    assert " ".join(report2["fit"][0]["body"]["lines"]) == "Uvod o kaputima."
+    assert " ".join(report3["fit"][0]["title"]["lines"]) == master_look.TIKTOK_CTA
+    assert report1["fit"][0]["category"] == report3["fit"][0]["category"]
     assert report1["fit"][0]["category"]["box"][1] == master_look.LAYOUTS["ig_story"][1][1]
-    # Check actual saved pixels, not just the report.
     second_path = db.val("select storage_path from visual_assets where id = %s", [tt.json()["asset_ids"][1]])
     second_img = Image.open(io.BytesIO(storage.read(second_path))).convert("RGB")
-    assert not any(min(p) > 230 for p in second_img.crop(tuple(report2["fit"][0]["title"]["box"])).getdata())
-    assert any(min(p) > 230 for p in second_img.crop(tuple(report2["fit"][0]["category"]["box"])).getdata())
+    assert second_img.size == (1080, 1920)
+    assert second_img.getpixel((0, 900)) == (74, 41, 45)
+    assert any(min(p) > 230 for p in second_img.crop(tuple(report2["fit"][0]["body"]["box"])).getdata())
+    # Add a third distinct photo: the excerpt now moves to third and CTA stays last.
+    path, digest = storage.save(f"assets/{aid}/approved-extra.jpg", _img(1200, 1500, (33, 70, 90)))
+    db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+               license, credit, content_hash, third_party)
+               values (%s,'web_inline',1200,1500,%s,'image/jpeg','licensed','Potvrđeno','Fotograf',%s,true)""", [aid, path, digest])
+    tt4 = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr)
+    assert tt4.status_code == 200, tt4.text
+    assert len(tt4.json()["asset_ids"]) == 4
+    reports = [db.val("select render_report from visual_assets where id = %s", [i]) for i in tt4.json()["asset_ids"]]
+    assert [r["role"] for r in reports] == ["cover", "photo", "excerpt", "cta"]
+    assert reports[1]["fit"][0]["title"]["lines"] == []
+    assert " ".join(reports[3]["fit"][0]["title"]["lines"]) == master_look.TIKTOK_CTA
     assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok]) == before_tt
     assert db.val("select state from social_posts where id = %s", [tiktok]) == "awaiting_approval"
     assert not db.val("select active from visual_assets where id = %s", [old_tt])
@@ -907,3 +920,17 @@ def test_carousel_excerpt_is_from_article_not_social_copy():
     intro = "Praznična večera ne mora da bude rezervisana za 31. decembar. Izaberite mesto za svoje veče."
     assert h._carousel_excerpt({"intro": intro, "subtitle": "Drugo"}) == intro
     assert h._carousel_excerpt({"intro": "", "subtitle": "Odobren podnaslov."}) == "Odobren podnaslov."
+
+
+def test_tiktok_card_plan_keeps_text_penultimate_and_cta_last():
+    v = {"intro": "Ovo je odlomak iz članka."}
+    base = {"title": "Pun naslov", "category": "Moda"}
+    for photos, roles in [([1], ["cover", "excerpt", "cta"]),
+                           ([1, 2], ["cover", "excerpt", "cta"]),
+                           ([1, 2, 3], ["cover", "photo", "excerpt", "cta"]),
+                           ([1, 2, 3, 4], ["cover", "photo", "excerpt", "cta"])]:
+        cards = h._tiktok_card_plan(photos, base, v)
+        assert [cc["tt_role"] for cc, p in cards] == roles
+        assert cards[-2][0]["excerpt"] == v["intro"] and cards[-2][1] is None
+        assert cards[-1][1] == (photos[-1] if len(photos) > 1 else None)
+    assert h._tiktok_card_plan([], base, v) == []
