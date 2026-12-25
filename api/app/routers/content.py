@@ -15,6 +15,11 @@ from ..services import budget, images, master_look, photo_checks, photo_test, pr
 router = APIRouter(prefix="/api", tags=["content"])
 
 
+def _comparison_hosts() -> set[str]:
+    from ..services import shops   # owner 2026-12-25: a price-comparison site is never a product link
+    return shops.comparison_hosts()
+
+
 def _assets(rows: list[dict]) -> list[dict]:
     return [{**r, "url": media_url(r["storage_path"]) if r.get("storage_path") else None} for r in rows]
 
@@ -556,7 +561,7 @@ def link_check(aid: str, user: dict = Depends(require("edit_content"))):
     try:
         report: dict = {}
         _, checked, _, notes = products.verify(v["body_md"], live, keep=keep, found=found, media=images.media_hosts(),
-                                               report=report)
+                                               report=report, comparison=_comparison_hosts())
     finally:
         _link_check_busy.release()
     by_key = {(p.get("brand"), p.get("name")): p for p in checked}

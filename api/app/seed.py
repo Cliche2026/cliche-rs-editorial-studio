@@ -290,6 +290,10 @@ AGENT_UPGRADES = [
 # Only the LAST entry of an agent can create a version (its file is what the repository holds now). Earlier entries
 # that were never recorded (two releases deployed at once) are marked applied without a version, so an old note can
 # never label newer instructions again. Recorded notes live here, because agent_versions rows are immutable.
+AGENT_UPGRADES += [   # owner 2026-12-25 (kept apart from the list above so parallel changes to it merge cleanly)
+    ("content_writer", "Beauty: domaće prodavnice i apoteke, bez ponovljenih linkova, naslovi bez sistematskih brojeva — 2026-12-25"),
+    ("quality_control", "Beauty: linija, nijansa, koncentracija i zapremina; domaća prodavnica kao link — 2026-12-25"),
+]
 UPGRADES_APPLIED = "agent_upgrades_applied"
 
 

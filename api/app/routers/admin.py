@@ -274,11 +274,15 @@ def analytics(days: int = 30, user: dict = Depends(require("read"))):
 SETTING_KEYS_OWNER = {"publishing_paused", "paused_channels", "commercial_agents_allowed", "production",
                       "publish_slots", "qc_max_revisions", "agents_paused", "canva_masters", "canva_limits"}
 SETTING_KEYS_ADMIN = {"agents_paused", "qc_max_revisions", "brand", "timezone"}
+SETTING_KEYS_OWNER = SETTING_KEYS_OWNER | {"domestic_shops"}   # owner 2026-12-22: shops for beauty links
 
 
 @router.get("/settings")
 def get_settings_(user: dict = Depends(require("read"))):
-    return {r["key"]: r["value"] for r in db.all("select key, value from settings where key not like 'scheduler_%%' and key not like 'budget_last%%'")}
+    out = {r["key"]: r["value"] for r in db.all("select key, value from settings where key not like 'scheduler_%%' and key not like 'budget_last%%'")}
+    from ..services import shops
+    out["domestic_shops_in_use"] = shops.domestic_shops()   # owner 2026-12-22: the list Milica gets (hers or the default)
+    return out
 
 
 @router.put("/settings/{key}")

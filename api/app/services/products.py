@@ -211,7 +211,8 @@ PRODUCT_FIELDS = ("brand", "name", "url", "price", "shop", "product_type", "vari
 
 
 def verify(body_md: str, products: list, *, keep: set[str], found: set[str], media: set[str],
-           checker=None, report: dict | None = None) -> tuple[str, list[dict], list[str], list[str]]:
+           checker=None, report: dict | None = None, comparison: set[str] | None = None
+           ) -> tuple[str, list[dict], list[str], list[str]]:
     """Returns (body with only working outside links, products with checked links, links kept, notes for the owner).
     keep: URLs never touched (sources, cliche.rs). found: pages the web search returned. media: hosts of media sites.
     Each product gets "links": one record per link (official, shop) with its status, and "status": the lowest of them.
@@ -238,9 +239,9 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
     started = time.monotonic()
     deadline = started + TIME_BUDGET_S
 
-    def is_media(url: str) -> bool:
+    def is_media(url: str, hosts: set[str] = media) -> bool:
         h = (urlsplit(url).hostname or "").lower().removeprefix("www.")
-        return any(h == m or h.endswith("." + m) for m in media)
+        return any(h == m or h.endswith("." + m) for m in hosts)
 
     def fetch(url: str, n: str) -> dict:
         """One address, opened once: MAX_CHECKS counts addresses opened (each may follow up to 5 redirects, and a
@@ -274,6 +275,9 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
             res = (True, "izvor")
         elif is_media(url):
             res = (False, "medijski sajt, nije stranica proizvoda")
+        elif comparison and is_media(url, comparison):
+            # owner 2026-12-22: a price-comparison site may help to find a shop, it is never the reader's link
+            res = (False, "sajt za poređenje cena, nije stranica proizvoda")
         else:
             r = fetch(url, n)
             if r["kind"] == "limit":
@@ -321,7 +325,7 @@ def verify(body_md: str, products: list, *, keep: set[str], found: set[str], med
             why = {"gone": "stranica ne postoji", "unsafe": "adresa nije bezbedna", "blocked": "sajt ne dozvoljava proveru",
                    "temporary": "privremena greška"}.get(r["kind"], "") + (f" ({r['code']}); link ostaje jer je izvor teksta"
                                                                            if r["kind"] not in ("ok", "too_large", "limit") else "")
-        if why.startswith("medijski"):
+        if why.startswith(("medijski", "sajt za poređenje")):
             return {**rec, "status": "nedostupan_link", "note": why}
         if r is None or r["kind"] == "limit":
             return {**rec, "status": "nije_provereno", "note": ("isteklo vreme za proveru linkova ovog teksta"
@@ -448,6 +452,78 @@ def citations(body_md: str, checked: dict | None = None) -> list[dict]:
     return out
 
 
+def drop_repeated(body_md: str) -> tuple[str, list[int]]:
+    """Owner 2026-12-22/25: a search citation (a link whose words are a domain, usually "([vichy.rs](url))") that leads to
+    the SAME page already linked earlier in the same paragraph, typically the product's own link, is a repeat: it leaves
+    the visible text. Only citations in brackets go, the way search writes them: "([a.rs](A), [b.rs](B))" loses one
+    member with its comma or semicolon, and the brackets only when nothing is left in them. A citation that is part of a
+    sentence ("prema sajtu [a.rs](A)") stays as it is, and so does any address that is not safe as it is (it must stay
+    visible for the owner's look, round 4). The same domain is not the same page: other citations stay. Its record stays
+    in extra.citations (citations() of the text before this). Returns the text and the positions (counted from 0, in
+    the order citations() lists them) of the citations taken out."""
+    out, removed, pos, k = [], [], 0, -1
+    for s, e, par in _paragraphs(body_md):
+        out.append(body_md[pos:s])
+        links = list(LINK.finditer(par))
+        drop, index, seen = set(), {}, set()
+        for j, m in enumerate(links):
+            n = norm(m.group(2))
+            if DOMAIN_TEXT.match(m.group(1).strip()):
+                k += 1
+                index[j] = k
+                if n in seen and not url_findings(m.group(2))[0]:
+                    drop.add(j)
+            seen.add(n)
+        # bracket groups made only of citations: "(" link [ ,; link ]* ")"
+        groups, j = [], 0
+        while j < len(links):
+            a = links[j].start()
+            pre = par[:a].rstrip(" \t")
+            if j in index and pre.endswith("("):
+                members, b, ok = [j], links[j].end(), False
+                while True:
+                    rest = par[b:]
+                    gap = len(rest) - len(rest.lstrip(" \t"))
+                    c = par[b + gap:b + gap + 1]
+                    if c == ")":
+                        ok, b = True, b + gap + 1
+                        break
+                    nxt = members[-1] + 1
+                    if c in (",", ";") and nxt < len(links) and nxt in index and \
+                            not par[b + gap + 1:links[nxt].start()].strip():
+                        members.append(nxt)
+                        b = links[nxt].end()
+                        continue
+                    break
+                if ok:
+                    groups.append((len(pre) - 1, b, members))
+                    j = members[-1] + 1
+                    continue
+            j += 1
+        pieces, last = [], 0
+        for g0, g1, members in groups:
+            gone = [x for x in members if x in drop]
+            if not gone:
+                continue
+            kept = [x for x in members if x not in drop]
+            if kept:
+                sep = next((ch for ch in par[links[members[0]].end():g1] if ch in ",;"), ",")
+                text = "(" + f"{sep} ".join(links[x].group(0) for x in kept) + ")"
+                a = g0
+            else:
+                text, a = "", g0
+                while a > 0 and par[a - 1] in " \t":
+                    a -= 1
+            pieces.append(par[last:a] + text)
+            last = g1
+            removed += [index[x] for x in gone]
+        pieces.append(par[last:])
+        out.append("".join(pieces))
+        pos = e
+    out.append(body_md[pos:])
+    return "".join(out), sorted(removed)
+
+
 def summary(prods: list[dict], cites: list[dict]) -> dict:
     """Counts for the owner's warning line (Approvals, the decision slide)."""
     counts: dict[str, int] = {}
@@ -455,7 +531,8 @@ def summary(prods: list[dict], cites: list[dict]) -> dict:
         counts[p.get("status", "bez_linka")] = counts.get(p.get("status", "bez_linka"), 0) + 1
     warn = sum(1 for p in prods if p.get("status") in WARN_STATUSES or (p.get("status") == "bez_linka" and p.get("unreported")))
     return {"by_status": counts, "warnings": warn, "citations": len(cites),
-            "maybe_redundant": sum(1 for c in cites if c["maybe_redundant"]),
+            "maybe_redundant": sum(1 for c in cites if c["maybe_redundant"] and not c.get("removed_repeat")),
+            "removed_repeats": sum(1 for c in cites if c.get("removed_repeat")),
             "citation_warnings": sum(1 for c in cites if (c.get("check") or {}).get("warning"))}
 
 

@@ -67,7 +67,7 @@ ARTICLE = {
                      "properties": {"brand": S, "name": S, "url": S, "price": S, "shop": S,
                                     # owner 2026-12-18: link rules (link order, second shop link, honest "no link")
                                     "product_type": S, "variant": S,
-                                    "link_kind": {"type": "string", "enum": ["zvanicna_srbija", "prodavnica_srbija",
+                                    "link_kind": {"type": "string", "enum": ["zvanicna_srbija", "distributer_srbija", "prodavnica_srbija",
                                                                              "zvanicna_regionalna", "zvanicna_globalna"]},
                                     "shop_url": S,
                                     "link_status": {"type": "string", "enum": ["pronadjen", "nije_pronadjen"]},
