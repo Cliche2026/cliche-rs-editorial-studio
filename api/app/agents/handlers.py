@@ -1086,7 +1086,7 @@ def _commit_regenerated(old, inp, content, rep, tpl, path, h, jpeg, origin, user
 # A published article's existing photos are approved by the owner for reuse in its social visuals.
 # This replaces only the selected pending social post's images, including legacy posts with no render report.
 SOCIAL_REFRESH_MASTERS = {"instagram_feed": "ig_post", "instagram_carousel": "ig_carousel",
-                          "instagram_story": "ig_story"}
+                          "instagram_story": "ig_story", "facebook": "ig_post", "tiktok": "tiktok_cover"}
 
 
 def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
@@ -1095,7 +1095,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
         raise LookupError("Objava nije pronađena.")
     key = SOCIAL_REFRESH_MASTERS.get(sp["channel"])
     if not key or sp["state"] not in ("draft", "awaiting_approval"):
-        raise PermissionError("Osvežavanje je dostupno samo za Instagram nacrte koji čekaju odobrenje.")
+        raise PermissionError("Osvežavanje je dostupno samo za nacrte društvenih mreža koji čekaju odobrenje.")
     aid = str(sp["article_id"])
     a = db.one("select * from articles where id = %s", [aid])
     if not a or a["kind"] == "horoscope" or not a["current_version_id"]:
@@ -1107,6 +1107,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
                           and format in ('web_featured', 'web_inline') and mime in ('image/jpeg','image/png','image/webp')
                           order by (format = 'web_featured' and is_primary) desc, sort, created_at, id""", [aid])
     need = 2 if key == "ig_carousel" else 1
+    limit = 4 if key == "tiktok_cover" else need
     import hashlib
     picked, seen = [], set()
     for r in candidates:
@@ -1123,12 +1124,12 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
         if digest not in seen:
             picked.append((r, raw))
             seen.add(digest)
-        if len(picked) == need:
+        if len(picked) == limit:
             break
-    if len(picked) != need:
+    if len(picked) < need:
         raise ValueError("Nema dovoljno različitih odobrenih fotografija uz tekst; postojeći vizuali nisu menjani.")
     spec = a["design_spec"] or {}
-    title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
+    title = v["headline"]
     category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
     content = {"title": title, "category": category}
     if key == "ig_carousel":
@@ -1143,13 +1144,22 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
         raise PermissionError("Ovi vizuali se već prave; sačekaj.")
     saved = []
     try:
-        photos = {f: raw for f, (_, raw) in zip(("IMAGE", "IMAGE2"), picked)}
-        tpl, pages, origin, rep = _render_pages(key, content, photos, canva_ok=True)
-        # Do not silently substitute a locally drawn approximation when the owner requests Canva.
-        if origin != "canva" or len(pages) != canva_masters.master_for(key)["pages"]:
-            raise ValueError("Canva nije vratila kompletan novi dizajn; postojeći vizuali nisu menjani.")
-        paths = {f: _src_path(aid, raw) for f, raw in photos.items()}
-        for i, data in enumerate(pages):
+        # TikTok: one real full-size photograph per Canva vertical card, never an empty black card.
+        # Facebook uses the approved Feed master for its draft preview; its link publishing mode is unchanged.
+        groups = [[p] for p in picked] if key == "tiktok_cover" else [picked]
+        rendered = []
+        for group in groups:
+            photos = {f: raw for f, (_, raw) in zip(("IMAGE", "IMAGE2"), group)}
+            tpl, pages, origin, rep = _render_pages(key, content, photos, canva_ok=True)
+            if origin != "canva" or len(pages) != canva_masters.master_for(key)["pages"]:
+                raise ValueError("Canva nije vratila kompletan novi dizajn; postojeći vizuali nisu menjani.")
+            paths = {f: _src_path(aid, raw) for f, raw in photos.items()}
+            for i, data in enumerate(pages):
+                # Carousel middle card is text only. Every TikTok card has its own source and render report.
+                source = group[0][0] if i == 0 else group[1][0] if key == "ig_carousel" and i == 2 else {}
+                inp = {"template": key, "content": content, "photos": paths, "local": False, "page": i}
+                rendered.append((data, source, inp, rep, i))
+        for i, (data, _, _, _, _) in enumerate(rendered):
             saved.append(storage.save(f"assets/{aid}/{key}-refresh-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{i}.png", data))
         with db.tx() as c:
             now_a = c.execute("select state::text, current_version_id from articles where id = %s for update", [aid]).fetchone()
@@ -1163,10 +1173,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
                 if not source or not source["active"] or source["content_hash"] != r["content_hash"]:
                     raise PermissionError("Fotografija se promenila; vizuali nisu zamenjeni.")
             ids = []
-            for i, (path, digest) in enumerate(saved):
-                # The burgundy middle card is text only; photo cards retain their real source and credit.
-                source = (picked[0][0] if i == 0 else picked[1][0] if key == "ig_carousel" and i == 2 else {})
-                inp = {"template": key, "content": content, "photos": paths, "local": False, "page": i}
+            for (path, digest), (_, source, inp, rep, i) in zip(saved, rendered):
                 row = c.execute("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height,
                                storage_path, mime, origin, license, credit, alt_text, content_hash, source_url, source_page_url,
                                third_party, render_report)
@@ -2234,7 +2241,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     pal = spec.get("palette", "ivory")
     kicker = spec.get("kicker") or (cat["name_sr"].upper() if cat else "CLICHÉ")
     category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
-    title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
+    title = v["headline"] if a["kind"] != "horoscope" else (spec.get("overlay_title") or v["headline"].replace("[TEST] ", ""))
     photo, photo_path, social_notes = None, None, []
     if own := social_photo(article_id):
         photo, photo_path = own
@@ -2309,17 +2316,25 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
              [("ig_story", {"category": category, "title": title if i == 0 else (f.get("title") or title),
                             "body": f.get("text", ""), "palette": pal}, photo)
               for i, f in enumerate(frames)])
-        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
+        post("facebook", o["facebook"]["text"], [], [], [("ig_post", {"category": category, "title": title, "palette": pal}, photo)]
+             if photo is not None else [])
         tt = o.get("tiktok") or {}
         # an older agent version without a TikTok part: the carousel slides (or story frames) become the TikTok slides
         tslides = (tt.get("slides") or car.get("slides") or frames)[:TIKTOK_SLIDES_MAX]
         if tslides:
             tslides = [{**tslides[0], "title": tslides[0].get("title") or title, "post_title": _short(tt.get("title") or title, 90)}] + tslides[1:]
+            if photo is not None:
+                tt_photos = [photo] + ([second[0]] if second else [])
+                renders = [("tiktok_cover", {"category": category, "title": title, "palette": pal}, ph) for ph in tt_photos]
+            elif simulated:
+                # Keep mock/test text-only fixtures; real editorial drafts never receive black placeholder cards.
+                renders = [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""),
+                                             "body": sl.get("text", ""), "palette": pal}, None) for i, sl in enumerate(tslides)]
+            else:
+                renders = []
+                social_notes.append("TikTok nema odobrenu fotografiju; osveži vizuale kada fotografije budu potvrđene.")
             post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"],
-                 tt.get("hashtags") or o["instagram_feed"].get("hashtags", []), tslides,
-                 [("tiktok_cover" if i == 0 and photo is not None else "tiktok_photo",
-                   {"kicker": kicker if i == 0 else "", "category": category if i == 0 else "", "title": sl.get("title", ""),
-                    "body": sl.get("text", ""), "palette": pal}, photo if i == 0 else None) for i, sl in enumerate(tslides)])
+                 tt.get("hashtags") or o["instagram_feed"].get("hashtags", []), tslides, renders)
     reel = {"reel_concept": o.get("reel_concept", ""), "tiktok_video_concept": (o.get("tiktok") or {}).get("video_concept", "")}
     if a["kind"] != "horoscope":
         try:  # cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it)

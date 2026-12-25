@@ -374,7 +374,7 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
           <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy} title="Samo ova slika, bez ponavljanja celog paketa"
             onClick={() => act(`/api/visual-assets/${assets[i].id}/regenerate`)}>Napravi ovu sliku ponovo</button>}
         {can(u, "edit_content") && ["draft", "awaiting_approval"].includes(s.state) &&
-          ["instagram_feed", "instagram_carousel", "instagram_story"].includes(s.channel) && !edit &&
+          ["instagram_feed", "instagram_carousel", "instagram_story", "facebook", "tiktok"].includes(s.channel) && !edit &&
           <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy}
             title="Koristi postojeće odobrene fotografije, bez izmene teksta, copyja ili objavljivanja"
             onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, {}); setI(0); onChange(); })}>

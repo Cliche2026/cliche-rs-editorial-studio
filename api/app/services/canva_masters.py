@@ -113,7 +113,8 @@ def fields(key: str, content: dict) -> dict:
     cat = (content.get("category") or content.get("kicker") or "").strip()
     vals = {"TITLE": content.get("title", ""), "KICKER": cat.upper(),
             "BODY_TITLE": content.get("body_title", ""), "BODY": content.get("body", ""), "TITLE2": content.get("title2", "")}
-    out = {k: _clip(vals[k], 300 if k == "BODY" else 120) for k in m["texts"] if vals.get(k)}
+    out = {k: (str(vals[k]) if k == "TITLE" else _clip(vals[k], 300 if k == "BODY" else 120))
+           for k in m["texts"] if vals.get(k)}
     if m.get("wrap_title") and out.get("TITLE"):
         out["TITLE"] = wrap_title(out["TITLE"], title_chars(m))
     return out
