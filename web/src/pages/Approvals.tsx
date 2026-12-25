@@ -403,7 +403,7 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
             onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, {}); setI(0); onChange(); })}>
             Osveži po novom Canva šablonu
           </button>}
-        {s.channel === "instagram_story" && !edit && <StoryHandoff s={s} assets={assets} i={i} />}
+        {s.channel === "instagram_story" && !edit && <StoryHandoff s={s} assets={assets} i={i} onChange={onChange} />}
         {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}
         {s.channel === "tiktok" && <div className="text-xs text-[var(--color-muted)] mt-2">TikTok foto objava: slike se listaju, zvuk se bira u TikToku. Link do teksta ide u profil (TikTok ne pravi link u opisu).</div>}
       </div>
@@ -412,28 +412,44 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
 }
 
 /** Owner 2026-12-25: the API cannot put a clickable Link sticker on a Story, so she saves the frames here and posts
- *  them herself from the Instagram app, with the article's address copied for the sticker. Nothing is sent anywhere. */
-export function StoryHandoff({ s, assets, i }: { s: any; assets: any[]; i: number }) {
-  const [copied, setCopied] = useState(false);
+ *  them herself from the Instagram app, with the text's real cliche.rs address (published_link: live publication only,
+ *  never the planned slug or a simulation) copied for the sticker. Nothing is sent anywhere from here. */
+export function StoryHandoff({ s, assets, i, onChange }: { s: any; assets: any[]; i: number; onChange: () => void }) {
+  const [note, setNote] = useState(""); const u = useUser(); const a = useAsync();
   const frames = assets.filter((x: any) => x?.url);
-  if (!frames.length && !s.link_url) return null;
+  if (!frames.length) return null;
+  const link: string | null = s.published_link || null;
   const name = (n: number) => `cliche-story-${n + 1}`;
   const saveAll = () => frames.forEach((x: any, n: number) => {
     const el = document.createElement("a"); el.href = x.url; el.download = name(n); document.body.appendChild(el); el.click(); el.remove();
   });
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(link!); setNote("Link kopiran."); }
+    catch { setNote("Pregledač nije dozvolio kopiranje: označi adresu ispod i kopiraj je ručno."); }
+    setTimeout(() => setNote(""), 4000);
+  };
+  const pending = ["draft", "awaiting_approval"].includes(s.state);
   return <div className="mt-3 rounded-lg border border-[var(--color-line)] p-2 text-xs grid gap-1.5" data-testid="story-handoff">
     <b>Objavi sama, sa linkom na tekst</b>
     <div className="flex flex-wrap gap-2">
-      {frames[i] && <a href={frames[i].url} download={name(i)} className="btn btn-ghost btn-sm">Sačuvaj ovu sliku</a>}
+      {assets[i]?.url && <a href={assets[i].url} download={name(i)} className="btn btn-ghost btn-sm">Sačuvaj ovu sliku</a>}
       {frames.length > 1 && <button className="btn btn-ghost btn-sm" onClick={saveAll}>Sačuvaj sve ({frames.length})</button>}
-      {s.link_url && <button className="btn btn-ghost btn-sm" onClick={async () => {
-        await navigator.clipboard.writeText(s.link_url); setCopied(true); setTimeout(() => setCopied(false), 2000);
-      }}>{copied ? "Link kopiran" : "Kopiraj link teksta"}</button>}
+      {link && <button className="btn btn-ghost btn-sm" onClick={copy}>Kopiraj link teksta</button>}
     </div>
-    {s.link_url ? <span className="break-all text-[var(--color-muted)]">{s.link_url}</span>
-      : <span className="text-[var(--color-muted)]">Link na tekst se pojavljuje kad tekst ima adresu na cliche.rs.</span>}
-    <p className="text-[11px] text-[var(--color-muted)]">U Instagramu: nova priča → izaberi sačuvanu sliku → stiker „Link” → nalepi adresu.
-      Ako Story objavljuješ sama, nemoj ga odobravati ovde, da ne ode još jednom automatski bez linka.</p>
+    {link ? <span className="break-all text-[var(--color-muted)] select-all">{link}</span>
+      : <span className="text-[var(--color-muted)]">Link na tekst se pojavljuje kad tekst bude objavljen na cliche.rs. Pre toga Story nema na šta da vodi.</span>}
+    {note && <span>{note}</span>}
+    <p className="text-[11px] text-[var(--color-muted)]">U Instagramu: nova priča → izaberi sačuvanu sliku → stiker „Link” → nalepi adresu.</p>
+    {(pending || ["approved", "scheduled"].includes(s.state)) && <p className="text-[11px] text-[var(--color-warn)]">
+      {pending ? "Ako ovaj Story objavljuješ sama, prvo sačuvaj slike i link, pa klikni dugme ispod. Inače ga može odobriti i „Odobri sve i zakaži po planu”, pa bi otišao još jednom, automatski i bez linka."
+        : "Ovaj Story je već odobren i Studio će ga objaviti sam, bez linka. Ako ga objavljuješ sama, prvo sačuvaj slike i link, pa klikni dugme ispod, da ne ode dvaput."}</p>}
+    {(pending || ["approved", "scheduled"].includes(s.state)) && can(u, "approve") &&
+      <button className="btn btn-ghost btn-sm justify-self-start" disabled={a.busy} onClick={() =>
+        confirm("Skloniti ovaj Story iz automatske objave? Nestaje sa spiska, a slike i link sačuvaj pre toga.") &&
+        a.run(async () => { await post(`/api/social/${s.id}/reject`, { comment: "Story objavljuje vlasnica ručno, sa link-stikerom" }); onChange(); })}>
+        Objaviću sama — skloni iz automatske objave</button>}
+    <ErrorBox error={a.error} />
+    {s.state === "published" && <p className="text-[11px] text-[var(--color-muted)]">Ovaj Story je Studio već objavio. Ponovo ga objavi samo ako želiš drugu priču sa linkom.</p>}
   </div>;
 }
 

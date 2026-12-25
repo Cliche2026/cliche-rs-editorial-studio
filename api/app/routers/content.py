@@ -225,7 +225,8 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
     reviews = db.all("""select q.*, v.version_no from quality_reviews q join article_versions v on v.id = q.article_version_id
                         where v.article_id = %s order by q.created_at desc""", [aid])
     assets = _assets(db.all("select * from visual_assets where article_id = %s and social_post_id is null order by active desc, created_at desc", [aid]))
-    social = db.all("select *, channel::text as channel_t, state::text as state_t from social_posts where article_id = %s and state <> 'rejected' order by created_at", [aid])
+    social = db.all(f"""select s.*, s.channel::text as channel_t, s.state::text as state_t, {STORY_LINK} published_link
+                        from social_posts s where s.article_id = %s and s.state <> 'rejected' order by s.created_at""", [aid])
     for s in social:
         s["assets"] = _assets(db.all("""select a.* from unnest(%s::uuid[]) with ordinality u(id, ord) join visual_assets a on a.id = u.id
                                         order by u.ord""", [s["asset_ids"]]))
@@ -920,10 +921,18 @@ def _to_png(img) -> bytes:
 
 
 # ------------------------------------------------------------------ social
+# owner 2026-12-25 (PR 52): the address a Story's Link sticker may point to: the text's real, live cliche.rs address
+# (not the planned slug, not a simulation); an older cliche.rs text (refresh, no Studio article) already has its real one
+STORY_LINK = """case when s.article_id is null then s.link_url else
+    (select p.external_url from publications p where p.content_type = 'article' and p.channel = 'website'
+        and p.content_key = s.article_id::text and p.mode = 'live' and p.external_url is not null
+      order by p.published_at desc limit 1) end"""
+
 @router.get("/social")
 def list_social(state: str | None = None, user: dict = Depends(require("read"))):
     # an older cliche.rs text has no article in the Studio, only the refresh its posts were made by
-    rows = db.all("""select s.*, s.channel::text, s.state::text, coalesce(a.title, r.title) article_title, r.topicality
+    rows = db.all(f"""select s.*, s.channel::text, s.state::text, coalesce(a.title, r.title) article_title, r.topicality,
+                            {STORY_LINK} published_link
                      from social_posts s left join articles a on a.id = s.article_id left join social_refreshes r on r.id = s.refresh_id
                      where (%s::text is null or s.state::text = %s) and s.state <> 'rejected'
                      order by coalesce(s.scheduled_for, s.created_at) desc limit 200""", [state, state])
