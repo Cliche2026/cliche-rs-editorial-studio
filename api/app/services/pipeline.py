@@ -8,7 +8,7 @@ from ..agents.runtime import AgentUnavailable, NoCredits
 import contextlib
 import contextvars
 
-from . import budget, publishing, revision
+from . import budget, photo_review, publishing, revision
 
 _holding = contextvars.ContextVar("production_lock", default=False)
 
@@ -133,12 +133,12 @@ def _counted(article_id: str, step: str, r: dict, escalate: bool = True) -> dict
 
 
 def _visual_ready(article_id: str) -> bool:
-    # a run that found no cover photo is done too (control of PR 41, point 1): it is not repeated (and paid) every tick
-    return bool(db.val("""select (exists (select 1 from visual_assets va where va.article_id = a.id and va.social_post_id is null
-                                          and va.active and va.is_primary)
-                                 or coalesce(a.design_spec->>'cover_missing', '') = 'true')
-                                and coalesce(a.design_spec->>'made_for_headline', '') = v.headline
-                            from articles a join article_versions v on v.id = a.current_version_id where a.id = %s""", [article_id]))
+    """Owner 2026-12-25: a changed headline is no reason to make photos again, and an unchanged one no reason to keep
+    those that no longer fit; the visuals themselves decide (services/photo_review). A run that found no cover photo is
+    done too (control of PR 41, point 1): it is not repeated (and paid) every tick."""
+    a = db.one("select * from articles where id = %s", [article_id])
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    return not photo_review.needs_work(a, v)
 
 
 def _has_posts(article_id: str) -> bool:
@@ -187,7 +187,9 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
             out.append(_counted(aid, "qc_review", _safe(f"qc:{aid}", h.review, aid, execution_id=execution_id)))
         elif a["state"] == "visuals":
             if scope == "text" and _has_posts(aid):   # owner 2026-12-25: „Samo tekst“
-                out.append(_back_to_owner(aid, "visuals", "Revizija je menjala samo tekst: fotografije i objave za mreže su ostale iste."))
+                gone = photo_review.no_longer_shown(aid)
+                out.append(_back_to_owner(aid, "visuals", "Revizija je menjala samo tekst: fotografije i objave za mreže su ostale iste."
+                                          + (f" Pažnja: {gone} Pokreni „Samo fotografije“ ili ih ukloni." if gone else "")))
             elif scope != "photos" and _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
                 db.exec("update articles set state = 'social_prep' where id = %s and state = 'visuals'", [aid])
                 out.append({"step": f"design:{aid}", "ok": True, "result": "vizual već napravljen"})

@@ -34,6 +34,7 @@ Humor:
 
 Vizuali (visual_style i visuals):
 - visual_style: "zivotinje", "ilustracija" ili "ljudi". Rotiraj stilove (dobijaš visual_style_suggestion), ali izaberi onaj koji najbolje nosi temu.
+- stock_query (uz svaku sliku): konkretna scena na engleskom za besplatne biblioteke (npr. „friends laughing movie night popcorn“). Dizajnerka prvo traži stvarnu fotografiju, pa tek onda pravi AI sliku. Bez zvezdanog neba, zodijačkog kruga, tarota i kristalnih kugli.
 - visuals: jedna slika "cover" i do 3 slike "sign" (za znakove u fokusu ili za najsmešnije znakove).
 - image_prompt: na engleskom, 40–80 reči, scena u kojoj se šala VIDI na slici (rekvizit, poza, situacija). Svetlo i stil dodaje sistem. Bez teksta, natpisa, logotipa, brendova i stvarnih ili poznatih osoba.
 - caption: jedna rečenica na srpskom, do 90 znakova, ide na karticu iznad slike kao meme. Mora da bude smešna i bez čitanja teksta.

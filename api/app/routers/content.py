@@ -10,7 +10,7 @@ from .. import db
 from ..adapters import notify
 from ..agents import handlers as h
 from ..security import media_url, require
-from ..services import budget, images, master_look, photo_checks, photo_test, products, publishing, renderer, storage
+from ..services import budget, images, master_look, photo_checks, photo_review, photo_test, products, publishing, renderer, storage
 from ..services import revision as revision_service
 
 router = APIRouter(prefix="/api", tags=["content"])
@@ -247,6 +247,8 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
             "approvals": approvals, "jobs": jobs, "publications": pubs, "runs": runs, "cost_eur": cost,
             "current_hash": current_hash, "topic": topic, "origin": article_origin(a),
             "unsafe_links": publishing.unsafe_links_of(v) if a["kind"] == "article" else [],
+            "photo_candidates": [{**x, "preview_url": media_url(x["preview_path"]) if x["preview_path"] else None, "preview_path": None, "full_path": None}
+                                 for x in photo_review.listed(aid)],
             "photo_rights": publishing.photos_needing_rights(aid),
             "video_review": publishing.videos_needing_review(aid),
             "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None,
@@ -720,6 +722,35 @@ def remove_inline_asset(aid: str, asset_id: str, user: dict = Depends(require("e
         withdrawn = _withdraw_posts_with_photo(c, aid, r["storage_path"]) if r["storage_path"] else 0
         db.audit("user", str(user["id"]), "asset.removed", "visual_asset", asset_id, {"article_id": aid}, conn=c)
     return {"ok": True, "withdrawn_posts": withdrawn}
+
+
+class CandidateUse(BaseModel):
+    place: str = "u_tekstu"           # u_tekstu | naslovna
+    identity_checked: bool = False    # she looked at the source: it really is that product or place
+
+
+def _candidate(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/articles/{aid}/photo-candidates/{cid}/use")
+def use_candidate(aid: str, cid: str, body: CandidateUse, user: dict = Depends(require("edit_content"))):
+    """Owner 2026-12-25: a photo Nina found but was not sure about goes into the text or on the cover. Free. Its real
+    permission is still confirmed at approval, like for every photo that is not Cliché's."""
+    return {"ok": True, **_candidate(photo_review.use, aid, cid, user, place=body.place, identity_checked=body.identity_checked)}
+
+
+@router.post("/articles/{aid}/photo-candidates/{cid}/dismiss")
+def dismiss_candidate(aid: str, cid: str, user: dict = Depends(require("edit_content"))):
+    _candidate(photo_review.dismiss, aid, cid, user)
+    return {"ok": True}
 
 
 CANVA_DESIGN_RE = r"(?:/design/|^)(D[A-Za-z0-9_-]{10})(?:[/?#]|$)"

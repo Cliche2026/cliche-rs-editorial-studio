@@ -449,6 +449,18 @@ def pixabay_search(query: str, key: str, per_page: int = 4) -> list[dict]:
     return out
 
 
+def pixabay_again(page_url: str, key: str) -> str:
+    """A fresh address of a Pixabay photo found earlier (their file addresses expire): by the number in its page address."""
+    m = re.search(r"-(\d+)/?$", page_url or "")
+    if not m:
+        raise ImageRejected("adresa fotografije je istekla")
+    r = httpx.get(PIXABAY_API, params={"id": m.group(1), "key": key}, headers={"User-Agent": UA}, timeout=get_settings().http_timeout / 2)
+    hits = r.json().get("hits", []) if r.status_code < 400 else []
+    if not hits or not hits[0].get("largeImageURL"):
+        raise ImageRejected("fotografija više nije dostupna na Pixabay-u")
+    return hits[0]["largeImageURL"]
+
+
 def stock_search(provider: str, query: str, key: str) -> list[dict]:
     return pixabay_search(query, key) if provider == "pixabay" else pexels_search(query, key)
 

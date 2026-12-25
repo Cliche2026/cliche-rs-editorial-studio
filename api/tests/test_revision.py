@@ -147,7 +147,7 @@ def test_photos_only_never_calls_the_writer_or_social(api, monkeypatch):
     aid = _package()
     v, photos, posts = _version(aid), _photos(aid), _posts(aid)
     calls = _spy(monkeypatch)
-    api.post(f"/api/articles/{aid}/revision", json={"scope": "photos"})
+    api.post(f"/api/articles/{aid}/revision", json={"scope": "photos", "comment": "Fotografije su previše tamne."})
     _run(aid)
     assert {k for k, _ in calls} == {"designer"}
     assert _version(aid)["id"] == v["id"] and _posts(aid) == posts and _photos(aid) != photos

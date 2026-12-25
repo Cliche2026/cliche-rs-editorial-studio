@@ -19,7 +19,7 @@ from . import db
 from .config import get_settings
 
 CONTENT_TABLES = [
-    "bio_links", "meetings", "owner_requests", "publications", "publication_jobs", "approvals", "social_posts", "visual_assets", "quality_reviews",
+    "photo_candidates", "photo_permissions", "social_refreshes", "bio_links", "meetings", "owner_requests", "publications", "publication_jobs", "approvals", "social_posts", "visual_assets", "quality_reviews",
     "article_versions", "articles", "tasks", "editorial_plans", "topics", "source_items", "agent_feedback",
     "instruction_proposals", "reports", "budget_reservations", "cost_events", "agent_runs", "notifications",
     "workflow_executions",

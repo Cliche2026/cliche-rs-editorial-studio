@@ -124,6 +124,7 @@ HOROSCOPE_WEEKLY = {
         "visuals": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
             "slot": {"type": "string", "enum": ["cover", "sign"]}, "sign": SIGN_ENUM,
             "image_prompt": S,   # English scene for the AI image; never text, logos or real people
+            "stock_query": S,    # English query for the free photo libraries (Pixabay/Pexels), tried before AI
             "caption": S,        # Serbian one-liner printed on the card above the image (meme style)
             "alt_text": S}, "required": ["slot", "image_prompt", "caption", "alt_text"]}},
         "social_teaser": S, "disclaimer": S,
