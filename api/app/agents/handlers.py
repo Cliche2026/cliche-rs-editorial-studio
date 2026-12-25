@@ -712,7 +712,7 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                                                              "link_status", "no_link_reason", "status", "links") if p.get(k)}
                                      for p in ex.get("products") or [] if isinstance(p, dict)]
         payload["citations"] = [{k: c[k] for k in ("domain", "url", "sentence", "paragraph", "maybe_redundant")}
-                                for c in ex.get("citations") or []]
+                                for c in ex.get("citations") or [] if not c.get("removed_repeat")]   # only what the text has
     note = ("Ocene daj na skali 0–100. Interni linkovi smeju biti samo iz internal_link_candidates; "
             "ako lista postoji a tekst nema link, predloži konkretan link iz nje.")
     if a["kind"] == "horoscope" and (v["extra"] or {}).get("period") == "weekly":

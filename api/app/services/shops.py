@@ -33,14 +33,16 @@ COMPARISON_HOSTS = {"lori.rs"}
 
 BEAUTY_CATEGORIES = {"lepota"}
 BEAUTY_WORDS = re.compile(
-    r"\b(kozmeti|dermokozmeti|šmink|smink|maskar|ruž|ruz|ajlajner|olovk[ae] za oči|puder|korektor|rumenil|senk[ae]|"
-    r"parfem|toaletn|serum|krem|losion|tonik|piling|maska za|nega (lica|kože|koze|tela|kose)|šampon|sampon|regenerator|"
-    r"spf|zaštit[ae] od sunca|lak za nokte)", re.I)
+    r"\b(?:kozmetik\w*|dermokozmetik\w*|šmink\w*|smink\w*|make-?up\w*|maskar\w*|ruž(?:evi|eve|em|a)? za usne|karmin\w*|"
+    r"ajlajner\w*|eyeliner\w*|olovk\w* za oči|puder\w*|korektor\w*|rumenil\w*|senk\w* za oči|parfem\w*|toaletn\w* vod\w*|"
+    r"serum\w*|krem(?:a|e|u|om|ama)?|losion\w*|piling\w*|maska za (?:lice|kosu|oči)|balzam\w* za usne|dezodorans\w*|"
+    r"neg\w* (?:lica|kože|koze|tela|kose|usana)|negova\w*|šampon\w*|sampon\w*|regenerator\w*|spf\b|zaštit\w* od sunca|"
+    r"lak\w* za nokte)\b", re.I)
 
 
 def _host(h: str) -> str:
     h = (h or "").strip().lower()
-    h = re.sub(r"^https?://", "", h).split("/")[0]
+    h = re.sub(r"^https?://", "", h).split("/")[0].strip(",; ")
     return h.removeprefix("www.")
 
 

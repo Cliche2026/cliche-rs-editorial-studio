@@ -4,6 +4,7 @@ leaves the visible text (its record stays); headlines do not start with a number
 outside page is opened (link checks answer through a stub)."""
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import db
@@ -143,3 +144,68 @@ def test_owner_edits_the_list_in_settings_and_sees_the_list_in_use(owner):
     r = c.put("/api/settings/domestic_shops", headers=hdr, json={"value": [{"host": "sephora.rs", "kind": "parfimerija"}]})
     assert r.status_code == 200
     assert c.get("/api/settings", headers=hdr).json()["domestic_shops_in_use"] == [{"host": "sephora.rs", "kind": "parfimerija"}]
+
+
+# ------------------------------------------------------------------ independent review 2026-12-25 (N1–N5)
+B = "https://www.benu.rs/vichy"
+C = "https://www.drmax.rs/vichy"
+CV, CB, CC = f"[vichy.rs]({VICHY})", f"[benu.rs]({B})", f"[drmax.rs]({C})"
+LEAD = f"[Vichy Minéral 89]({VICHY}) je lagan "
+
+
+@pytest.mark.parametrize("group, left", [
+    (f"({CV}, {CB})", f"({CB})"),                    # repeated first
+    (f"({CB}, {CV})", f"({CB})"),                    # repeated last
+    (f"({CB}; {CV})", f"({CB})"),                    # semicolon
+    (f"({CB}, {CV}, {CC})", f"({CB}, {CC})"),        # repeated in the middle
+    (f"({CV}, {CV})", ""),                           # all repeated: the brackets go too
+])
+def test_citation_groups_lose_only_the_repeat_with_its_separator(group, left):
+    out, removed = products.drop_repeated(LEAD + group + ".")
+    assert out == (LEAD + left).rstrip() + "." and removed
+
+
+def test_citation_that_is_part_of_a_sentence_stays():
+    body = f"{LEAD}i prema sajtu {CV} brzo se upija."
+    assert products.drop_repeated(body) == (body, [])
+
+
+def test_positions_match_the_citations_list():
+    body = f"{LEAD}({CB}, {CV}) i ({CV})."
+    out, removed = products.drop_repeated(body)
+    cites = products.citations(body)
+    assert out == f"{LEAD}({CB}) i." and removed == [1, 2]
+    assert [cites[i]["maybe_redundant"] for i in removed] == [True, True] and not cites[0]["maybe_redundant"]
+
+
+def test_removed_repeat_is_not_shown_to_dusan_nor_counted_as_maybe_redundant(monkeypatch):
+    body = f"{LEAD}({CV}).\n\nDrugi pasus: {LEAD}i ({CB}) pa ({CB}, {CV}) i prema sajtu {CV} jeste."
+    _, v = _write(monkeypatch, _out(body), "serumi")
+    s = v["extra"]["link_summary"]
+    assert s["removed_repeats"] == 3 and s["maybe_redundant"] == 1     # the one in a sentence stays, still a suggestion
+    seen = {}
+    monkeypatch.setattr(h, "run_agent", lambda key, **kw: seen.update(kw) or (_ for _ in ()).throw(RuntimeError("stop")))
+    with pytest.raises(RuntimeError):
+        h.review(str(v["article_id"]))
+    assert len(seen["task"]["article"]["citations"]) == len(v["extra"]["citations"]) - 3
+
+
+@pytest.mark.parametrize("text", ["Kremlj i Moskva zimi", "Kremasta pasta sa pečurkama", "Džin tonik za leto",
+                                  "Ružičasta moda ove jeseni", "Senke rata u filmu", "Maska za telefon"])
+def test_beauty_words_do_not_catch_other_topics(text):
+    assert not shops.is_beauty("lifestyle", text)
+
+
+@pytest.mark.parametrize("text", ["Eyeliner u boji", "Makeup za praznike", "Kako da negu kože prilagodiš zimi",
+                                  "Negovati usne zimi", "Balzam za usne", "Dezodorans bez aluminijuma", "Krema za ruke"])
+def test_beauty_words_catch_beauty_topics_outside_the_category(text):
+    assert shops.is_beauty("lifestyle", text)
+
+
+def test_host_written_with_a_comma_is_cleaned():
+    db.set_setting("domestic_shops", [{"host": "sephora.rs,", "kind": "parfimerija"}])
+    assert shops.domestic_shops() == [{"host": "sephora.rs", "kind": "parfimerija"}]
+
+
+def test_number_title_example_in_the_guide_carries_the_note():
+    assert "broj na početku nije obavezan" in WRITER

@@ -455,35 +455,73 @@ def citations(body_md: str, checked: dict | None = None) -> list[dict]:
 def drop_repeated(body_md: str) -> tuple[str, list[int]]:
     """Owner 2026-12-22/25: a search citation (a link whose words are a domain, usually "([vichy.rs](url))") that leads to
     the SAME page already linked earlier in the same paragraph, typically the product's own link, is a repeat: it leaves
-    the visible text, with its parentheses. Its record stays in extra.citations (citations() of the text before this,
-    maybe_redundant). The same domain is not the same page: other citations stay, and so does any address that is not safe
-    as it is (it must stay visible for the owner's look, round 4). Returns the text and the positions (counted from 0, in
+    the visible text. Only citations in brackets go, the way search writes them: "([a.rs](A), [b.rs](B))" loses one
+    member with its comma or semicolon, and the brackets only when nothing is left in them. A citation that is part of a
+    sentence ("prema sajtu [a.rs](A)") stays as it is, and so does any address that is not safe as it is (it must stay
+    visible for the owner's look, round 4). The same domain is not the same page: other citations stay. Its record stays
+    in extra.citations (citations() of the text before this). Returns the text and the positions (counted from 0, in
     the order citations() lists them) of the citations taken out."""
     out, removed, pos, k = [], [], 0, -1
     for s, e, par in _paragraphs(body_md):
         out.append(body_md[pos:s])
-        seen: set[str] = set()
-        pieces, last = [], 0
-        for m in LINK.finditer(par):
+        links = list(LINK.finditer(par))
+        drop, index, seen = set(), {}, set()
+        for j, m in enumerate(links):
             n = norm(m.group(2))
-            cite = bool(DOMAIN_TEXT.match(m.group(1).strip()))
-            k += cite
-            if cite and n in seen and not url_findings(m.group(2))[0]:
-                a, b = m.start(), m.end()
-                if par[a - 1:a] == "(" and par[b:b + 1] == ")":
-                    a, b = a - 1, b + 1
+            if DOMAIN_TEXT.match(m.group(1).strip()):
+                k += 1
+                index[j] = k
+                if n in seen and not url_findings(m.group(2))[0]:
+                    drop.add(j)
+            seen.add(n)
+        # bracket groups made only of citations: "(" link [ ,; link ]* ")"
+        groups, j = [], 0
+        while j < len(links):
+            a = links[j].start()
+            pre = par[:a].rstrip(" \t")
+            if j in index and pre.endswith("("):
+                members, b, ok = [j], links[j].end(), False
+                while True:
+                    rest = par[b:]
+                    gap = len(rest) - len(rest.lstrip(" \t"))
+                    c = par[b + gap:b + gap + 1]
+                    if c == ")":
+                        ok, b = True, b + gap + 1
+                        break
+                    nxt = members[-1] + 1
+                    if c in (",", ";") and nxt < len(links) and nxt in index and \
+                            not par[b + gap + 1:links[nxt].start()].strip():
+                        members.append(nxt)
+                        b = links[nxt].end()
+                        continue
+                    break
+                if ok:
+                    groups.append((len(pre) - 1, b, members))
+                    j = members[-1] + 1
+                    continue
+            j += 1
+        pieces, last = [], 0
+        for g0, g1, members in groups:
+            gone = [x for x in members if x in drop]
+            if not gone:
+                continue
+            kept = [x for x in members if x not in drop]
+            if kept:
+                sep = next((ch for ch in par[links[members[0]].end():g1] if ch in ",;"), ",")
+                text = "(" + f"{sep} ".join(links[x].group(0) for x in kept) + ")"
+                a = g0
+            else:
+                text, a = "", g0
                 while a > 0 and par[a - 1] in " \t":
                     a -= 1
-                pieces.append(par[last:a])
-                last = b
-                removed.append(k)
-                continue
-            seen.add(n)
+            pieces.append(par[last:a] + text)
+            last = g1
+            removed += [index[x] for x in gone]
         pieces.append(par[last:])
         out.append("".join(pieces))
         pos = e
     out.append(body_md[pos:])
-    return "".join(out), removed
+    return "".join(out), sorted(removed)
 
 
 def summary(prods: list[dict], cites: list[dict]) -> dict:
@@ -493,7 +531,8 @@ def summary(prods: list[dict], cites: list[dict]) -> dict:
         counts[p.get("status", "bez_linka")] = counts.get(p.get("status", "bez_linka"), 0) + 1
     warn = sum(1 for p in prods if p.get("status") in WARN_STATUSES or (p.get("status") == "bez_linka" and p.get("unreported")))
     return {"by_status": counts, "warnings": warn, "citations": len(cites),
-            "maybe_redundant": sum(1 for c in cites if c["maybe_redundant"]),
+            "maybe_redundant": sum(1 for c in cites if c["maybe_redundant"] and not c.get("removed_repeat")),
+            "removed_repeats": sum(1 for c in cites if c.get("removed_repeat")),
             "citation_warnings": sum(1 for c in cites if (c.get("check") or {}).get("warning"))}
 
 

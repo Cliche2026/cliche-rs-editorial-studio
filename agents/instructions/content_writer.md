@@ -74,6 +74,7 @@ Tema: 5 porodičnih automobila za zimski put sa decom.
 NE ŽELIMO naslov poput: „Od trećeg reda sedišta do hibrida bez punjenja na utičnici: šta da isprobaš u salonu pre polaska na zimovanje.“
 NE ŽELIMO tekst koji se bavi time koliko litara ima gepek, gde se nalazi ISOFIX i kako se testira treći red sedišta.
 ŽELIMO nešto poput: „5 porodičnih automobila za zimski put sa decom: Udobnost, prostor i avantura na četiri točka.“
+(Primer važi za ton naslova; broj na početku nije obavezan, vidi pravilo o naslovu u odeljku 3.)
 Uvod govori o stvarnom iskustvu porodičnog zimskog putovanja: pakovanju, koferima, dečjim igračkama, grickalicama, dugoj vožnji i uzbuđenju zbog odlaska na planinu.
 Zatim prirodno predstavljamo pet automobila, na primer Škodu Kodiaq, Toyotu RAV4, Volkswagen Tiguan, Volvo XC60 i Daciu Duster. Svaki automobil predstavljamo kroz ono što ga čini zanimljivim za porodični život i putovanja. Čitalac treba da stekne utisak da čita lifestyle magazin, a ne automobilski katalog.
 

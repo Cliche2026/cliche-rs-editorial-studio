@@ -64,9 +64,10 @@ function General() {
           stranice za Srbiju nema. Jedan sajt po redu: adresa, pa vrsta (drogerija, parfimerija, apoteka, beauty_prodavnica, distributer).
           Pouzdana prodavnica ne daje pravo na njene fotografije. Sajtovi za poređenje cena (lori.rs) nikad nisu link.</p>
         <textarea className="input font-mono text-xs" rows={8} disabled={!owner}
-          defaultValue={(data.domestic_shops_in_use || []).map((r: any) => `${r.host} ${r.kind}`).join("\n")}
-          onBlur={e => save("domestic_shops", e.target.value.split("\n").map(l => l.trim().split(/\s+/)).filter(p => p[0])
-            .map(p => ({ host: p[0], kind: p[1] || "beauty_prodavnica" })))} />
+          defaultValue={shopsText(data.domestic_shops_in_use)}
+          onBlur={e => { if (e.target.value !== shopsText(data.domestic_shops_in_use))   // saved only when changed
+            save("domestic_shops", e.target.value.split("\n").map(l => l.trim().split(/[\s,;]+/)).filter(p => p[0])
+              .map(p => ({ host: p[0], kind: p[1] || "beauty_prodavnica" }))); }} />
       </Card>
       <Card title="Termini objava (Beograd)" className="lg:col-span-2">
         <p className="text-xs text-[var(--color-muted)] mb-2">Glavni urednik raspoređuje odobrene tekstove u ove termine. Format HH:MM, razdvojeno zarezom.</p>
@@ -76,6 +77,8 @@ function General() {
     </div>
   );
 }
+
+const shopsText = (rows: any[] | undefined) => (rows || []).map((r: any) => `${r.host} ${r.kind}`).join("\n");
 
 function Toggle({ label, hint, on, disabled, onChange }: { label: string; hint?: string; on: boolean; disabled?: boolean; onChange: (v: boolean) => void }) {
   return (
