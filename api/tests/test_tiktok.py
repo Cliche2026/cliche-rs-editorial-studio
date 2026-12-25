@@ -181,3 +181,25 @@ def test_texts_fit_tiktok_limits():
     long = "reč " * 2000
     assert len(tiktok._description({"caption": long, "hashtags": ["a"]}).encode("utf-16-le")) // 2 <= tiktok.DESCRIPTION_MAX
     assert len(tiktok._title({"slides": [{"title": "😀" * 80}]}).encode("utf-16-le")) // 2 <= tiktok.TITLE_MAX
+
+
+def test_oauth_draft_scope_does_not_request_direct_post(monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+    monkeypatch.setattr(tiktok, "write_rotating_secret", lambda *args: None)
+    monkeypatch.setattr(tiktok, "secret", lambda _: "test-client")
+    monkeypatch.setattr(tiktok, "_cfg", lambda: {"post_mode": "MEDIA_UPLOAD"})
+    scopes = parse_qs(urlparse(tiktok.start_oauth()).query)["scope"][0].split(",")
+    assert scopes == ["user.info.basic", "video.upload"]
+    monkeypatch.setattr(tiktok, "_cfg", lambda: {"post_mode": "DIRECT_POST"})
+    assert "video.publish" in parse_qs(urlparse(tiktok.start_oauth()).query)["scope"][0].split(",")
+
+
+def test_basic_profile_uses_basic_scopes_only(monkeypatch):
+    monkeypatch.setattr(tiktok, "_access", lambda: "test-token")
+    def get(url, **kwargs):
+        assert url.endswith("/v2/user/info/")
+        assert kwargs["params"] == {"fields": "open_id,display_name"}
+        assert kwargs["headers"]["Authorization"] == "Bearer test-token"
+        return R(200, {"data": {"user": {"open_id": "test", "display_name": "Cliché"}}, "error": {"code": "ok"}})
+    monkeypatch.setattr(tiktok.httpx, "get", get)
+    assert tiktok.basic_profile()["display_name"] == "Cliché"

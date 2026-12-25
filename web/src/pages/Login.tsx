@@ -33,6 +33,10 @@ export default function Login({ onLogin }: { onLogin: (u: any) => void }) {
         </> : <div><label className="label">{t("code2fa")}</label><input className="input text-center text-2xl tracking-[0.4em]" inputMode="numeric" autoFocus value={code} onChange={e => setCode(e.target.value)} /></div>}
         <ErrorBox error={err} />
         <button className="btn btn-primary w-full justify-center" disabled={busy}>{t("login")}</button>
+        <nav aria-label="Legal documents" className="text-center text-xs text-[var(--color-muted)] flex justify-center gap-4 pt-3">
+          <a href="/terms.html" className="underline">Terms of Service</a>
+          <a href="/privacy.html" className="underline">Privacy Policy</a>
+        </nav>
       </form>
     </div>
   );
