@@ -294,6 +294,11 @@ AGENT_UPGRADES += [   # owner 2026-12-25 (kept apart from the list above so para
     ("content_writer", "Beauty: domaće prodavnice i apoteke, bez ponovljenih linkova, naslovi bez sistematskih brojeva — 2026-12-25"),
     ("quality_control", "Beauty: linija, nijansa, koncentracija i zapremina; domaća prodavnica kao link — 2026-12-25"),
 ]
+AGENT_UPGRADES += [   # owner 2026-12-25: permanent upgrade of the agents and one-click revision
+    ("content_writer", "Urednički ugao, najmanje tri preporuke, čist vidljiv tekst, kompletna revizija — 2026-12-25"),
+    ("quality_control", "Poređenje sa prethodnom verzijom, tri preporuke, sitne napomene bez plaćene dorade — 2026-12-25"),
+    ("horoscope", "Revizija popravlja postojeći horoskop, ne piše novi — 2026-12-25"),
+]
 UPGRADES_APPLIED = "agent_upgrades_applied"
 
 

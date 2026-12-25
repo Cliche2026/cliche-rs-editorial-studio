@@ -12,10 +12,11 @@ from ..adapters import notify
 from ..adapters.base import is_live
 from ..services import (brand_store, budget, canva_masters, checks, cover, cover_art, dedupe, ephemeris, images, master_look,
                        photo_checks, product_match, product_sources, products, renderer, rss, storage)
+from ..services import revision
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
-from .schemas import HOROSCOPE_WEEKLY
+from .schemas import HOROSCOPE, HOROSCOPE_WEEKLY, horoscope_revision
 
 TZ = ZoneInfo("Europe/Belgrade")
 
@@ -294,7 +295,8 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
         if qr:
             feedback.append({"from": "quality_control", "summary": qr["summary"], "issues": qr["issues"]})
         for a in db.all("select comment from approvals where article_id = %s and decision = 'revision_requested' order by created_at desc limit 3", [article["id"]]):
-            feedback.append({"from": "owner", "comment": a["comment"]})
+            if (a["comment"] or "").strip():   # "Traži izmene" without a comment: the permanent rules apply (2026-12-25)
+                feedback.append({"from": "owner", "comment": a["comment"]})
     links = internal_link_candidates(topic["headline"] if topic else t["brief"].get("brief", ""), cat["name_sr"] if cat else None)
     prod = db.setting("production", {}) or {}
     # owner 2026-12-15: most texts promote brands and their products, with links; the writer finds the pages on the web
@@ -307,6 +309,17 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     earlier: set[str] = set()       # pages the earlier version already used and checked (sources, product links)
     earlier_sources: set[str] = set()
     if previous and article:
+        # owner 2026-12-25: „Traži izmene“ is a complete editorial revision by the permanent rules; her remark, when she
+        # wrote one, comes first. Dušan's round after it only settles his remarks, so it searches less.
+        rev, limits = revision.active(article), revision.cfg()
+        by_owner = t["assigned_by"] == "owner"
+        task["revision"] = {"kind": "kompletna urednička revizija" if by_owner else "dorada po primedbama kontrole kvaliteta",
+                            "owner_comment": (rev or {}).get("comment", ""),
+                            "rules": "odeljak „Revizija postojećeg teksta“ u instrukcijama"}
+        if web:
+            web["max_calls"] = min(web["max_calls"], limits["max_searches" if by_owner else "round_searches"])
+            task["web_search"] = bool(web["max_calls"])
+            web = web if web["max_calls"] else None
         prev_extra = prev["extra"] or {}
         task["previous_products"] = prev_extra.get("products", [])
         # owner 2026-12-21: a revision of an existing text keeps what was already researched. Its sources stay
@@ -328,7 +341,7 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                         mock_context={"brief": t["brief"].get("brief", ""), "topic": topic, "category": cat["name_sr"] if cat else None,
                                       "sources": external, "feedback": feedback}, workflow_execution_id=execution_id,
                         # first draft of a task: if saving failed after a paid call, the retry reuses that text
-                        idempotency_key=None if article else f"writer:{task_id}:draft", web_search=web)
+                        idempotency_key=f"writer:{task_id}:{'revision' if article else 'draft'}", web_search=web)
     except (AgentUnavailable, budget.BudgetBlocked) as e:  # a limit, not a failure: the task waits for the next run
         db.exec("update tasks set status = 'pending', attempts = greatest(attempts - 1, 0), last_error = %s where id = %s",
                 [str(e)[:500], task_id])
@@ -342,24 +355,36 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     found_n = {products.norm(u) for u in found}
     keep = {s.get("url") for s in external if isinstance(s, dict) and s.get("url")} | {x["url"] for x in links}
     report: dict = {}
+    # owner 2026-12-25: subtitle and intro follow the same link rules as the body, so all three are checked together
+    parts = [o.get("subtitle") or "", o.get("intro") or "", o["body_md"]]
     if res.simulated:   # test mode never opens outside pages
-        body, prods, kept, link_notes = o["body_md"], products.offline(o.get("products") or []), [], []
+        prods, kept, link_notes = products.offline(o.get("products") or []), [], []
     else:
-        body, prods, kept, link_notes = products.verify(o["body_md"], o.get("products") or [], keep=keep, found=found,
-                                                        media=images.media_hosts(), report=report,
-                                                        comparison=shops.comparison_hosts())
-    # owner 2026-12-18/19: the search's citations stay in the text; their source, context and check are kept beside it
-    cites = products.citations(body, report.get("links"))
-    # owner 2026-12-25: a citation repeating the page already linked in its paragraph leaves the visible text; its
-    # record (source, sentence, check) stays here
-    body, repeated = products.drop_repeated(body)
-    for i in repeated:
-        cites[i]["removed_repeat"] = True
+        whole, prods, kept, link_notes = products.verify(FIELD_BREAK.join(parts), o.get("products") or [], keep=keep, found=found,
+                                                         media=images.media_hosts(), report=report,
+                                                         comparison=shops.comparison_hosts())
+        parts = whole.split(FIELD_BREAK)
+    # owner 2026-12-25: what the reader sees has no domains in brackets, bare addresses, tracking parameters or repeated
+    # links; every citation's record (source, sentence, check) stays here for Dušan, Nina and the owner
+    shown, cites, tidied = products.tidy_visible(dict(zip(("subtitle", "intro", "body_md"), parts)), report.get("links"))
+    body = shown["body_md"]
+    kept = sorted({products.strip_tracking(u) for u in kept})
+    for p in prods:
+        p.update({k: products.strip_tracking(p[k]) for k in ("url", "shop_url") if p.get(k)})
     extra = {"products": prods, "verified_links": kept, "link_check": link_notes,
              "web_searches": (o.get("_web") or {}).get("searches", 0), "citations": cites,
              "link_summary": products.summary(prods, cites), "link_network": report.get("network"),
+             **({"visible_cleanup": tidied} if tidied else {}),
+             **({"recommendations_note": o["recommendations_note"][:400]} if o.get("recommendations_note") else {}),
              **({"article_format": o["article_format"]} if o.get("article_format") else {})}
     with db.tx() as c:
+        if article and previous:
+            now_ = c.execute("select current_version_id from articles where id = %s for update", [article["id"]]).fetchone()
+            if now_["current_version_id"] != article["current_version_id"]:
+                # she changed the text herself while Milica was writing: her version stays (owner 2026-12-25)
+                c.execute("""update tasks set status = 'cancelled', last_error = 'tekst je u međuvremenu izmenjen; tvoja verzija ostaje'
+                             where id = %s""", [task_id])
+                return {"run_id": res.run_id, "article_id": str(article["id"]), "skipped": "newer version"}
         if not article:
             article = c.execute("""insert into articles(kind, title, category_id, section_id, topic_id, task_id, state, is_test)
                                    values ('article', %s, %s, %s, %s, %s, 'writing', %s) returning *""",
@@ -378,13 +403,16 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
                      intro, body_md, category_id, tags, seo_title, meta_description, slug, sources, internal_links,
                      visual_brief, social_angle, extra, change_note)
                      values (%s, 0, 'agent', 'content_writer', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                  [article["id"], res.run_id, o["headline"], o.get("subtitle", ""), o.get("intro", ""), body,
+                  [article["id"], res.run_id, o["headline"], shown["subtitle"], shown["intro"], body,
                    t["category_id"], o.get("tags", [])[:12], o.get("seo_title", ""), o.get("meta_description", ""),
                    slugify(o.get("slug") or o["headline"]), _j(verified_sources), _j(o.get("internal_links", [])),
                    o.get("visual_brief", ""), o.get("social_angle", ""), _j(extra), o.get("revision_notes", "") or "Nacrt"])
         c.execute("update articles set state = 'qc_review' where id = %s", [article["id"]])
         c.execute("update tasks set status = 'done', last_error = null where id = %s", [task_id])
     return {"run_id": res.run_id, "article_id": str(article["id"]), "simulated": res.simulated}
+
+
+FIELD_BREAK = "\n\n\x1e\n\n"     # between subtitle, intro and body while their links are checked together
 
 
 def _j(x):
@@ -492,7 +520,7 @@ def _clean_weekly(o: dict, site: list[dict]) -> dict:
 
 def produce_horoscope(period: str, day: date, *, task_id: str | None = None, trigger: str = "workflow",
                       user_id: str | None = None, force: bool = False, is_test: bool = False,
-                      execution_id: str | None = None) -> dict:
+                      execution_id: str | None = None, revision_of: dict | None = None) -> dict:
     existing = db.one("""select a.id from articles a join article_versions v on v.id = a.current_version_id
                          where a.kind = 'horoscope' and v.extra->>'period' = %s and v.extra->>'date' = %s
                            and a.state <> 'rejected'""", [period, day.isoformat()])
@@ -514,11 +542,19 @@ def produce_horoscope(period: str, day: date, *, task_id: str | None = None, tri
                      "month": MONTHS_SR[day.month - 1], "recent_weekly": prev,
                      "visual_style_suggestion": WEEKLY_STYLES[(WEEKLY_STYLES.index(last) + 1) % len(WEEKLY_STYLES)],
                      "max_sign_visuals": MAX_SIGN_VISUALS})
+    if revision_of:   # owner 2026-12-25: a revision improves the horoscope that exists, it does not write another one
+        task["revision"] = revision_of
+        if url := (revision_of["previous"].get("theme") or {}).get("related_url"):
+            site = site + [{"kind": "tema prethodne verzije", "title": "", "url": url}]
     res = run_agent("horoscope", task=task, external=site or None, trigger=trigger, user_id=user_id, is_test=is_test, task_id=task_id,
                     task_kind="horoscope_daily" if period == "daily" else "horoscope", priority=1,
-                    knowledge_query="horoskop ton", mock_context={"period": period, "date": day.isoformat(), "ephemeris": eph, "site_topics": site},
-                    idempotency_key=None if (force or is_test) else f"horoscope:{period}:{day.isoformat()}",
-                    workflow_execution_id=execution_id, schema_override=HOROSCOPE_WEEKLY if weekly else None)
+                    knowledge_query="horoskop ton", mock_context={"period": period, "date": day.isoformat(), "ephemeris": eph, "site_topics": site,
+                                                                "revision": revision_of},
+                    idempotency_key=f"horoscope-revision:{revision_of['id']}" if revision_of else
+                    None if (force or is_test) else f"horoscope:{period}:{day.isoformat()}",
+                    workflow_execution_id=execution_id,
+                    schema_override=horoscope_revision(HOROSCOPE_WEEKLY if weekly else HOROSCOPE) if revision_of
+                    else HOROSCOPE_WEEKLY if weekly else None)
     o = _clean_weekly(res.output, site) if weekly else res.output
     if is_test:
         return {"run_id": res.run_id, "preview": o}
@@ -712,7 +748,20 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                                                              "link_status", "no_link_reason", "status", "links") if p.get(k)}
                                      for p in ex.get("products") or [] if isinstance(p, dict)]
         payload["citations"] = [{k: c[k] for k in ("domain", "url", "sentence", "paragraph", "maybe_redundant")}
-                                for c in ex.get("citations") or [] if not c.get("removed_repeat")]   # only what the text has
+                                for c in ex.get("citations") or [] if not c.get("removed_repeat")]
+        # sources taken out of the visible text (owner 2026-12-25): still the evidence for the sentence they stood in
+        for x, c in zip(payload["citations"], [c for c in ex.get("citations") or [] if not c.get("removed_repeat")]):
+            x["in_text"] = not c.get("removed_display")
+        if ex.get("recommendations_note"):
+            payload["recommendations_note"] = ex["recommendations_note"]
+    rev = revision.active(a)
+    before = None
+    if v["author_kind"] == "agent" and v["version_no"] > 1:
+        # owner 2026-12-25: Dušan compares with the text before the revision and says whether it is really better
+        before = db.one("""select headline, subtitle, intro, body_md from article_versions
+                           where article_id = %s and (id = %s or (%s::uuid is null and version_no < %s))
+                           order by version_no desc limit 1""",
+                        [article_id, (rev or {}).get("from_version_id"), (rev or {}).get("from_version_id"), v["version_no"]])
     note = ("Ocene daj na skali 0–100. Interni linkovi smeju biti samo iz internal_link_candidates; "
             "ako lista postoji a tekst nema link, predloži konkretan link iz nje.")
     if a["kind"] == "horoscope" and (v["extra"] or {}).get("period") == "weekly":
@@ -723,6 +772,8 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     res = run_agent("quality_control", task={"article": payload,
                                              "automatic_checks_failed": [d for d in det if not d["ok"]],
                                              "note": note,
+                                             **({"previous_version": before, "owner_comment": (rev or {}).get("comment", "")}
+                                                if before else {}),
                                              "revision_count": a["revision_count"]},
                     external=v["sources"], trigger=trigger, user_id=user_id, task_kind="qc", priority=2,
                     knowledge_query="pravopis stil Cliché", mock_context={"version": payload, "checks": det},
@@ -754,7 +805,17 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                                              "ili ispravka kroz „Izmeni tekst“. Pogledaj „Brendovi i proizvodi u tekstu“.")
             elif doubts:
                 link_meta["qc_link_note"] = ("Preporuka kontrole je zadržana i dorada ide: " + "; ".join(doubts[:3]) + ".")
+    if before and isinstance(o.get("revision_review"), dict):
+        link_meta["revision_review"] = {**o["revision_review"], "version_id": str(v["id"])}
+    # owner 2026-12-25: small remarks alone never start another paid round; Dušan's "revise" is recorded and shown
+    if rec == "revise" and not hold and not checks.blocking(det) and \
+            not any(isinstance(i, dict) and i.get("severity") in ("medium", "high") for i in o.get("issues") or []):
+        hold = True
+        link_meta["qc_note"] = "Dušan ima samo sitne primedbe, pa plaćena dorada nije pokrenuta sama: " + (o.get("summary") or "")
+    serious = "; ".join(str(i.get("problem") or "")[:200] for i in o.get("issues") or [] if isinstance(i, dict) and i.get("severity") == "high")
+    # a revision she asked for goes back to Milica at most auto_rounds times; a first draft keeps qc_max_revisions
     max_rev = int(db.setting("qc_max_revisions", 2))
+    again = rev["rounds"] < revision.cfg()["auto_rounds"] if rev else a["revision_count"] < max_rev
     with db.tx() as c:
         c.execute("""insert into quality_reviews(article_version_id, run_id, scores, issues, deterministic_checks, risk_level,
                      recommendation, blocking, summary) values (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
@@ -769,8 +830,11 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             # Dušan's "revise" is recorded unchanged; only the paid revision waits for the owner (note above)
             c.execute("update articles set state = 'visuals' where id = %s", [article_id])
             nxt = "visuals"
-        elif rec == "revise" and a["revision_count"] < max_rev:
+        elif rec == "revise" and again:
             c.execute("update articles set state = 'revision', revision_count = revision_count + 1 where id = %s", [article_id])
+            if rev:
+                c.execute("update articles set meta = jsonb_set(meta, '{revision,rounds}', to_jsonb(%s::int)) where id = %s",
+                          [rev["rounds"] + 1, article_id])
             if a["kind"] == "article":
                 c.execute("""insert into tasks(agent_key, kind, category_id, brief, priority, article_id, topic_id, assigned_by, is_test)
                              values ('content_writer', 'revision', %s, %s, 2, %s, %s, 'quality_control', %s)""",
@@ -782,12 +846,16 @@ def review(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             # with QC's remaining remarks shown at approval
             c.execute("update articles set state = 'visuals', meta = meta || %s where id = %s",
                       [_j({"qc_note": "Kontrola kvaliteta posle " + str(a["revision_count"]) + " revizije i dalje ima primedbe: "
-                           + (o.get("summary") or "")}), article_id])
+                           + (o.get("summary") or ""),
+                           # a serious problem (facts, health, legal) stays visible beside her decision
+                           **({"qc_warning": "Ozbiljan problem koji traži tvoju odluku: " + serious} if serious else {})}), article_id])
             nxt = "visuals"
         else:
             # owner's rule (2026-12-11): no decisions mid-way. Even a "reject" or a blocking check after the revisions
             # goes on into the full package, with a clear warning; the owner decides once, on the finished package.
             why = "; ".join(d["message"] for d in det if not d["ok"] and d["severity"] == "high") or (o.get("summary") or "")
+            if serious:   # what Dušan found himself is shown too, not only the automatic check
+                why = "; ".join(x for x in (why, serious) if x)
             c.execute("update articles set state = 'visuals', meta = meta || %s where id = %s",
                       [_j({"qc_warning": f"Kontrola kvaliteta ne preporučuje objavu ({rec}): {why}"}), article_id])
             nxt = "visuals"
@@ -799,24 +867,48 @@ def revise_horoscope(article_id: str) -> dict:
     a = db.one("select a.*, v.extra from articles a join article_versions v on v.id = a.current_version_id where a.id = %s", [article_id])
     day = date.fromisoformat(a["extra"]["date"])
     weekly = a["extra"]["period"] == "weekly"
-    res = produce_horoscope(a["extra"]["period"], day, force=True, is_test=True)
+    if a["state"] != "revision":
+        return {"article_id": article_id, "skipped": "already handled"}
+    # owner 2026-12-25: until now the whole horoscope was written again from nothing, without anyone's remarks. The
+    # agent gets the text that exists, Dušan's findings and her comment, and changes only what they ask for.
+    old = db.one("select id, headline, intro, extra from article_versions where id = %s", [a["current_version_id"]])
+    qr = db.one("select issues, summary from quality_reviews where article_version_id = %s order by created_at desc limit 1", [old["id"]])
+    rev = revision.active(a)
+    ask = {"id": f"{old['id']}:{(rev or {}).get('id', 'qc')}:{(rev or {}).get('rounds', 0)}",
+           "previous": {"headline": old["headline"], "intro": old["intro"],
+                        **{k: old["extra"][k] for k in ("signs", "theme", "spotlight", "visual_style", "visuals") if old["extra"].get(k)}},
+           "quality_control": {"summary": qr["summary"], "issues": qr["issues"]} if qr else None,
+           "owner_comment": (rev or {}).get("comment", "")}
+    res = produce_horoscope(a["extra"]["period"], day, force=True, is_test=True, revision_of=ask)
     o = res["preview"]
     signs = db.all("select key, name_sr from zodiac_signs order by ord")
     with db.tx() as c:
         # only from 'revision': another production run may already have handled this article
-        if not c.execute("update articles set state = 'writing' where id = %s and state = 'revision' returning id", [article_id]).fetchone():
+        # and only on the version it was written for: a text she changed or restored in the meantime stays hers
+        if not c.execute("""update articles set state = 'writing' where id = %s and state = 'revision' and current_version_id = %s
+                            returning id""", [article_id, old["id"]]).fetchone():
             return {"article_id": article_id, "skipped": "already handled"}
-        cur = c.execute("select * from article_versions where id = %s", [a["current_version_id"]]).fetchone()
-        extra = {**cur["extra"], "signs": o["signs"], "disclaimer": o["disclaimer"]}
-        if weekly:   # a revised weekly may change its theme: headline, intro and visuals follow the new text
-            extra.update({k: o.get(k) for k in ("theme", "spotlight", "visual_style", "visuals")})
+        cur = c.execute("select * from article_versions where id = %s", [old["id"]]).fetchone()
+        # the period, the date, the concept and every part the agent did not name as changed stay word for word
+        ex, changed = cur["extra"], set(o.get("changed_parts") or [])
+        signs_now = {k: (o["signs"].get(k) if k in changed else ex["signs"].get(k)) or ex["signs"].get(k) or o["signs"][k] for k in o["signs"]}
+        headline = o["headline"] if weekly and "headline" in changed else cur["headline"]
+        intro = (o.get("intro") if "intro" in changed else cur["intro"]) or cur["intro"]
+        extra = {**ex, "signs": signs_now, "disclaimer": o["disclaimer"]}
+        if weekly:
+            for k in ("theme", "spotlight"):
+                if k in changed and o.get(k):
+                    extra[k] = o[k]
+            if "theme" in changed:   # only another theme needs other pictures
+                extra.update({k: o.get(k) for k in ("visual_style", "visuals")})
+        whole = {**o, **{k: extra[k] for k in ("signs", "theme", "spotlight") if extra.get(k)},
+                 "astro_context": ex.get("astro_context") or o.get("astro_context") or ""}
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_agent_key, run_id, headline, intro, body_md,
                      category_id, tags, seo_title, meta_description, slug, extra, social_angle, visual_brief, change_note)
-                     values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'Revizija')""",
-                  [article_id, res["run_id"], o["headline"] if weekly else cur["headline"], o.get("intro") if weekly else cur["intro"],
-                   _horoscope_body({**o, "astro_context": o.get("astro_context") or cur["extra"].get("astro_context", "")}, signs, weekly),
-                   cur["category_id"], cur["tags"],
-                   cur["seo_title"], cur["meta_description"], cur["slug"], _j(extra), cur["social_angle"], cur["visual_brief"]])
+                     values (%s,0,'agent','horoscope',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                  [article_id, res["run_id"], headline, intro, _horoscope_body(whole, signs, weekly), cur["category_id"], cur["tags"],
+                   cur["seo_title"], cur["meta_description"], cur["slug"], _j(extra), cur["social_angle"], cur["visual_brief"],
+                   ("Revizija: " + o["revision_notes"][:300]) if o.get("revision_notes") else "Revizija"])
         c.execute("update articles set state = 'qc_review' where id = %s", [article_id])
     return {"article_id": article_id}
 
@@ -2105,6 +2197,13 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
     if hw:   # owner 2026-12-14: the weekly horoscope is humorous, and so are its posts
         art.update({"ton": "šaljiv i duhovit, sa ukusom (nedeljni horoskop)", "tema": (hw.get("theme") or {}).get("title", "")})
     task = {"article": art, "body_excerpt": v["body_md"][:2500]}
+    if rev := revision.active(a):
+        # a revision she asked for makes new posts even when the text is the same (without this the earlier answer of the
+        # same input would only be repeated); her remark counts when it is about the posts
+        task["revision"] = {"id": rev["id"], "owner_comment": rev["comment"] if rev["scope"] in ("social", "full") else "",
+                            "previous_posts": db.all("""select distinct on (channel) channel::text channel, caption from social_posts
+                                                        where article_id = %s and created_at < %s::timestamptz
+                                                        order by channel, created_at desc""", [article_id, rev["requested_at"]])}
     # control of PR 41 (round 2), point 1: the same input to the same agent version reuses its earlier result
     # (no new paid call); a changed text, headline, category or agent version makes a new one
     import hashlib
@@ -2227,6 +2326,7 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         reel["social_note"] = " ".join(social_notes)
     db.exec("""update articles set state = 'awaiting_approval', meta = (meta - 'reel_cover' - 'reel_cover_error' - 'social_note') || %s
                where id = %s""", [_j(reel), article_id])
+    revision.finish(article_id)
     notify_when_all_ready()
     return {"run_id": res.run_id, "social_posts": created}
 

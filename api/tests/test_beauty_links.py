@@ -113,11 +113,12 @@ def test_written_text_keeps_the_record_of_the_removed_repeat_and_every_other_lin
     body = (f"[Vichy Minéral 89]({VICHY}?utm_source=openai) je lagan ([vichy.rs]({VICHY}?utm_source=openai)).\n\n"
             "Hidratacija je važna ([lilly.rs](https://www.lilly.rs/nega-lica?utm_source=openai)).")
     _, v = _write(monkeypatch, _out(body), "serumi")
-    assert f"[Vichy Minéral 89]({VICHY}?utm_source=openai) je lagan." in v["body_md"]           # utm untouched
-    assert "([lilly.rs](https://www.lilly.rs/nega-lica?utm_source=openai))" in v["body_md"]     # another source stays
+    # owner 2026-12-25: tracking parameters and domains in brackets leave the visible text, their records stay
+    assert v["body_md"] == f"[Vichy Minéral 89]({VICHY}) je lagan.\n\nHidratacija je važna."
     cites = v["extra"]["citations"]
     assert [c["domain"] for c in cites] == ["vichy.rs", "lilly.rs"]
     assert cites[0]["removed_repeat"] is True and cites[0]["sentence"] and "removed_repeat" not in cites[1]
+    assert cites[1]["removed_display"] is True and cites[1]["url"].startswith("https://www.lilly.rs/nega-lica")
 
 
 # ------------------------------------------------------------------ instructions, schema, release, settings

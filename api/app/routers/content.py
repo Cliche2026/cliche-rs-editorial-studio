@@ -11,6 +11,7 @@ from ..adapters import notify
 from ..agents import handlers as h
 from ..security import media_url, require
 from ..services import budget, images, master_look, photo_checks, photo_test, products, publishing, renderer, storage
+from ..services import revision as revision_service
 
 router = APIRouter(prefix="/api", tags=["content"])
 
@@ -346,12 +347,31 @@ def reject(aid: str, body: CommentBody, user: dict = Depends(require("approve"))
     return {"ok": True}
 
 
+class RevisionBody(BaseModel):
+    comment: str = ""      # optional (owner 2026-12-25): without it the agents' permanent rules apply in full
+    scope: str = "full"    # full | text | photos | social
+
+
 @router.post("/articles/{aid}/revision")
-def revision(aid: str, body: CommentBody, user: dict = Depends(require("approve"))):
-    if not body.comment.strip():
-        raise HTTPException(400, "comment_required")
-    _guard(publishing.request_revision, aid, user, body.comment)
-    return {"ok": True}
+def revision(aid: str, body: RevisionBody, user: dict = Depends(require("approve"))):
+    return {"ok": True, **_guard(publishing.request_revision, aid, user, body.comment, body.scope)}
+
+
+@router.get("/articles/{aid}/revision-estimate")
+def revision_estimate(aid: str, user: dict = Depends(require("approve"))):
+    """What each kind of revision usually costs and the upper figure. Free: nothing is started."""
+    return _guard(revision_service.estimate, aid)
+
+
+@router.post("/articles/{aid}/revision/cancel")
+def cancel_revision(aid: str, user: dict = Depends(require("approve"))):
+    return {"ok": True, **_guard(revision_service.cancel, aid, user)}
+
+
+@router.post("/articles/{aid}/versions/{vid}/restore")
+def restore_version(aid: str, vid: str, user: dict = Depends(require("edit_content"))):
+    """„Vrati ovu verziju“: a new version copied from an earlier one. Free, no agent; the history keeps everything."""
+    return {"ok": True, **_guard(publishing.restore_version, aid, user, vid)}
 
 
 @router.post("/articles/{aid}/regenerate-visuals")
@@ -568,7 +588,10 @@ def link_check(aid: str, user: dict = Depends(require("edit_content"))):
     out = []
     for p in prods:   # a link removed when the text was written is not in the text: its earlier status stays
         out.append(by_key.get((p.get("brand"), p.get("name")), p) if p.get("url") else p)
-    cites = products.citations(v["body_md"], report.get("links"))
+    # records of citations taken out of the visible text when it was written stay on the list (owner 2026-12-25)
+    cites = products.citations(v["body_md"], report.get("links")) + [
+        c for c in extra.get("citations") or [] if isinstance(c, dict)
+        and (c.get("removed_repeat") or c.get("removed_display") or c.get("field") in ("intro", "subtitle"))]
     res = {"version_id": str(v["id"]), "checked_at": datetime.now(timezone.utc).isoformat(), "products": out,
            "citations": cites, "summary": products.summary(out, cites), "network": report.get("network"),
            "notes": [n.replace("Uklonjen link", "Link ne prolazi proveru", 1) for n in notes]}

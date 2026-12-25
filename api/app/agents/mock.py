@@ -165,6 +165,11 @@ def _horoscope_weekly(ctx: dict) -> dict:
 
 
 def _horoscope(ctx: dict) -> dict:
+    out = _horoscope_new(ctx)
+    return {**out, "changed_parts": ["ovan"]} if ctx.get("revision") else out
+
+
+def _horoscope_new(ctx: dict) -> dict:
     period = ctx.get("period", "daily")
     if period == "weekly":
         return _horoscope_weekly(ctx)

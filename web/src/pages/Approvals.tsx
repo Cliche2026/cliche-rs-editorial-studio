@@ -8,6 +8,7 @@ import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { PhotoTestButton } from "../components/PhotoTest";
 import { Citations, ProductLinks } from "../components/ProductLinks";
+import { RevisionButton, RevisionNotes } from "../components/Revision";
 import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
 
 export default function Approvals() {
@@ -83,8 +84,8 @@ export function ApprovalDetail() {
             {primary && <div className="mb-6"><img src={primary.url} className="w-full rounded-xl border border-[var(--color-line)]" alt={primary.alt_text} /><ThirdPartyNote a={primary} /></div>}
             <div className="kicker mb-2">{art.section || art.category}</div>
             <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
-            {v.subtitle && <p className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3">{v.subtitle}</p>}
-            {v.intro && <p className="mt-5 text-lg font-medium leading-relaxed">{v.intro}</p>}
+            {v.subtitle && <div className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.subtitle) }} />}
+            {v.intro && <div className="mt-5 text-lg font-medium leading-relaxed prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.intro) }} />}
             <div className="mt-4"><BodyWithImages parts={data.body_parts} body={v.body_md}
               md={(text, k) => <div key={k} className="prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />}
               onRemove={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
@@ -142,7 +143,10 @@ export function ApprovalDetail() {
             <div key={x.id} className="flex flex-wrap items-center gap-3 py-2 border-b border-[var(--color-line)] last:border-0 text-sm">
               <b className="w-10">v{x.version_no}</b><span className="flex-1">{x.author_kind === "human" ? `👤 ${x.author_name}` : `AI · ${x.author_agent_key}`} — {x.change_note}</span>
               <span className="text-xs font-mono text-[var(--color-muted)]">{x.content_hash.slice(0, 10)}</span><span className="text-xs text-[var(--color-muted)]">{dt(x.created_at)}</span>
-              <button className="btn btn-ghost btn-sm" onClick={async () => setViewVersion(await api(`/api/articles/${id}/versions/${x.id}`))}>{t("preview")}</button></div>))}</Card>}
+              <button className="btn btn-ghost btn-sm" onClick={async () => setViewVersion(await api(`/api/articles/${id}/versions/${x.id}`))}>{t("preview")}</button>
+              {can(u, "edit_content") && x.id !== v?.id && !["published", "publishing", "writing"].includes(art.state) && <button className="btn btn-ghost btn-sm" disabled={a.busy}
+                title="Besplatno: pravi novu verziju sa ovim tekstom. Istorija ostaje cela."
+                onClick={() => confirm(`Vratiti verziju ${x.version_no}? Sadašnji tekst ostaje u istoriji.`) && act(`/api/articles/${id}/versions/${x.id}/restore`)}>Vrati ovu verziju</button>}</div>))}</Card>}
           {tab === "log" && <Card>
             <h3 className="text-lg mb-2">Odluke</h3>{data.approvals.length === 0 ? <Empty /> : data.approvals.map((p: any) => <div key={p.id} className="text-sm py-1">{dt(p.created_at)} · <b>{p.decision}</b> · {p.approver} · {CHANNEL_LABELS[p.channel]} {p.valid ? <span className="badge badge-ok">važeće</span> : p.invalidated_reason && <span className="badge">poništeno: {p.invalidated_reason}</span>} {p.comment && `— ${p.comment}`}</div>)}
             <h3 className="text-lg mt-4 mb-2">Objave</h3>{data.jobs.length === 0 ? <Empty /> : data.jobs.map((j: any) => <div key={j.id} className="text-sm py-1">{CHANNEL_LABELS[j.channel]} · <StateBadge s={j.state} /> · {j.mode === "simulated" ? t("simulated") : t("live")} · {dt(j.scheduled_for)} {j.last_error && <span className="text-[var(--color-err)]">{j.last_error}</span>}</div>)}
@@ -150,7 +154,11 @@ export function ApprovalDetail() {
           </Card>}
         </div>
         <aside className="space-y-4 lg:sticky lg:top-4 self-start">
+          {canApprove && art.state === "revision" && <Card title="Revizija čeka početak">
+            <p className="text-xs text-[var(--color-muted)] mb-3">Dok Milica ili horoskop agent ne počne da piše, reviziju možeš da zaustaviš. Tekst ostaje kakav jeste i ništa se ne plaća.</p>
+            <button className="btn btn-ghost btn-sm w-full justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/revision/cancel`)}>Zaustavi reviziju</button></Card>}
           {canApprove && inReview && <Card title="Odluka">
+            <RevisionNotes art={art} v={v} />
             {data.origin && <p className={`text-xs mb-3 ${data.origin.by === "user" || data.origin.by === "schedule" ? "text-[var(--color-muted)]" : "text-[var(--color-err)]"}`}>{data.origin.label}</p>}
             {danger.length > 0 && <div className="text-xs mb-3 rounded-lg border border-[#E8C5BF] bg-[#F8E9E6] text-[#8A3328] px-3 py-2">
               <b>Link sa tajnim podatkom ili privatnom adresom ne sme na portal.</b> Ukloni tajni deo ili zameni link kroz „Izmeni tekst“; original ostaje u zaštićenoj istoriji verzija. Do tada odobrenje nije moguće.
@@ -177,9 +185,9 @@ export function ApprovalDetail() {
               <button className="btn btn-gold justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { publish_now: true, comment, ...confirmBody })}>{t("publishNow")}</button>
               <button className="btn btn-ghost justify-center" disabled={a.busy || danger.length > 0} onClick={() => act(`/api/articles/${id}/approve`, { comment, ...confirmBody })}>Samo odobri (zakaži kasnije)</button>
             </div>
-            <textarea className="input mt-4" rows={3} placeholder="Komentar ili uputstvo za izmene…" value={comment} onChange={e => setComment(e.target.value)} />
+            <textarea className="input mt-4" rows={3} placeholder="Komentar (za izmene nije obavezan)…" value={comment} onChange={e => setComment(e.target.value)} />
             <div className="grid grid-cols-2 gap-2 mt-2">
-              <button className="btn btn-ghost btn-sm justify-center" disabled={a.busy || !comment.trim()} onClick={() => act(`/api/articles/${id}/revision`, { comment })}>{t("revision")}</button>
+              <RevisionButton id={id!} initialComment={comment} onDone={() => { setComment(""); refresh(); }} />
               <button className="btn btn-danger btn-sm justify-center" disabled={a.busy} onClick={() => confirm("Odbiti tekst?") && act(`/api/articles/${id}/reject`, { comment })}>{t("reject")}</button>
             </div>
             <p className="text-xs text-[var(--color-muted)] mt-3">Odobrenje važi samo za ovu tačnu verziju (hash {data.current_hash?.slice(0, 10)}). Svaka izmena teksta ili slike traži novo odobrenje. Objave za mreže odobravaš posebno.</p>

@@ -239,35 +239,29 @@ def reject_article(article_id: str, user: dict, comment: str) -> None:
         db.audit("user", str(user["id"]), "article.rejected", "article", article_id, {"comment": comment}, c)
 
 
-def request_revision(article_id: str, user: dict, comment: str) -> None:
-    with db.tx() as c:
-        a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
-        h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
-        c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision, comment, approver_id)
-                     values ('article', %s, %s, 'website', %s, 'revision_requested', %s, %s)""",
-                  [article_id, a["current_version_id"], h, comment, user["id"]])
-        if a["state"] in ("approved", "scheduled"):
-            c.execute("update publication_jobs set state = 'cancelled' where article_id = %s and state = 'pending'", [article_id])
-            c.execute("update approvals set valid = false, invalidated_reason = 'revision_requested', invalidated_at = now() where article_id = %s and valid", [article_id])
-            c.execute("update articles set state = 'awaiting_approval' where id = %s", [article_id])
-        c.execute("update articles set state = 'revision' where id = %s", [article_id])
-        if a["kind"] == "article":
-            c.execute("""insert into tasks(agent_key, kind, category_id, brief, priority, article_id, topic_id, assigned_by)
-                         values ('content_writer', 'revision', %s, %s, 1, %s, %s, 'owner')""",
-                      [a["category_id"], Jsonb({"brief": "Revizija po zahtevu vlasnika: " + comment}), article_id, a["topic_id"]])
-        db.audit("user", str(user["id"]), "article.revision_requested", "article", article_id, {"comment": comment}, c)
+def request_revision(article_id: str, user: dict, comment: str = "", scope: str = "full") -> dict:
+    from . import revision
+    return revision.request(article_id, user, comment, scope)
 
 
 EDITABLE = ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug")
 
 
-def edit_article(article_id: str, user: dict, changes: dict, note: str = "") -> dict:
-    """Owner edit: new immutable version (author = human), approvals invalidated by the DB, deterministic checks rerun."""
+def edit_article(article_id: str, user: dict, changes: dict, note: str = "", base_version_id: str | None = None) -> dict:
+    """Owner edit: new immutable version (author = human), approvals invalidated by the DB, deterministic checks rerun.
+    base_version_id: „Vrati ovu verziju“ (owner 2026-12-25), the new version is a copy of an earlier one. Free.
+    A revision that has not started yet is stopped: what she wrote herself is never overwritten by a paid rewrite."""
+    from . import revision
     with db.tx() as c:
         a = c.execute("select * from articles where id = %s for update", [article_id]).fetchone()
         if a["state"] in ("publishing", "published"):
             raise ApprovalError("Objavljen tekst se ne menja ovde.")
-        v = c.execute("select * from article_versions where id = %s", [a["current_version_id"]]).fetchone()
+        if a["state"] == "revision":
+            revision.stop(c, a)
+        v = c.execute("select * from article_versions where id = %s and article_id = %s",
+                      [base_version_id or a["current_version_id"], article_id]).fetchone()
+        if not v:
+            raise NotFound("Verzija ne postoji.")
         new = {k: changes.get(k, v[k]) for k in EDITABLE}
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_user_id, headline, subtitle, intro, body_md,
                      category_id, tags, seo_title, meta_description, slug, sources, internal_links, visual_brief, social_angle, extra, change_note)
@@ -278,7 +272,8 @@ def edit_article(article_id: str, user: dict, changes: dict, note: str = "") -> 
         state = c.execute("select state::text from articles where id = %s", [article_id]).fetchone()["state"]
         if state == "awaiting_approval":
             c.execute("update articles set state = 'qc_review' where id = %s", [article_id])
-        db.audit("user", str(user["id"]), "article.edited", "article", article_id, {"fields": [k for k in changes if k in EDITABLE]}, c)
+        db.audit("user", str(user["id"]), "article.restored" if base_version_id else "article.edited", "article",
+                 article_id, {"fields": [k for k in changes if k in EDITABLE], **({"from_version": v["version_no"]} if base_version_id else {})}, c)
     from ..agents.handlers import review
     r = review(article_id, deterministic_only=True)
     with db.tx() as c:
@@ -287,6 +282,15 @@ def edit_article(article_id: str, user: dict, changes: dict, note: str = "") -> 
             c.execute("update articles set state = %s where id = %s",
                       ["awaiting_approval" if r["recommendation"] == "pass" else "needs_human_decision", article_id])
     return r
+
+
+def restore_version(article_id: str, user: dict, version_id: str) -> dict:
+    v = db.one("select id, version_no from article_versions where id = %s and article_id = %s", [version_id, article_id])
+    if not v:
+        raise NotFound("Verzija ne postoji.")
+    if db.val("select current_version_id::text from articles where id = %s", [article_id]) == str(v["id"]):
+        raise ApprovalError("Ova verzija je već aktivna.")
+    return edit_article(article_id, user, {}, f"Vraćena verzija {v['version_no']}", base_version_id=str(v["id"]))
 
 
 def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = None, comment: str = "") -> dict:

@@ -120,8 +120,8 @@ def test_release_makes_one_new_version_and_never_overwrites_owner_edits(owner):
 def test_pilot_list_of_products_passes_and_keeps_every_product_link(monkeypatch):
     v = _write(monkeypatch, _pilot())
     assert v["extra"]["article_format"] == "lista_proizvoda"
-    for brand, name, url in SERUMS:                       # every product link and its utm stay exactly as written
-        assert f"[{brand} {name}]({url})" in v["body_md"]
+    for brand, name, url in SERUMS:                       # every product link stays, without tracking parameters (2026-12-25)
+        assert f"[{brand} {name}]({url.split('?utm_')[0]})" in v["body_md"]
         assert f"### {brand} {name}" in v["body_md"]
     failed = _failed(v)
     assert "length" not in failed and "list_subheadings" not in failed
@@ -237,7 +237,7 @@ def test_revision_keeps_a_checked_product_link_the_site_now_refuses_and_drops_a_
                 answers={"vichy.rs": (None, "403"), "garnier.rs": (False, "404")})
     assert "[Vichy Minéral 89](https://www.vichy.rs/mineral-89)" in v["body_md"]
     assert "garnier.rs" not in v["body_md"] and "Garnier Hyaluronic Aloe Serum" in v["body_md"]
-    assert "[Clarins Double Serum](https://www.clarins.com/double-serum?utm_source=openai)" in v["body_md"]
+    assert "[Clarins Double Serum](https://www.clarins.com/double-serum)" in v["body_md"]   # tracking parameter gone (2026-12-25)
 
 
 def test_new_text_still_drops_a_refused_link_nobody_found(monkeypatch):
@@ -259,7 +259,7 @@ def test_new_text_still_drops_a_refused_link_nobody_found(monkeypatch):
 
 def test_revision_and_control_rules_from_the_owner():
     assert "izvore i linkove izvora iz prethodne verzije koji nisu bili sporni" in WRITER
-    assert "Naslov menjaj samo ako to traže primedbe ili vlasnik" in WRITER
+    assert "Naslov menjaj kada to traži primedba" in WRITER
     assert "klikbejt naslove" in WRITER and "isti obrazac uvoda" in WRITER
     assert "nikad ne potvrđuj činjenicu koju nisi mogao da proveriš" in QC
     assert "Izjava proizvođača nije dokaz" in QC and "model, generaciju i varijantu" in QC

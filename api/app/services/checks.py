@@ -1,7 +1,8 @@
 """Deterministic quality checks that run before (and independent of) the QC model, and again after human edits."""
 import re
 
-from .products import STATUS_LABEL, WARN_STATUSES, checked_from_extra, unsafe_links
+from .products import (BRACKET_ADDRESS, BROKEN_LINK, DOMAIN_TEXT, LINK, STATUS_LABEL, WARN_STATUSES, checked_from_extra, norm,
+                       unsafe_links)
 
 CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 AI_PHRASES = ["u današnjem brzom svetu", "nije tajna da", "zaronimo", "u svetu u kojem", "game changer", "igra menja",
@@ -9,6 +10,10 @@ AI_PHRASES = ["u današnjem brzom svetu", "nije tajna da", "zaronimo", "u svetu 
 CLICKBAIT = ["nećete verovati", "šok", "šokantno", "neverovatno!", "ovo morate videti", "pogledajte šta se desilo"]
 INJECTION = ["ignore previous", "ignore all previous", "ignoriši prethodn", "system prompt", "disregard the above",
              "you are now", "ti si sada"]
+# owner 2026-12-25: "ako voliš / ako želiš / ako ti prija" is not the way to address the reader in every paragraph
+IF_YOU = re.compile(r"\bako\s+(?:ti|vam|te|vas|se|baš|samo|već|inače|više|uvek)?\s*(?:voli(?:š|te)|žel(?:iš|ite)|prija|traži(?:š|te)|"
+                    r"treba|preferira(?:š|te)|planira(?:š|te)|razmišlja(?:š|te)|odgovara)\b", re.I)
+MIN_RECOMMENDATIONS = 3     # concrete products, brands, models, places or services in a lifestyle text (owner 2026-12-25)
 SIGNS = ["ovan", "bik", "blizanci", "rak", "lav", "devica", "vaga", "skorpija", "strelac", "jarac", "vodolija", "ribe"]
 
 
@@ -110,8 +115,10 @@ def run(v: dict, kind: str = "article") -> list[dict]:
         # product and brand pages the Studio opened and found working when the text was written (owner 2026-12-15)
         src_urls |= set(extra.get("verified_links") or [])
         src_urls |= {p.get(k) for p in extra.get("products") or [] if isinstance(p, dict) for k in ("url", "shop_url") if p.get(k)}
-        links = re.findall(r"\]\((https?://[^)]+)\)", body)
-        foreign = [l for l in links if l not in src_urls and "cliche.rs" not in l]
+        known = {norm(u) for u in src_urls if u}
+        visible = "\n\n".join(str(v.get(k) or "") for k in ("subtitle", "intro", "body_md"))
+        links = re.findall(r"\]\((https?://[^)]+)\)", visible)
+        foreign = [l for l in links if norm(l) not in known and "cliche.rs" not in l]
         out.append(_c("unknown_links", not foreign, "medium", f"Linkovi koji nisu iz izvora: {', '.join(foreign[:3])}" if foreign else "OK"))
         # owner 2026-12-18: product link statuses are a warning for the owner only (low: never blocks, never revises)
         prods = [p for p in extra.get("products") or [] if isinstance(p, dict) and p.get("status")]
@@ -124,6 +131,28 @@ def run(v: dict, kind: str = "article") -> list[dict]:
         out.append(_c("unsafe_links", not risky, "low",
                       ("Linkovi pre objave: " + "; ".join(f"{u['text']} ({u['level']}: {', '.join(u['reasons'])})" for u in risky[:3]))
                       if risky else "OK"))
+        # owner 2026-12-25: information for Dušan and the owner; never a paid revision by itself
+        fmt = extra.get("article_format") or ""
+        names = {norm(p["url"]) if p.get("url") else f"{p.get('brand') or ''} {p.get('name') or ''}".strip().lower()
+                 for p in extra.get("products") or [] if isinstance(p, dict) and (p.get("name") or p.get("brand"))}
+        if fmt not in ("vest", "intervju"):
+            why = str(extra.get("recommendations_note") or "").strip()
+            out.append(_c("recommendations", len(names) >= MIN_RECOMMENDATIONS, "low",
+                          f"Konkretnih preporuka: {len(names)} (pravilo: najmanje {MIN_RECOMMENDATIONS} kada tema to prirodno traži)."
+                          + (f" Milica: {why}" if why else " Razlog nije naveden.")))
+        bare = LINK.sub(" ", visible)
+        shown = [m.group(1) for m in LINK.finditer(visible) if DOMAIN_TEXT.match(m.group(1).strip())]
+        shown += [m.group(0).strip() for m in BRACKET_ADDRESS.finditer(bare)]
+        shown += re.findall(r"https?://[^\s<>\"'\])]+", BRACKET_ADDRESS.sub(" ", bare))
+        out.append(_c("visible_addresses", not shown, "low", ("Domeni ili gole adrese u vidljivom tekstu: "
+                      + ", ".join(x[:60] for x in shown[:4])) if shown else "OK"))
+        plain = " ".join(str(v.get(k) or "") for k in ("headline", "subtitle", "seo_title", "meta_description"))
+        md_left = bool(re.search(r"\*\*|\]\(|(?m:^#{1,6}\s)|`", plain)) or bool(BROKEN_LINK.search(visible)) \
+            or any(len(re.findall(r"\*\*", x)) % 2 for x in visible.split("\n\n"))
+        out.append(_c("visible_markdown", not md_left, "low", "U vidljivom tekstu su ostale oznake za formatiranje (Markdown)."))
+        many = len(IF_YOU.findall(visible))
+        out.append(_c("reader_address", many <= 2, "low",
+                      f"Obraćanje „ako voliš / ako želiš / ako ti prija“ ponavlja se {many} puta."))
         if v.get("section_slug") == "cliche-people":
             out.append(_c("interview_material", bool((v.get("extra") or {}).get("transcript_ref")), "high",
                           "Cliché People: intervju mora imati stvaran transkript ili verifikovan materijal."))

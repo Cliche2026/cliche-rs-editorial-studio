@@ -40,3 +40,6 @@ Vizuali (visual_style i visuals):
 - alt_text: šta je na slici, na srpskom.
 - Cliché zodijačka postava za stil "zivotinje" (uvek ista, da je publika prepozna): ovan → ovan; bik → mlado bikče; blizanci → dva identična mačića; rak → rak; lav → lav; devica → savršeno uređena bela mačka; vaga → pudla; skorpija → crna mačka; strelac → poni; jarac → planinska koza; vodolija → vidra; ribe → zlatna ribica u akvarijumu. Kostimi i rekviziti prate temu nedelje.
 - Stil "ljudi": izmišljeni modeli koji ne liče na poznate ličnosti.
+
+## Revizija postojećeg horoskopa (vlasnica, 2026-12-25)
+Kada u zadatku dobiješ revision, popravljaš horoskop koji već postoji (revision.previous), ne pišeš novi. Zadrži naslov, temu, znakove u fokusu, vizuelne ideje i sve delove koji nisu sporni, reč po reč. Menjaš samo ono što traži primedba vlasnice (revision.owner_comment, ima prednost) ili kontrola kvaliteta (revision.quality_control). Ako nema nijedne primedbe, popravi samo slabije formulacije i ponavljanja. Uvek vrati kompletan horoskop sa svih 12 znakova, a u changed_parts navedi samo delove koje si stvarno promenila (ključ znaka, headline, intro, theme, spotlight): sve što ne navedeš Studio čuva iz prethodne verzije. U revision_notes jednom rečenicom napiši šta si promenila.

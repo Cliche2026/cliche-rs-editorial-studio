@@ -7,6 +7,7 @@ import { can, useUser } from "../auth";
 import { Face } from "../components/Avatar";
 import { ErrorBox, Loading, Score, StateBadge, TestBadge, useAsync } from "../components/ui";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
+import { RevisionButton } from "../components/Revision";
 import { CHANNEL_LABELS } from "../i18n";
 
 type P = { key: string; name: string; title: string; avatar: any; photo?: string };
@@ -148,9 +149,9 @@ export default function Deck({ meetingId, by, onClose }: { meetingId: string; by
         </div>
         <Warnings w={ar.warnings} />
         {open && can(u, "approve") && <div className="flex flex-wrap gap-2 mt-3">
-          <input className="input flex-1 min-w-[200px]" placeholder="Komentar (obavezan za izmene)" value={comment[ar.id] || ""} onChange={e => setComment({ ...comment, [ar.id]: e.target.value })} />
+          <input className="input flex-1 min-w-[200px]" placeholder="Komentar (za izmene nije obavezan)" value={comment[ar.id] || ""} onChange={e => setComment({ ...comment, [ar.id]: e.target.value })} />
           <button className="btn btn-danger btn-sm" disabled={x.busy} onClick={() => x.run(async () => { await post(`/api/articles/${ar.id}/reject`, { comment: comment[ar.id] || "" }); await refresh(); })}>Odbij</button>
-          <button className="btn btn-ghost btn-sm" disabled={x.busy || !(comment[ar.id] || "").trim()} onClick={() => x.run(async () => { await post(`/api/articles/${ar.id}/revision`, { comment: comment[ar.id] }); await refresh(); })}>Traži izmene</button>
+          <RevisionButton key={comment[ar.id] || ""} id={ar.id} initialComment={comment[ar.id] || ""} onDone={refresh} />
           {can(u, "schedule") && <button className="btn btn-primary btn-sm" disabled={x.busy} onClick={() => approve(ar.id)}>Odobri i zakaži</button>}
         </div>}
       </div>; })}</div>

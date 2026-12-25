@@ -8,7 +8,7 @@ from ..agents.runtime import AgentUnavailable, NoCredits
 import contextlib
 import contextvars
 
-from . import budget, publishing
+from . import budget, publishing, revision
 
 _holding = contextvars.ContextVar("production_lock", default=False)
 
@@ -120,12 +120,14 @@ def _counted(article_id: str, step: str, r: dict, escalate: bool = True) -> dict
                   where id = %s returning (meta->'step_failures'->>%s)::int""", [step, step, article_id, step])
     if escalate and n and n >= MAX_STEP_FAILURES:
         # owner's rule: no decision mid-way — skip the broken step, finish the package, explain it in the package
-        nxt = {"qc_review": "visuals", "visuals": "social_prep", "social_prep": "awaiting_approval"}[step]
-        what = {"qc_review": "Kontrola kvaliteta", "visuals": "Vizual", "social_prep": "Objave za mreže"}[step]
+        nxt = {"qc_review": "visuals", "visuals": "social_prep", "social_prep": "awaiting_approval", "revision": "visuals"}[step]
+        what = {"qc_review": "Kontrola kvaliteta", "visuals": "Vizual", "social_prep": "Objave za mreže",
+                "revision": "Dorada teksta (ostala je prethodna verzija)"}[step]
         db.exec("""update articles set state = %s, meta = meta || jsonb_build_object('stuck_reason', %s::text)
                    where id = %s and state::text = %s""",
                 [nxt, f"{what} nije urađen ni posle {n} pokušaja ({r.get('error', '')[:160]}). Paket je završen bez toga.", article_id, step])
         if nxt == "awaiting_approval":
+            revision.finish(article_id)
             h.notify_when_all_ready()
     return r
 
@@ -139,6 +141,37 @@ def _visual_ready(article_id: str) -> bool:
                             from articles a join article_versions v on v.id = a.current_version_id where a.id = %s""", [article_id]))
 
 
+def _has_posts(article_id: str) -> bool:
+    return bool(db.val("select exists(select 1 from social_posts where article_id = %s and state <> 'rejected')", [article_id]))
+
+
+def _back_to_owner(article_id: str, state: str, note: str) -> dict:
+    """The rest of the package is outside the revision she chose: it stays exactly as it was."""
+    db.exec("""update articles set state = 'awaiting_approval', meta = meta || jsonb_build_object('social_note', %s::text)
+               where id = %s and state::text = %s""", [note, article_id, state])
+    revision.finish(article_id)
+    h.notify_when_all_ready()
+    return {"step": f"revision_done:{article_id}", "ok": True, "result": "ostatak paketa nije menjan"}
+
+
+def _return_failed_revisions() -> None:
+    """A revision that failed for good never leaves the article hanging: the earlier version returns to the owner."""
+    for r in db.all("""select a.id from articles a where a.state = 'revision' and a.kind = 'article'
+                       and exists (select 1 from tasks t where t.article_id = a.id and t.kind = 'revision' and t.status = 'failed')
+                       and not exists (select 1 from tasks t where t.article_id = a.id and t.kind = 'revision'
+                                       and t.status in ('pending', 'in_progress'))"""):
+        with db.tx() as c:
+            a = c.execute("select *, state::text state from articles where id = %s for update", [r["id"]]).fetchone()
+            if a["state"] != "revision":
+                continue
+            why = c.execute("""select last_error from tasks where article_id = %s and kind = 'revision' and status = 'failed'
+                               order by updated_at desc limit 1""", [a["id"]]).fetchone()
+            revision.stop(c, a)
+            c.execute("update articles set meta = meta || jsonb_build_object('stuck_reason', %s::text) where id = %s",
+                      [f"Revizija teksta nije uspela ({(why['last_error'] or '')[:160]}). Ostala je prethodna verzija.", a["id"]])
+        h.notify_when_all_ready()
+
+
 def advance_articles(limit: int = 10, execution_id: str | None = None) -> list[dict]:
     with production_lock() as ok:
         return _advance(limit, execution_id) if ok else []
@@ -146,16 +179,23 @@ def advance_articles(limit: int = 10, execution_id: str | None = None) -> list[d
 
 def _advance(limit: int, execution_id: str | None) -> list[dict]:
     out = []
-    for a in db.all("select id, state::text, kind from articles where state in ('qc_review','visuals','social_prep') order by updated_at limit %s", [limit]):
+    _return_failed_revisions()
+    for a in db.all("select id, state::text, kind, meta from articles where state in ('qc_review','visuals','social_prep') order by updated_at limit %s", [limit]):
         aid = str(a["id"])
+        scope = (revision.active(a) or {}).get("scope")
         if a["state"] == "qc_review":
             out.append(_counted(aid, "qc_review", _safe(f"qc:{aid}", h.review, aid, execution_id=execution_id)))
         elif a["state"] == "visuals":
-            if _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
+            if scope == "text" and _has_posts(aid):   # owner 2026-12-25: „Samo tekst“
+                out.append(_back_to_owner(aid, "visuals", "Revizija je menjala samo tekst: fotografije i objave za mreže su ostale iste."))
+            elif scope != "photos" and _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
                 db.exec("update articles set state = 'social_prep' where id = %s and state = 'visuals'", [aid])
                 out.append({"step": f"design:{aid}", "ok": True, "result": "vizual već napravljen"})
             else:
                 out.append(_counted(aid, "visuals", _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)))
+        elif a["state"] == "social_prep" and scope == "photos" and _has_posts(aid):   # „Samo fotografije“
+            out.append(_back_to_owner(aid, "social_prep", "Revizija je menjala samo fotografije u članku: objave za mreže su ostale iste. "
+                                      "Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“."))
         elif a["state"] == "social_prep":
             out.append(_counted(aid, "social_prep", _safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id)))
     # owner's rule: once the first draft exists, the designer works in parallel with QC and revisions
@@ -171,7 +211,7 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
                             _safe(f"design_parallel:{a['id']}", h.design, str(a["id"]), execution_id=execution_id, move_state=False),
                             escalate=False))
     for a in db.all("select id from articles where state = 'revision' and kind = 'horoscope' limit 3"):
-        out.append(_safe(f"horoscope_revision:{a['id']}", h.revise_horoscope, str(a["id"])))
+        out.append(_counted(str(a["id"]), "revision", _safe(f"horoscope_revision:{a['id']}", h.revise_horoscope, str(a["id"]))))
     return out
 
 
