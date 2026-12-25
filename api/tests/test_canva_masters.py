@@ -564,7 +564,7 @@ def test_empty_carousel_text_never_goes_to_canva(canva):
 
 
 def test_text_reads_on_light_and_dark_photos_and_stays_inside_side_safe_zones():
-    for key in ("ig_post", "ig_story", "ig_reel_cover"):
+    for key in ("ig_post", "ig_story", "ig_reel_cover", "tiktok_cover"):
         _, rep = master_look.prepare_photo(_img(1200, 1600, (250, 250, 245)), key)     # very light photo
         assert rep["scrim"] > 0 and rep["readable"] and rep["after"]["contrast"] >= master_look.MIN_CONTRAST, (key, rep)
         _, rep = master_look.prepare_photo(_img(1200, 1600, (25, 25, 30)), key)        # dark photo: untouched
@@ -577,7 +577,7 @@ def test_text_reads_on_light_and_dark_photos_and_stays_inside_side_safe_zones():
     assert n * 0.52 * m["title_px"] <= (1 - 0.24) * 1080
     png = master_look.render_local("tiktok_cover", t, {"IMAGE": _img(1080, 1920, (20, 20, 20))})[0]
     im = Image.open(io.BytesIO(png)).convert("L")
-    y0, y1 = int(1920 * 0.49), int(1920 * 0.66)
+    y0, y1 = 1350, 1655
     side = [im.getpixel((x, y)) for y in range(y0, y1, 4) for x in list(range(0, 130, 4)) + list(range(950, 1080, 4))]
     assert max(side) < 120          # no white title pixel under the apps' side buttons
 
@@ -819,9 +819,12 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     assert res.status_code == 200, res.text
     assert len(canva) == 1 and canva[0]["design"] == "DAHerL0t0N0"
     assert canva[0]["texts"]["TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
-    assert canva[0]["texts"]["BODY_TITLE"] == "Iz teksta"
+    assert canva[0]["texts"]["BODY_TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
     assert canva[0]["texts"]["BODY"] == "Uvod o kaputima."
     assert len(res.json()["asset_ids"]) == 3
+    middle_report = db.val("select render_report from visual_assets where id = %s", [res.json()["asset_ids"][1]])
+    assert middle_report["fit"][1]["heading"]["lines"] == []
+    assert middle_report["fit"][1]["body"]["lines"] == ["Uvod o kaputima."]
     assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car]) == before
     assert db.val("select state from social_posts where id = %s", [car]) == "awaiting_approval"
     assert db.val("select current_version_id from articles where id = %s", [aid]) == v
@@ -839,6 +842,17 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     assert len(tt.json()["asset_ids"]) == 2
     assert all(x["design"] == "DAHerYVsXJs" for x in canva[-2:])
     assert all(" ".join(x["texts"]["TITLE"].split()) == "Sto za dvoje: gde na prazničnu večeru u Beogradu" for x in canva[-2:])
+    report1, report2 = [db.val("select render_report from visual_assets where id = %s", [i]) for i in tt.json()["asset_ids"]]
+    assert " ".join(report1["fit"][0]["title"]["lines"]) == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
+    assert report2["fit"][0]["title"]["lines"] == []
+    assert report1["fit"][0]["category"] == report2["fit"][0]["category"]
+    assert report2["input"]["content"]["photo_only"] is True
+    assert report1["fit"][0]["category"]["box"][1] == master_look.LAYOUTS["ig_story"][1][1]
+    # Check actual saved pixels, not just the report.
+    second_path = db.val("select storage_path from visual_assets where id = %s", [tt.json()["asset_ids"][1]])
+    second_img = Image.open(io.BytesIO(storage.read(second_path))).convert("RGB")
+    assert not any(min(p) > 230 for p in second_img.crop(tuple(report2["fit"][0]["title"]["box"])).getdata())
+    assert any(min(p) > 230 for p in second_img.crop(tuple(report2["fit"][0]["category"]["box"])).getdata())
     assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok]) == before_tt
     assert db.val("select state from social_posts where id = %s", [tiktok]) == "awaiting_approval"
     assert not db.val("select active from visual_assets where id = %s", [old_tt])
@@ -886,6 +900,7 @@ def test_fitted_title_and_category_have_distinct_boxes_on_every_master():
             assert any(min(p) > 230 for p in im.crop(tuple(box)).getdata())
         if key == "ig_carousel":
             assert " ".join(report[1]["body"]["lines"]) == texts["BODY"]
+            assert report[1]["heading"]["lines"] == []
 
 
 def test_carousel_excerpt_is_from_article_not_social_copy():
