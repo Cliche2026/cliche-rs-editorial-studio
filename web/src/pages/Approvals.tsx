@@ -257,6 +257,7 @@ function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string
   const [credit, setCredit] = useState("");
   const [alt, setAlt] = useState("");
   const [where, setWhere] = useState("");
+  const [cpage, setCpage] = useState(1);
   const heads = (body || "").split("\n").map(l => l.trim().match(/^#{2,4}\s+(.*)$/)?.[1]).filter(Boolean) as string[];
   if (!open) return <button className={`btn btn-ghost btn-sm ${replaceId ? "!py-0.5 mt-1.5" : ""}`} onClick={() => setOpen(true)}>
     {replaceId ? "Zameni sliku" : "Dodaj fotografiju u tekst"}</button>;
@@ -267,7 +268,8 @@ function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string
       <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "file"} onChange={() => setFrom("file")} /> Sa računara</label>
       <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "canva"} onChange={() => setFrom("canva")} /> Iz Canve</label></div>
     {from === "file" ? <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
-      : <input className="input text-xs" value={canva} onChange={e => setCanva(e.target.value)} placeholder="Link Canva dizajna (canva.com/design/D…) ili ID slike (M…)" />}
+      : <div className="flex gap-1.5"><input className="input text-xs flex-1" value={canva} onChange={e => setCanva(e.target.value)} placeholder="Link Canva dizajna (canva.com/design/D…) ili ID slike (M…)" />
+        <input className="input text-xs w-20" type="number" min={1} value={cpage} onChange={e => setCpage(Number(e.target.value) || 1)} title="Strana dizajna" /></div>}
     <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija</label>
     <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu potvrđujem pri odobravanju</label>
     {own === "third_party" && <><input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />
@@ -280,7 +282,8 @@ function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string
       const fd = new FormData();
       if (from === "file") fd.append("file", file!); else fd.append("canva", canva.trim());
       fd.append("ownership", own); fd.append("source_page", page.trim()); fd.append("credit", credit.trim());
-      fd.append("alt", alt.trim() || (file?.name ?? "")); fd.append("placement", where);
+      fd.append("alt", alt.trim()); fd.append("placement", where);
+      if (from === "canva") fd.append("canva_page", String(cpage || 1));
       if (replaceId) fd.append("replace_id", replaceId);
       await api(`/api/articles/${id}/inline-photos`, { method: "POST", form: fd }); setOpen(false); setFile(null); setCanva(""); onDone();
     })}>{a.busy ? "…" : replaceId ? "Zameni" : "Dodaj u tekst"}</button>

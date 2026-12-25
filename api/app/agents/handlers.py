@@ -1757,7 +1757,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         photo, photo_origin, sign_shots = _horoscope_shots(hw, res.run_id, level, o.get("palette"), notes)
         if photo is None:
             photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
-    db.exec("update visual_assets set active = false where article_id = %s and social_post_id is null and active", [article_id])
+    # owner 2026-12-25 (PR 42): photos she put into the text herself (from her computer or Canva) stay; Nina's own
+    # visuals are made again
+    db.exec("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
+               and not (format = 'web_inline' and coalesce(render_report->'input'->>'from', '') in ('računar', 'canva'))""",
+            [article_id])
     content = {"kicker": o.get("kicker"), "title": o.get("overlay_title") or v["headline"].replace("[TEST] ", ""),
                "palette": o.get("palette", "ivory")}
     asset = None

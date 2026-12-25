@@ -2,6 +2,7 @@
 from Canva, for every article; spread evenly between the sections unless she picks one. Cover, text and SEO stay as
 they are; no AI. Every Canva call is a mock."""
 import io
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -176,3 +177,80 @@ def test_canva_must_be_live_and_within_the_daily_limit(monkeypatch):
     finally:
         db.exec("delete from settings where key = 'canva_limits'")
         db.exec("delete from notifications where title = 'Dnevni limit za Canvu je dostignut'")
+
+
+# ------------------------------------------------------------------ review of PR 42
+def test_canva_never_stops_the_studio(canva, monkeypatch):
+    import asyncio
+    import time
+    import httpx
+    hdr, _ = _owner()
+    aid = _article()
+    monkeypatch.setattr(h.canva_ad, "export_design", lambda *a, **k: (time.sleep(1.5), [_img()])[1])
+
+    async def main():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as cl:
+            slow = asyncio.create_task(cl.post(f"/api/articles/{aid}/inline-photos", headers=hdr, data={"canva": "DAHerPpusEM"}))
+            await asyncio.sleep(0.2)
+            t0 = time.monotonic()
+            r = await cl.get("/api/health")
+            took = time.monotonic() - t0
+            return r.status_code, took, (await slow).status_code
+    health, took, added = asyncio.run(main())
+    assert health == 200 and took < 1.0 and added == 200, (health, took, added)
+
+
+def test_a_phone_photo_stands_the_way_it_was_taken():
+    from app.services import storage
+    hdr, _ = _owner()
+    aid = _article()
+    im = Image.new("RGB", (2000, 1000), (200, 0, 0))
+    ex = Image.Exif()
+    ex[274] = 6                       # "rotate 90°": the camera was held upright
+    b = io.BytesIO()
+    im.save(b, "JPEG", exif=ex.tobytes())
+    assert _add(hdr, aid, data=b.getvalue()).status_code == 200
+    out = Image.open(io.BytesIO(storage.read(_inline(aid)[0]["storage_path"])))
+    assert out.size == (1000, 2000)
+
+
+def test_one_section_one_photo_unless_replaced():
+    hdr, _ = _owner()
+    aid = _article()
+    first = _add(hdr, aid, placement="Lav").json()["asset_id"]
+    r = _add(hdr, aid, placement="Lav")
+    assert r.status_code == 409 and "Lav" in r.json()["detail"]
+    assert _add(hdr, aid, replace_id=first).status_code == 200        # replacing it in that section is fine
+
+
+def test_posts_made_with_a_photo_of_the_text_are_withdrawn_when_it_is_replaced_or_removed():
+    hdr, _ = _owner()
+    aid = _article("social_prep")
+    a = _add(hdr, aid).json()["asset_id"]
+    path = db.val("select storage_path from visual_assets where id = %s", [a])
+
+    def post_with(p):
+        va = db.one("""insert into visual_assets(article_id, format, width, height, storage_path, origin, license, content_hash,
+                       render_report) values (%s, 'ig_carousel', 1080, 1350, 'assets/k.png', 'canva', 'Cliché', 'h', %s)
+                       returning id""", [aid, json.dumps({"input": {"photos": {"IMAGE2": p}}})])
+        return db.one("""insert into social_posts(article_id, channel, caption, asset_ids, state)
+                         values (%s, 'instagram_carousel', 'K', %s::uuid[], 'awaiting_approval') returning id""",
+                      [aid, [va["id"]]])["id"]
+    sp, other = post_with(path), post_with("assets/druga.png")
+    r = _add(hdr, aid, replace_id=a)
+    assert r.status_code == 200 and r.json()["withdrawn_posts"] == 1
+    assert db.val("select state::text from social_posts where id = %s", [sp]) == "rejected"
+    assert db.val("select state::text from social_posts where id = %s", [other]) == "awaiting_approval"
+    b = r.json()["asset_id"]
+    sp2 = post_with(db.val("select storage_path from visual_assets where id = %s", [b]))
+    rm = c.post(f"/api/articles/{aid}/assets/{b}/remove", headers=hdr)
+    assert rm.status_code == 200 and rm.json()["withdrawn_posts"] == 1
+    assert db.val("select state::text from social_posts where id = %s", [sp2]) == "rejected"
+
+
+def test_new_visuals_keep_the_photos_she_put_into_the_text():
+    hdr, _ = _owner()
+    aid = _article("awaiting_approval")
+    mine = _add(hdr, aid, alt="MOJA").json()["asset_id"]
+    h.design(aid, trigger="manual", move_state=False)
+    assert mine in [str(p["id"]) for p in _inline(aid)]

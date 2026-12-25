@@ -683,12 +683,15 @@ def remove_inline_asset(aid: str, asset_id: str, user: dict = Depends(require("e
         raise HTTPException(404, "article_not_found")
     if a["state"] in ("publishing", "published"):
         raise HTTPException(409, "Objavljen tekst se ne menja.")
-    r = db.one("""update visual_assets set active = false where id = %s and article_id = %s and social_post_id is null
-                  and format in ('web_inline', 'web_embed') and active returning id""", [asset_id, aid])
-    if not r:
-        raise HTTPException(404, "asset_not_found")
-    db.audit("user", str(user["id"]), "asset.removed", "visual_asset", asset_id, {"article_id": aid})
-    return {"ok": True}
+    with db.tx() as c:
+        r = c.execute("""update visual_assets set active = false where id = %s and article_id = %s and social_post_id is null
+                         and format in ('web_inline', 'web_embed') and active returning id, storage_path""",
+                      [asset_id, aid]).fetchone()
+        if not r:
+            raise HTTPException(404, "asset_not_found")
+        withdrawn = _withdraw_posts_with_photo(c, aid, r["storage_path"]) if r["storage_path"] else 0
+        db.audit("user", str(user["id"]), "asset.removed", "visual_asset", asset_id, {"article_id": aid}, conn=c)
+    return {"ok": True, "withdrawn_posts": withdrawn}
 
 
 CANVA_DESIGN_RE = r"(?:/design/|^)(D[A-Za-z0-9_-]{10})(?:[/?#]|$)"
@@ -723,7 +726,7 @@ def _canva_photo(ref: str, page: int, title: str) -> tuple[bytes, str]:
 
 
 @router.post("/articles/{aid}/inline-photos")
-async def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str = Form(""), canva_page: int = Form(1),
+def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str = Form(""), canva_page: int = Form(1),
                            ownership: str = Form("own"), source_page: str = Form(""), credit: str = Form(""),
                            alt: str = Form(""), caption: str = Form(""), placement: str = Form(""),
                            replace_id: str = Form(""), user: dict = Depends(require("edit_content"))):
@@ -753,8 +756,12 @@ async def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva
         if not old:
             raise HTTPException(404, "Fotografija koju menjaš nije (više) u tekstu.")
     canva_design = None
-    if file:
-        data = await file.read()
+    if not old and placement.strip() and db.val("""select 1 from visual_assets where article_id = %s and active
+            and social_post_id is null and format in ('web_inline', 'web_embed') and placement = %s""", [aid, placement.strip()]):
+        raise HTTPException(409, f"Na kraju odeljka „{placement.strip()}“ već je fotografija: izaberi drugi odeljak, "
+                                 "ravnomeran raspored ili „Zameni sliku“.")
+    if file:   # a plain (not async) route: FastAPI runs it in a worker thread, so Canva never stops the Studio (PR 42)
+        data = file.file.read(15_000_001)
         if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
             raise HTTPException(400, "bad_image")
     else:
@@ -773,11 +780,13 @@ async def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva
             st = c.execute("select state::text from articles where id = %s for update", [aid]).fetchone()["state"]
             if st in ("publishing", "published"):
                 raise HTTPException(409, "Objavljen tekst se ne menja.")
+            withdrawn = 0
             if old:
                 if not c.execute("""update visual_assets set active = false where id = %s and active returning id""",
                                  [old["id"]]).fetchone():
                     raise HTTPException(409, "Fotografija koju menjaš je u međuvremenu promenjena.")
                 where, sort = old["placement"], old["sort"]
+                withdrawn = _withdraw_posts_with_photo(c, aid, old["storage_path"])
             else:
                 where = placement.strip()
                 sort = (c.execute("""select coalesce(max(sort), 0) + 1 n from visual_assets where article_id = %s and active
@@ -801,7 +810,27 @@ async def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva
         if f := storage.resolve(path):
             f.unlink()
         raise
-    return {"ok": True, "asset_id": str(row["id"]), "width": w, "height": hh, "back_to_approval": back}
+    return {"ok": True, "asset_id": str(row["id"]), "width": w, "height": hh, "back_to_approval": back,
+            "withdrawn_posts": withdrawn}
+
+
+def _withdraw_posts_with_photo(c, aid: str, path: str) -> int:
+    """Social posts (not yet published) made with this photo of the text — card 3 of the carousel takes Cliché's own
+    photo from the text — are withdrawn when the photo is replaced or removed (PR 42)."""
+    ids = [r["id"] for r in c.execute(
+        """select distinct sp.id from social_posts sp join visual_assets va on va.id = any(sp.asset_ids)
+           where sp.article_id = %s and sp.state not in ('published', 'publishing', 'rejected')
+             and exists (select 1 from jsonb_each_text(coalesce(va.render_report->'input'->'photos', '{}'::jsonb)) p
+                         where p.value = %s)""", [aid, path]).fetchall()]
+    if ids:
+        c.execute("update publication_jobs set state = 'cancelled' where social_post_id = any(%s) and state = 'pending'", [ids])
+        c.execute("""update approvals set valid = false, invalidated_reason = 'photo_replaced', invalidated_at = now()
+                     where social_post_id = any(%s) and valid""", [ids])
+        c.execute("update social_posts set state = 'rejected' where id = any(%s)", [ids])
+        c.execute("update articles set meta = meta || %s where id = %s",
+                  [Jsonb({"social_note": f"{len(ids)} objava sa fotografijom iz teksta je povučeno jer je ta fotografija "
+                                         "zamenjena ili uklonjena; napravi objave ponovo („Nove vizuale“)."}), aid])
+    return len(ids)
 
 
 def body_parts(body_md: str, assets: list[dict]) -> list[dict]:

@@ -495,6 +495,9 @@ def normalize(data: bytes) -> tuple[bytes, int, int]:
         w, h = img.size  # header only: a decompression bomb is refused before decoding
         if w * h > MAX_PIXELS:
             raise ImageRejected(f"slika je prevelika ({w}x{h})")
+        from PIL import ImageOps
+        img = ImageOps.exif_transpose(img)   # a phone photo stands the way it was taken (PR 42)
+        w, h = img.size
         if w < MIN_WIDTH:
             raise ImageRejected(f"slika je premala ({w}x{h}); najmanje {MIN_WIDTH} px širine")
         img = flatten(img)
