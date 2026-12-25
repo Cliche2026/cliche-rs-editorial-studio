@@ -90,6 +90,9 @@ def prepare_photo(data: bytes, key: str, *, image_field: str = "IMAGE") -> tuple
     w, h = m["size"]
     im = cover_crop(_open(data), w, h)
     zone, x = m["text_zone"], m.get("text_x", (0.1, 0.9))
+    # Owner-approved lower Story placement applies to TikTok still photos, not MP4.
+    if key == "tiktok_cover":
+        zone, x = (0.70, 0.87), (0.12, 0.88)
     rep = readability(im, zone, x)
     if rep["scrim"] > 0:   # the lightest gradient that makes white text readable, up to the discreet maximum
         base, strength = im, rep["scrim"]
@@ -117,14 +120,14 @@ def clean_cover(data: bytes, w: int = 1600, h: int = 900) -> bytes:
 
 # Pixel rectangles based on the approved 1080px Canva masters. Category is an independent
 # anchored element, never moved down by the title. Vertical app covers keep the safe area above controls.
-LAYOUT_VERSION = "measured-title-v1"
+LAYOUT_VERSION = "measured-title-v2"
 LAYOUTS = {
     "ig_post": ((160, 980, 920, 1175), (90, 1200, 990, 1245), 72, 28),
     "sponsored_ig": ((160, 980, 920, 1175), (90, 1200, 990, 1245), 72, 28),
     "ig_carousel": ((120, 890, 960, 1110), (90, 1135, 990, 1180), 80, 28),
     "ig_story": ((100, 1350, 980, 1580), (90, 1605, 990, 1655), 88, 32),
     "ig_reel_cover": ((130, 930, 950, 1155), (130, 1180, 950, 1240), 80, 32),
-    "tiktok_cover": ((130, 930, 950, 1155), (130, 1180, 950, 1240), 80, 32),
+    "tiktok_cover": ((130, 1350, 950, 1580), (130, 1605, 950, 1655), 88, 32),
 }
 WHITE = "#FFFFFF"
 
@@ -206,8 +209,10 @@ def render_fitted(key, texts, photos, exports=None):
     if key == "ig_carousel":
         img = _base(key, None, exports[1] if exports is not None else None, text_card=True)
         d = ImageDraw.Draw(img)
-        heading = _draw_fit(d, texts.get("BODY_TITLE", ""), (90, 390, 990, 555), "serif", 80, 38, weight=700)
-        body = _draw_fit(d, texts.get("BODY", ""), (120, 585, 960, 1040), "sans", 44, 30,
+        # The second card is the article excerpt alone, centered on burgundy.
+        # No generic "Iz teksta" label or duplicate headline.
+        heading = {"lines": []}
+        body = _draw_fit(d, texts.get("BODY", ""), (120, 390, 960, 1040), "sans", 44, 30,
                          spacing=1.4, fill=PALETTE["ivory"])
         pages.append(_png(img))
         report.append({"heading": heading, "body": body})

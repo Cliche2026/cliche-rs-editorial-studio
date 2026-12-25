@@ -836,6 +836,12 @@ def _render_pages(template_key: str, content: dict, photos: dict[str, bytes | No
     tpl = db.one("select * from design_templates where key = %s and active", [template_key])
     m = canva_masters.master_for(template_key)
     texts = canva_masters.fields(template_key, content)
+    # Canva keeps its required autofill fields, but the final Studio PNG for a
+    # supporting TikTok photo has only the logo and the category. No guessed
+    # captions and no repeated headline. The editable Canva copy is unaffected.
+    display_texts = {**texts}
+    if template_key == "tiktok_cover" and content.get("photo_only"):
+        display_texts["TITLE"] = ""
     report: dict = {"master": m["design_id"], "texts": sorted(texts)}
     prepared: dict[str, bytes | None] = {}
     for field in m["images"]:
@@ -856,13 +862,13 @@ def _render_pages(template_key: str, content: dict, photos: dict[str, bytes | No
             pages, new_id = canva_ad.fill_master(m["design_id"], texts, media, content.get("title") or "Cliché",
                                                   export="png", width=w, height=h, agent="designer",
                                                   required_texts=m["texts"], pages=m["pages"])
-            pages, fitted = master_look.render_fitted(template_key, texts, prepared, exports=pages)
+            pages, fitted = master_look.render_fitted(template_key, display_texts, prepared, exports=pages)
             return tpl, pages, "canva", {**report, "canva_design": new_id,
                                         "layout_version": master_look.LAYOUT_VERSION, "fit": fitted}
         except Exception as e:  # noqa: BLE001  one bounded try; the Studio's own drawing takes over
             notify.send("Canva nije uspela — vizual je nacrtao Studio", str(e)[:300], "warning", "/visuals")
             report["canva_error"] = str(e)[:200]
-    pages, fitted = master_look.render_fitted(template_key, texts, prepared)
+    pages, fitted = master_look.render_fitted(template_key, display_texts, prepared)
     return tpl, pages, "template_render", {**report, "layout_version": master_look.LAYOUT_VERSION, "fit": fitted}
 
 
@@ -891,7 +897,8 @@ def _input_hash(template_key: str, content: dict, photos: list[bytes | None], lo
     import hashlib
     m = canva_masters.master_for(template_key) or {}
     parts = [template_key, m.get("design_id", ""), master_look.LAYOUT_VERSION if m else "", "local" if local else "any",
-             json.dumps(canva_masters.fields(template_key, content) if m else content, sort_keys=True, default=str)]
+             json.dumps(canva_masters.fields(template_key, content) if m else content, sort_keys=True, default=str),
+             str(bool(content.get("photo_only")))]
     parts += [hashlib.sha256(p).hexdigest() if p else "-" for p in photos]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
@@ -1028,6 +1035,9 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
     if not canva_masters.master_for(key):
         raise ValueError("Pojedinačno se ponovo prave vizuali iz CLICHÉ mastera; za horoskop koristi „Napravi vizual ponovo“.")
     content = {**inp["content"], **({"title": title.strip()[:200]} if title and title.strip() else {})}
+    if key == "tiktok_cover":
+        # Also correct older cards that were created before photo_only existed.
+        content["photo_only"] = str(asset_id) != str((sp["asset_ids"] or [asset_id])[0])
     photos = {}
     for f, p in (inp.get("photos") or {}).items():
         try:
@@ -1165,7 +1175,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
         slides = sp["slides"] or []
         mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
         end = slides[-1] if len(slides) > 2 else {}
-        content.update(body_title="Iz teksta",
+        content.update(body_title=title,
                        body=_carousel_excerpt(v),
                        title2=end.get("title") or end.get("text") or v["subtitle"] or title)
     claim = f"refresh-social:{post_id}"
@@ -1177,16 +1187,17 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
         # Facebook uses the approved Feed master for its draft preview; its link publishing mode is unchanged.
         groups = [[p] for p in picked] if key == "tiktok_cover" else [picked]
         rendered = []
-        for group in groups:
+        for group_idx, group in enumerate(groups):
+            card_content = {**content, "photo_only": key == "tiktok_cover" and group_idx > 0}
             photos = {f: raw for f, (_, raw) in zip(("IMAGE", "IMAGE2"), group)}
-            tpl, pages, origin, rep = _render_pages(key, content, photos, canva_ok=True)
+            tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=True)
             if origin != "canva" or len(pages) != canva_masters.master_for(key)["pages"]:
                 raise ValueError("Canva nije vratila kompletan novi dizajn; postojeći vizuali nisu menjani.")
             paths = {f: _src_path(aid, raw) for f, raw in photos.items()}
             for i, data in enumerate(pages):
                 # Carousel middle card is text only. Every TikTok card has its own source and render report.
                 source = group[0][0] if i == 0 else group[1][0] if key == "ig_carousel" and i == 2 else {}
-                inp = {"template": key, "content": content, "photos": paths, "local": False, "page": i}
+                inp = {"template": key, "content": card_content, "photos": paths, "local": False, "page": i}
                 rendered.append((data, source, inp, rep, i))
         for i, (data, _, _, _, _) in enumerate(rendered):
             saved.append(storage.save(f"assets/{aid}/{key}-refresh-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{i}.png", data))
@@ -2329,10 +2340,10 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
         if photo is not None and second:
             mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
             last = slides[-1] if len(slides) > 2 else {}
-            cc = {"category": category, "title": title, "body_title": "Iz teksta",
+            cc = {"category": category, "title": title, "body_title": title,
                   "body": _carousel_excerpt(v),
                   "title2": last.get("title") or last.get("text") or v.get("subtitle") or title}
-            cslides = [{"title": title, "text": ""}, {"title": cc["body_title"], "text": cc["body"]},
+            cslides = [{"title": title, "text": ""}, {"title": "", "text": cc["body"]},
                        {"title": cc["title2"], "text": "Više na cliche.rs"}]
             post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), cslides, [],
                  assets=lambda sp_id: _carousel_assets(article_id, cc, {"IMAGE": (photo, photo_path), "IMAGE2": second},
@@ -2354,7 +2365,8 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
             tslides = [{**tslides[0], "title": tslides[0].get("title") or title, "post_title": _short(tt.get("title") or title, 90)}] + tslides[1:]
             if photo is not None:
                 tt_photos = [photo] + ([second[0]] if second else [])
-                renders = [("tiktok_cover", {"category": category, "title": title, "palette": pal}, ph) for ph in tt_photos]
+                renders = [("tiktok_cover", {"category": category, "title": title, "palette": pal,
+                                             "photo_only": i > 0}, ph) for i, ph in enumerate(tt_photos)]
             elif simulated:
                 # Keep mock/test text-only fixtures; real editorial drafts never receive black placeholder cards.
                 renders = [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""),
