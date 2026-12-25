@@ -10,6 +10,8 @@ import { PhotoCandidates } from "../components/PhotoCandidates";
 import { PhotoTestButton } from "../components/PhotoTest";
 import { Citations, ProductLinks } from "../components/ProductLinks";
 import { RevisionButton, RevisionNotes } from "../components/Revision";
+import { SocialPhotos } from "../components/SocialPhotos";
+import { RefreshButton } from "../components/SocialRefresh";
 import { Card, Empty, ErrorBox, Loading, Modal, Page, StateBadge, Tabs, TestBadge, dt, eur, useAsync } from "../components/ui";
 
 export default function Approvals() {
@@ -101,6 +103,8 @@ export function ApprovalDetail() {
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && art.meta?.social_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Mreže:</b> {art.meta.social_note}</div>}
+          {tab === "social" && art.kind === "article" && !working && <details className="card p-4 mb-4"><summary className="cursor-pointer font-semibold text-sm">Fotografije za mreže</summary>
+            <div className="mt-3"><SocialPhotos text={{ article_id: id! }} canRebuild={!["publishing", "rejected"].includes(art.state)} /></div></details>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
             {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
               <img src={data.reel_cover_url} alt="Naslovna za Reel" className="w-48 rounded-lg border border-[var(--color-line)]" />
@@ -157,6 +161,9 @@ export function ApprovalDetail() {
           </Card>}
         </div>
         <aside className="space-y-4 lg:sticky lg:top-4 self-start">
+          {canApprove && art.state === "published" && <Card title="Društvene mreže">
+            <p className="text-xs text-[var(--color-muted)] mb-3">Nove objave za ovaj tekst. Članak na sajtu se ne menja, a stare objave ostaju u istoriji.</p>
+            <RefreshButton text={{ article_id: id! }} className="w-full" /></Card>}
           {canApprove && art.state === "revision" && <Card title="Revizija čeka početak">
             <p className="text-xs text-[var(--color-muted)] mb-3">Dok Milica ili horoskop agent ne počne da piše, reviziju možeš da zaustaviš. Tekst ostaje kakav jeste i ništa se ne plaća.</p>
             <button className="btn btn-ghost btn-sm w-full justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/revision/cancel`)}>Zaustavi reviziju</button></Card>}
@@ -244,7 +251,7 @@ function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
     <b>Naslovna fotografija (preko celog formata, bez teksta; najmanje 1600 × 900 posle kropa 16:9)</b>
     <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
     <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija — koristi se i na mrežama</label>
-    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu potvrđujem pri odobravanju, ne ide na mreže</label>
+    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu za sajt potvrđujem pri odobravanju, a za mreže posebno</label>
     {own === "third_party" && <><input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />
       <input className="input text-xs" value={credit} onChange={e => setCredit(e.target.value)} placeholder="Autor / vlasnik (npr. Foto: Brend)" /></>}
     <button className="btn btn-ghost btn-sm" disabled={a.busy || !file || (own === "third_party" && !page.trim())} onClick={() => a.run(async () => {
@@ -358,6 +365,9 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
   const [i, setI] = useState(0); const [edit, setEdit] = useState(false); const [cap, setCap] = useState(s.caption); const [tags, setTags] = useState((s.hashtags || []).join(" "));
   const [when, setWhen] = useState(nextSlot());
   const assets = s.assets || [];
+  // owner 2026-12-25: a post that stayed without a photo is approved only when she says so for exactly these pictures
+  const noPhoto = assets.some((x: any) => x.render_report?.photo_missing); const photoNote = assets.find((x: any) => x.render_report?.photo_note)?.render_report?.photo_note;
+  const key = assets.map((x: any) => x.id).join(","); const [okFor, setOkFor] = useState("");
   const story = s.channel === "instagram_story" || s.channel === "tiktok";
   const act = (p: string, b: any = {}) => a.run(async () => { await post(p, b); onChange(); });
   return (
@@ -376,9 +386,11 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
           : <><p className="whitespace-pre-wrap">{s.caption || (s.slides || []).map((x: any) => x.title).join(" · ")}</p>
             <p className="text-[var(--color-champagne-2)] mt-2">{(s.hashtags || []).map((h: string) => "#" + h).join(" ")}</p></>}
         <ErrorBox error={a.error} />
+        {photoNote && ["awaiting_approval", "draft"].includes(s.state) && <p className="text-xs mt-3 text-[var(--color-warn)]">{photoNote}</p>}
         {can(u, "approve") && ["awaiting_approval", "draft"].includes(s.state) && !edit && <div className="mt-3 space-y-2">
+          {noPhoto && <label className="flex gap-2 items-start text-xs"><input type="checkbox" checked={okFor === key} onChange={e => setOkFor(e.target.checked ? key : "")} /><span>Želim ovu objavu i bez fotografije.</span></label>}
           <input type="datetime-local" className="input" value={when} onChange={e => setWhen(e.target.value)} />
-          <div className="flex flex-wrap gap-2"><button className="btn btn-primary btn-sm" disabled={a.busy} onClick={() => act(`/api/social/${s.id}/approve`, { scheduled_for: new Date(when).toISOString() })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
+          <div className="flex flex-wrap gap-2"><button className="btn btn-primary btn-sm" disabled={a.busy} onClick={() => act(`/api/social/${s.id}/approve`, { scheduled_for: new Date(when).toISOString(), confirm_no_photo: noPhoto && okFor === key })}>{t("approve")} i {t("schedule").toLowerCase()}</button>
             <button className="btn btn-ghost btn-sm" onClick={() => setEdit(true)}>{t("edit")}</button>
             <button className="btn btn-danger btn-sm" onClick={() => act(`/api/social/${s.id}/reject`)}>{t("reject")}</button></div></div>}
         {can(u, "edit_content") && ["awaiting_approval", "draft", "approved", "scheduled"].includes(s.state) && assets[i]?.id && !edit &&
@@ -413,7 +425,7 @@ function ReadyCover({ id, onDone }: { id: string; onDone: () => void }) {
       if (bad >= 0) throw new Error(`Red ${bad + 1}: upiši brend, naziv proizvoda i adresu stranice (Brend | Naziv | https://…).`);
       const fd = new FormData(); fd.append("file", file!); fd.append("parts", JSON.stringify(parts)); fd.append("processing", processing);
       await api(`/api/articles/${id}/ready-cover`, { method: "POST", form: fd }); setOpen(false); onDone(); })}>Postavi</button>
-    <p className="text-[11px] text-[var(--color-muted)]">Besplatno. Menja samo naslovnu; ne ide na društvene mreže ni u Canvu. Izvori se beleže po proizvodu, a dozvole ostaju nepotvrđene dok ih ne potvrdiš pri odobravanju.</p>
+    <p className="text-[11px] text-[var(--color-muted)]">Besplatno. Menja samo naslovnu; bez tvoje posebne dozvole ne ide na društvene mreže ni u Canvu. Izvori se beleže po proizvodu, a dozvole ostaju nepotvrđene dok ih ne potvrdiš pri odobravanju.</p>
     <ErrorBox error={a.error} /></div>;
 }
 

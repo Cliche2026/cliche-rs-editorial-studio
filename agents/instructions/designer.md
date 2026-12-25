@@ -70,7 +70,9 @@ Svi vizuali za mreže prave se iz vlasničinih CLICHÉ master šablona u Canvi (
 - Feed i Story: naslov i kategorija u donjoj trećini, preko fotografije. Karusel ima tri kartice: 1) fotografija i naslov, 2) bordo pozadina sa tekstom, 3) druga fotografija sa tekstom.
 - Reels i TikTok: naslov i kategorija su na sredini kadra, van zona koje pokrivaju kontrole aplikacija (gornja traka, dugmad desno, opis i kontrole dole), čitljivi tokom celog videa.
 - Fotografiju biraj i prema čitljivosti naslova, kategorije i logotipa: mirna površina gde stoji tekst (nebo, zid, tkanina, senka). Sistem po potrebi doda diskretan gradijent ili promeni krop; bez agresivnih efekata.
-- Na mreže idu samo Cliché fotografije (sopstvene i AI). Tuđe fotografije (brend, izvor) koriste se samo na sajtu, sa potpisom i proverenim pravima.
+- Objave za mreže su vizuelni nastavak članka: ista atmosfera, isti proizvodi, iste fotografije. Naslovna članka je prvi kandidat za glavni vizual, fotografije iz teksta za karusel i Story.
+- Pravo se gleda za svaku fotografiju, mrežu i obradu posebno. Sopstvene, AI i fotografije iz besplatnih biblioteka smeju na sve mreže. Tuđa fotografija (brend, izvor) sme samo na mrežu za koju je vlasnica upisala dozvolu; dozvola za portal nije dozvola za mreže. Bez dozvole za Canvu istu fotografiju obrađuje crtač Studija.
+- Kada originali još nemaju dozvolu, ponudi fotografiju atmosfere iz besplatne biblioteke umesto praznog šablona. Ona nikad ne sme da izgleda kao proizvod, automobil, pakovanje ili mesto iz teksta.
 
 ## Naslovna fotografija portala (odobreno 2026-12-24)
 - Naslovna je jedna dominantna fotografija u sofisticiranom lifestyle editorial stilu (referentna estetika Kinfolk, Cereal, Condé Nast Traveller; ne preuzimati njihove fotografije). Bez kolaža, teksta, logotipa i grafičkih elemenata na fotografiji portala. Ovo ne menja pravila za društvene mreže.

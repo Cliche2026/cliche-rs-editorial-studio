@@ -12,7 +12,7 @@ from ..adapters import notify
 from ..adapters.base import is_live
 from ..services import (brand_store, budget, canva_masters, checks, cover, cover_art, dedupe, ephemeris, images, master_look,
                        photo_checks, product_match, product_sources, products, renderer, rss, storage)
-from ..services import photo_review, revision
+from ..services import photo_review, revision, social_photos
 from .mock import slugify
 from .providers import ProviderError, get_provider, resolve_provider
 from .runtime import AgentUnavailable, run_agent
@@ -996,18 +996,20 @@ def _reuse(article_id: str | None, ih: str, force: bool) -> dict | None:
 def _render_asset(article_id: str | None, template_key: str, content: dict, photo: bytes | None, alt: str, *,
                   social_post_id: str | None = None, run_id: str | None = None, primary: bool = False,
                   origin_photo: str | None = None, photo_source: dict | None = None, composition: dict | None = None,
-                  force: bool = False, photo_path: str | None = None) -> dict:
+                  force: bool = False, photo_path: str | None = None, flags: dict | None = None) -> dict:
     # owner 2026-12-21: a photo taken from someone else (a brand's photo alone, or a composition of them) whose
     # permission she has not confirmed never goes to Canva, an outside service: the internal renderer draws the same
     # template here, and the record says so. Pixabay/Pexels photos (known free licence) and Cliché's own keep Canva.
     ps = photo_source or {}
-    local = (bool(composition) and not composition.get("rights_ok")) or (bool(ps) and not ps.get("stock"))
+    local = (bool(composition) and not composition.get("rights_ok")) or (bool(ps) and not ps.get("stock") and not ps.get("canva_ok"))
+    # canva_ok (owner 2026-12-25): she recorded that exactly this photo may be processed and sent to Canva
     if composition:
         composition = {**composition, "rendered_by": "interni crtač Studija (Canvi nije poslato)" if local else "Canva ili interni crtač"}
     ih = _input_hash(template_key, content, [photo], local)
     report: dict = {}
     # what it was made from, so this one visual can be made again on its own (POST /visual-assets/{id}/regenerate)
-    inp = {"template": template_key, "content": content, "photos": {"IMAGE": photo_path} if photo_path else {}, "local": local}
+    inp = {"template": template_key, "content": content, "photos": {"IMAGE": photo_path} if photo_path else {}, "local": local,
+           **({"rights": [ps["rights"]]} if ps.get("rights") else {})}   # whose permission is checked again before sending
     if old := _reuse(article_id, ih, force):   # owner 2026-12-24: unchanged content -> the visual already made
         tpl = db.one("select * from design_templates where key = %s", [template_key])
         path, h, origin, mime = old["storage_path"], old["content_hash"], old["origin"], old["mime"]
@@ -1035,34 +1037,24 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
                   [article_id, social_post_id, tpl["id"], "web_featured" if template_key == "web_featured" else tpl["format"],
                    w, hh, path, mime, origin, lic, credit, alt, h, primary, run_id,
                    photo_checks.safe_url(ps.get("image_url")) or None, photo_checks.safe_url(ps.get("page_url")) or None,
-                   bool(ps) or bool(composition), _j(composition) if composition else None, ih, _j({**report, "input": inp})])
+                   bool(ps) or bool(composition), _j(composition) if composition else None, ih,
+                   _j({**{k: x for k, x in report.items() if k not in ("photo_missing", "photo_note")}, "input": inp, **(flags or {})})])
 
 
-def _own_second_photo(article_id: str, exclude: bytes | None) -> tuple[bytes, str] | None:
-    """Carousel card 3 (owner 2026-12-24): a second photo of the article that is Cliché's own (AI or her upload) —
-    never a brand's or a source's photo, which are credited on the site and not reposted."""
-    import hashlib
-    skip = hashlib.sha256(exclude).hexdigest() if exclude else ""
-    for r in db.all("""select storage_path from visual_assets where article_id = %s and active and social_post_id is null
-                       and format = 'web_inline' and not third_party and origin in ('ai_generated', 'owner_upload')
-                       order by sort, created_at""", [article_id]):
-        try:
-            data = storage.read(r["storage_path"])
-        except FileNotFoundError:
-            continue
-        if hashlib.sha256(data).hexdigest() != skip:
-            return data, r["storage_path"]
-    return None
-
-
-def _carousel_assets(article_id: str, content: dict, photos: dict[str, tuple[bytes, str]], *, social_post_id: str,
-                     run_id: str | None, force: bool = False) -> list[dict]:
+def _carousel_assets(article_id: str | None, content: dict, photos: dict[str, dict], *, social_post_id: str,
+                     run_id: str | None, force: bool = False, flags: dict | None = None) -> list[dict]:
     """The 3-card carousel from the CLICHÉ master: one Canva copy (or one local drawing) gives the three pages; each page
-    becomes its own visual. Only Cliché's own photos come here, so Canva may be used."""
+    becomes its own visual. The photos come from services/social_photos: Canva is used only when all of them may go there."""
     key = "ig_carousel"
-    raw = {f: b for f, (b, _) in photos.items()}
-    ih = _input_hash(key, content, [raw.get("IMAGE"), raw.get("IMAGE2")], False)
-    inp = {"template": key, "content": content, "photos": {f: p for f, (_, p) in photos.items()}, "local": False}
+    raw = {f: x["data"] for f, x in photos.items()}
+    local = not all(x["canva_ok"] for x in photos.values())
+    src = [y for x in photos.values() if (y := social_photos.source_of(x))]
+    rights = list(dict.fromkeys(y["rights"] for y in src if y.get("rights")))
+    ih = _input_hash(key, content, [raw.get("IMAGE"), raw.get("IMAGE2")], local)
+    inp = {"template": key, "content": content, "photos": {f: x["path"] for f, x in photos.items()}, "local": local,
+           **({"rights": rights} if rights else {})}
+    credit = "; ".join(dict.fromkeys(images.credit_for(y) for y in src)) or "Cliché"
+    lic = " ".join(dict.fromkeys(images.license_for(y) for y in src)) or "Cliché šablon"
     prev = [] if force else db.all("""select storage_path, content_hash, origin, mime, render_report from visual_assets
                                       where article_id = %s and input_hash like %s order by created_at desc limit 3""",
                                    [article_id, ih + ":%"])
@@ -1071,17 +1063,19 @@ def _carousel_assets(article_id: str, content: dict, photos: dict[str, tuple[byt
         made = sorted(prev, key=lambda r: (r["render_report"] or {}).get("page", 0))
         files = [(r["storage_path"], r["content_hash"], r["origin"], {**(r["render_report"] or {}), "reused": True}) for r in made]
     else:
-        tpl, pages, origin, rep = _render_pages(key, content, raw, canva_ok=True, run_id=run_id)
+        tpl, pages, origin, rep = _render_pages(key, content, raw, canva_ok=not local, run_id=run_id)
         stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
-        files = [(*storage.save(f"assets/{article_id}/ig_carousel-{stamp}-{i + 1}.png", pg), origin, {**rep, "page": i})
+        files = [(*storage.save(f"assets/{article_id or 'misc'}/ig_carousel-{stamp}-{i + 1}.png", pg), origin, {**rep, "page": i})
                  for i, pg in enumerate(pages)]
     out = []
     for i, (path, h, origin, rep) in enumerate(files):
         out.append(db.one("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height, storage_path,
-                             origin, license, credit, alt_text, content_hash, run_id, input_hash, render_report)
-                             values (%s,%s,%s,'ig_carousel',%s,%s,%s,%s,'Cliché šablon','Cliché',%s,%s,%s,%s,%s) returning *""",
-                          [article_id, social_post_id, tpl["id"], tpl["width"], tpl["height"], path, origin,
-                           content.get("title", ""), h, run_id, f"{ih}:{i}", _j({**rep, "page": i, "input": {**inp, "page": i}})]))
+                             origin, license, credit, third_party, alt_text, content_hash, run_id, input_hash, render_report)
+                             values (%s,%s,%s,'ig_carousel',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
+                          [article_id, social_post_id, tpl["id"], tpl["width"], tpl["height"], path, origin, lic, credit, bool(src),
+                           content.get("title", ""), h, run_id, f"{ih}:{i}",
+                           _j({**{k: x for k, x in rep.items() if k not in ("photo_missing", "photo_note")}, "page": i,
+                               "input": {**inp, "page": i}, **(flags or {})})]))
     return out
 
 
@@ -1107,7 +1101,7 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
     old = db.one("select * from visual_assets where id = %s", [asset_id])
     if not old or not old["active"] or not old["social_post_id"]:
         raise LookupError("Vizual nije pronađen među aktivnim vizualima društvenih mreža.")
-    sp = db.one("select state::text, asset_ids from social_posts where id = %s", [old["social_post_id"]])
+    sp = db.one("select state::text, channel::text channel, asset_ids from social_posts where id = %s", [old["social_post_id"]])
     if not sp or sp["state"] in ("publishing", "published", "rejected"):
         raise PermissionError("Objavljena ili odbijena objava se ne menja.")
     inp = (old["render_report"] or {}).get("input")
@@ -1124,8 +1118,17 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
         except FileNotFoundError:   # control of PR 41, point 3: never silently a picture without its photo
             raise ValueError("Fotografija od koje je ovaj vizual napravljen više nije sačuvana; vizual je ostao kakav je. "
                              "Za novu fotografiju koristi „Napravi vizual ponovo“.")
-    aid, claim = str(old["article_id"]), f"regen:{asset_id}"
-    if not _claim(aid, claim):
+    # owner 2026-12-25: a permission withdrawn (or narrowed) meanwhile holds for a visual made again too
+    local = bool(inp.get("local"))
+    for sha in inp.get("rights") or []:
+        p = social_photos.permission(sha, social_photos.platform_of(sp["channel"]))
+        if not p or not p["edit_allowed"]:
+            raise PermissionError("Dozvola za ovu fotografiju na ovoj mreži više ne važi; vizual je ostao kakav je.")
+        local = local or not p["canva_allowed"]
+    inp = {**inp, "local": local}
+    # a post of an older cliche.rs text has no article here; two clicks are then stopped by the check under lock at the end
+    aid, claim = str(old["article_id"]) if old["article_id"] else None, f"regen:{asset_id}"
+    if aid and not _claim(aid, claim):
         raise PermissionError("Ova slika se već pravi ponovo; sačekaj da se završi.")
     try:
         rep = {}
@@ -1136,7 +1139,7 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
         else:
             tpl, data, origin = _render_png(key, content, photos.get("IMAGE"), canva_ok=not inp.get("local"), report=rep)
         jpeg = data[:3] == b"\xff\xd8\xff"
-        path, h = storage.save(f"assets/{aid}/{key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
+        path, h = storage.save(f"assets/{aid or 'misc'}/{key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
                                f"{'.jpg' if jpeg else '.png'}", data)
         try:
             new_id = _commit_regenerated(old, inp, content, rep, tpl, path, h, jpeg, origin, user_id)
@@ -1145,7 +1148,8 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
                 f.unlink()
             raise
     finally:
-        _release(aid, claim)
+        if aid:
+            _release(aid, claim)
     return {"asset_id": new_id, "origin": origin}
 
 
@@ -1165,7 +1169,8 @@ def _commit_regenerated(old, inp, content, rep, tpl, path, h, jpeg, origin, user
                         [old["article_id"], old["social_post_id"], tpl["id"], old["format"], old["width"], old["height"], path,
                          "image/jpeg" if jpeg else "image/png", origin, old["license"], old["credit"], old["alt_text"], h,
                          old["source_url"], old["source_page_url"], old["third_party"],
-                         _j({**rep, "input": {**inp, "content": content}, "regenerated_from": str(old["id"])})]).fetchone()
+                         _j({**rep, "input": {**inp, "content": content}, "regenerated_from": str(old["id"]),
+                             **{k: x for k, x in (old["render_report"] or {}).items() if k in ("photo_missing", "photo_note")}})]).fetchone()
         c.execute("update visual_assets set active = false where id = %s", [old["id"]])
         c.execute("update social_posts set asset_ids = array_replace(asset_ids, %s::uuid, %s::uuid) where id = %s",
                   [old["id"], new["id"], old["social_post_id"]])
@@ -2231,13 +2236,13 @@ def drop_social_photo(article_id: str, *, conn=None) -> None:
     db.exec("update articles set meta = meta - 'social_photo' where id = %s", [article_id], conn)
 
 
-def _src_path(article_id: str, data: bytes | None) -> str | None:
+def _src_path(article_id: str | None, data: bytes | None) -> str | None:
     """An unchanging copy (by hash) of a photo a visual is made from, so the visual records its photo (horoscope cards
     too) and can be made again from the very same one."""
     if data is None:
         return None
     import hashlib
-    path = f"assets/{article_id}/social-src-{hashlib.sha256(data).hexdigest()[:24]}.png"
+    path = f"assets/{article_id or 'misc'}/social-src-{hashlib.sha256(data).hexdigest()[:24]}.png"
     if not storage.resolve(path):
         storage.save(path, data)
     return path
@@ -2483,14 +2488,231 @@ def horoscope_weekly_carousel(v: dict, article_id: str, palette: str) -> tuple[l
     return slides, cards
 
 
+def _social_run(task: dict, art: dict, *, trigger: str, user_id: str | None, execution_id: str | None):
+    """Teodora's texts for the networks. control of PR 41 (round 2), point 1: the same input to the same agent version
+    reuses its earlier result (no new paid call); a changed text, headline, category or agent version makes a new one."""
+    import hashlib
+    ver = db.one("""select av.id, av.provider, av.model from agents ag join agent_versions av on av.id = ag.active_version_id
+                    where ag.key = 'social_media'""") or {}
+    # round 3: the provider actually used is part of the key, so a mock (test mode) result is never reused once the
+    # agent runs live, and the other way round
+    used, simulated = resolve_provider(ver.get("provider") or "mock")
+    ikey = "social:" + hashlib.sha256(json.dumps({"t": task, "v": str(ver.get("id")), "p": used, "s": simulated,
+                                                  "m": ver.get("model")}, sort_keys=True, default=str).encode()).hexdigest()
+    return run_agent("social_media", task=task, trigger=trigger, user_id=user_id,
+                     task_kind="social", knowledge_query="društvene mreže ton",
+                     mock_context={"article": art, **({"osvezavanje": task["osvezavanje"]} if "osvezavanje" in task else {})},
+                     workflow_execution_id=execution_id, idempotency_key=ikey)
+
+
+def _social_look(a: dict, v: dict, category_name: str | None) -> dict:
+    """What the posts of one article share: title, category, colours and its photos (services/social_photos)."""
+    spec = a["design_spec"] or {}
+    headline = v["headline"].replace("[TEST] ", "")
+    # owner 2026-12-25: the short title Nina wrote for an earlier headline is not put on the new posts
+    fresh = spec.get("made_for_headline") in (None, "", v["headline"])
+    aid = str(a["id"])
+    return {"article_id": aid, "kind": a["kind"], "is_test": a["is_test"], "version": v, "headline": headline,
+            "subtitle": v.get("subtitle") or "", "intro": v.get("intro") or "",
+            "weekly": _weekly_horoscope(a, v), "palette": spec.get("palette"),
+            "kicker": spec.get("kicker") or (category_name.upper() if category_name else "CLICHÉ"),
+            "category": category_name or spec.get("kicker") or "Cliché",
+            "title": (spec.get("overlay_title") if fresh else "") or headline,
+            "carousel_slides": spec.get("carousel_slides") or [],
+            "photos": social_photos.of_article(aid) if a["kind"] == "article" else [], "refresh_id": None,
+            "product_text": a["kind"] == "article" and _is_product_text(v)}
+
+
+def _social_alternative(look: dict, art: dict, *, trigger: str, user_id: str | None, execution_id: str | None) -> list[dict]:
+    """Owner 2026-12-25: when none of the text's own photos may go on some network, Nina offers an allowed one instead of
+    an empty card: up to two photos of the free libraries, looked at once (one small call). It is never presented as the
+    product or place of the text, and it gives way as soon as the real photo's permission is recorded. Returns what is
+    saved ([{path, credit, page_url, image_url, stock, alt}]); nothing is looked for in test mode or without a library."""
+    stocks = _stocks() if _research_enabled() else []
+    query = (look["version"].get("extra") or {}).get("stock_query") or f"{look['category']} {look['title']}"
+    if not stocks:
+        return []
+    by_id: dict[str, dict] = {}
+    for q in dict.fromkeys([query[:90], look["category"]]):
+        for name, key in stocks:
+            try:
+                found = images.stock_search(name, q, key)
+            except Exception:  # noqa: BLE001  a library that does not answer is simply not offered
+                continue
+            for c in found:
+                if len(by_id) < 8 and c["image_url"] not in {x["image_url"] for x in by_id.values()}:
+                    try:
+                        c["preview"] = images.fetch_preview(c["preview_url"])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    c["id"] = f"m{len(by_id) + 1}"
+                    by_id[c["id"]] = c
+        if len(by_id) >= 4:
+            break
+    if not by_id:
+        return []
+    want = ("Fotografija atmosfere teme za objavu na društvenim mrežama, jer originali još nemaju dozvolu za mreže. Bez "
+            "prepoznatljivog proizvoda, pakovanja, automobila, brenda ili konkretnog mesta iz teksta: ne sme da izgleda kao "
+            "da prikazuje ono o čemu tekst piše. Glavni motiv u sredini, mirna površina za naslov (uspravan kadar).")
+    slots = [{"slot": s, "source": "stock", "where": w, "want": want} for s, w in (("mreze-1", "glavna slika objave"), ("mreze-2", "druga slika karusela"))]
+    problems: list[str] = []
+    picks = _pick(slots, by_id, {s["slot"]: list(by_id) for s in slots}, art, trigger=trigger, user_id=user_id,
+                  execution_id=execution_id, problems=problems)
+    out = []
+    for s in slots:
+        c = by_id.get(picks.get(s["slot"], ""))
+        if not c:
+            continue
+        try:
+            data, _, _ = _materialize(c)
+        except Exception:  # noqa: BLE001
+            continue
+        out.append({"path": _src_path(look["article_id"], data), "credit": c["publisher"], "page_url": c["page_url"], "image_url": c["image_url"],
+                    "stock": c["stock"], "alt": c.get("alt") or ""})
+    return out
+
+
+def _networks_without_photo(look: dict) -> list[str]:
+    return [p for p in social_photos.PLATFORMS if not social_photos.split(look["photos"], p)[0]]
+
+
+def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list[dict] | None = None, *, skip: set[str] | None = None,
+                    keep: dict[str, dict] | None = None) -> tuple[list[str], list[str]]:
+    """The posts and their visuals from Teodora's texts. No agent is called here, so the same texts can get new pictures
+    for free (rebuild_social). skip: channels that keep their post; keep: captions she already edited, per channel."""
+    article_id, title, kicker, category, v = look["article_id"], look["title"], look["kicker"], look["category"], look["version"]
+    skip, keep = skip or set(), keep or {}
+    created: list[str] = []
+    notes: list[str] = []
+    pal = look["palette"] or "ivory"
+    stand_in = [{**x, "canva_ok": True, "permission": None} for x in social_photos.alternatives(alt)]
+    photos: dict[str, list[dict]] = {}
+    flags: dict[str, dict] = {}
+    for p in social_photos.PLATFORMS:
+        ok, blocked = social_photos.split(look["photos"], p)
+        photos[p] = ok or stand_in
+        if look["kind"] != "horoscope" and not ok:
+            why = social_photos.missing_note(look["photos"], [p]) if blocked else "tekst nema nijednu sačuvanu fotografiju"
+            flags[p] = ({"photo_note": f"Koristi se fotografija atmosfere iz besplatne biblioteke, jer originali još ne smeju na ovu mrežu: {why}."}
+                        if stand_in else {"photo_missing": True, "photo_note": f"Objava je bez fotografije: {why}."})
+
+    def post(channel: str, caption: str, hashtags: list, slides: list, renders: list[tuple[str, dict, dict | bytes | None]],
+             assets=None) -> None:
+        if channel in skip:
+            return
+        mine = keep.get(channel) or {}
+        caption, hashtags = mine.get("caption", caption), mine.get("hashtags", hashtags)
+        platform = social_photos.platform_of(channel)
+        used = [x for _, _, x in renders if isinstance(x, dict)] + ([x for x in assets[0]] if assets else [])
+        credits = list(dict.fromkeys(x["credit"] for x in used if x["kind"] in ("third", "unknown") and x["credit"]))
+        if caption and (missing := [c for c in credits if c not in caption]):   # somebody else's photo is always signed
+            caption = f"{caption}\n\nFoto: {', '.join(missing)}"
+        sp = db.one("""insert into social_posts(article_id, channel, caption, hashtags, slides, link_url, run_id, is_test, refresh_id)
+                       values (%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                    [article_id, channel, caption, hashtags, _j(slides), url, run_id, look["is_test"], look["refresh_id"]])
+        created.append(str(sp["id"]))   # noted first: a failure below must not leave an unknown half-made post
+        fl = flags.get(platform)
+        if assets:
+            ids = [str(x["id"]) for x in assets[1](str(sp["id"]), fl)]
+        else:
+            ids = []
+            for tk, c, ph in renders:
+                raw = ph["data"] if isinstance(ph, dict) else ph
+                src = social_photos.source_of(ph) if isinstance(ph, dict) else None
+                ids.append(str(_render_asset(article_id, tk, c, raw, c.get("title", ""), social_post_id=str(sp["id"]), run_id=run_id,
+                                             photo_source=src, flags=fl,
+                                             photo_path=ph["path"] if isinstance(ph, dict) else _src_path(article_id, raw))["id"]))
+        db.exec("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, sp["id"]])
+
+    feed, car, tt = o["instagram_feed"], o.get("instagram_carousel") or {}, o.get("tiktok") or {}
+    if look["kind"] == "horoscope":
+        if look["weekly"]:
+            pal = look["palette"] or "blush"
+            slides, cards = horoscope_weekly_carousel(v, article_id, pal)
+            story_title, story_photo = cards[0][1]["title"], cards[0][2]
+        else:
+            pal = "noir"
+            slides, cards = horoscope_carousel(v)
+            story_title, story_photo = look["headline"], None
+        post("instagram_carousel", car.get("caption") or feed["caption"], feed.get("hashtags", []), slides, cards)
+        post("instagram_story", "", [], o["instagram_story"]["frames"],
+             [("horoscope_story", {"category": "Horoskop", "title": story_title, "palette": pal}, story_photo)])
+        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": pal}, story_photo)])
+        # TikTok gets the same cards as the Instagram carousel: every sign stays readable (4:5 photos are shown as they are)
+        post("tiktok", tt.get("caption") or feed["caption"], tt.get("hashtags") or feed.get("hashtags", []), slides, cards)
+        return created, notes
+
+    def nth(platform: str, i: int) -> dict | None:
+        return photos[platform][i] if i < len(photos[platform]) else None
+    ig = photos["instagram"]
+    # owner's rules 2026-12-14: every Instagram image has the Cliché logo at the top and the category at the bottom;
+    # a Story also has the title, cliche.rs and "Link u bio" (the bio link is the Lnk.Bio page)
+    post("instagram_feed", feed["caption"], feed.get("hashtags", []), [],
+         [("ig_post", {"category": category, "title": title, "palette": pal}, nth("instagram", 0))])
+    slides = car.get("slides") or look["carousel_slides"]
+    # owner 2026-12-24: 3 cards — photo + title, burgundy card with text, a second photo with text
+    if len(ig) > 1:
+        mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
+        last = slides[-1] if len(slides) > 2 else {}
+        cc = {"category": category, "title": title, "body_title": mid.get("title") or look["subtitle"] or title,
+              "body": mid.get("text", "") or look["intro"] or title,
+              "title2": last.get("title") or last.get("text") or look["subtitle"] or title}
+        cslides = [{"title": title, "text": ""}, {"title": cc["body_title"], "text": cc["body"]},
+                   {"title": cc["title2"], "text": "Više na cliche.rs"}]
+        post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), cslides, [],
+             assets=(ig[:2], lambda sp_id, fl: _carousel_assets(article_id, cc, {"IMAGE": ig[0], "IMAGE2": ig[1]},
+                                                                social_post_id=sp_id, run_id=run_id, flags=fl)))
+    elif slides and "instagram_carousel" not in skip:
+        notes.append("Karusel nije napravljen: za tri kartice trebaju dve fotografije koje smeju na Instagram.")
+    frames = o["instagram_story"]["frames"][:4]
+    post("instagram_story", "", [], frames,
+         [("ig_story", {"category": category, "title": title if i == 0 else (f.get("title") or title),
+                        "body": f.get("text", ""), "palette": pal}, nth("instagram", i) or nth("instagram", 0))
+          for i, f in enumerate(frames)])
+    post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, nth("facebook", 0))])
+    # an older agent version without a TikTok part: the carousel slides (or story frames) become the TikTok slides
+    tslides = (tt.get("slides") or car.get("slides") or frames)[:TIKTOK_SLIDES_MAX]
+    if tslides:
+        tslides = [{**tslides[0], "title": tslides[0].get("title") or title, "post_title": _short(tt.get("title") or title, 90)}] + tslides[1:]
+        post("tiktok", tt.get("caption") or feed["caption"], tt.get("hashtags") or feed.get("hashtags", []), tslides,
+             [("tiktok_cover" if i == 0 and nth("tiktok", 0) else "tiktok_photo",
+               {"kicker": kicker if i == 0 else "", "category": category if i == 0 else "", "title": sl.get("title", ""),
+                "body": sl.get("text", ""), "palette": pal}, nth("tiktok", i)) for i, sl in enumerate(tslides)])
+    blocked = social_photos.missing_note(look["photos"], list(social_photos.PLATFORMS))
+    if blocked:
+        notes.append(f"Fotografije koje još ne smeju na mreže: {blocked}. Kada potvrdiš dozvolu (kartica „Fotografije za mreže“), "
+                     "besplatno napravi slike ponovo.")
+        if flags:
+            notes.append("Do tada je na nekim objavama fotografija atmosfere iz besplatne biblioteke." if stand_in else
+                         "Do tada su neke objave bez fotografije i traže tvoju posebnu potvrdu.")
+    return created, notes
+
+
+def _reel_cover(look: dict, previous: dict, alt: list[dict] | None) -> dict:
+    """Cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it). It goes on
+    Instagram and TikTok, so its photo must be allowed on both."""
+    tiktok = {x["sha"] for x in social_photos.split(look["photos"], "tiktok")[0]}
+    ok = [x for x in social_photos.split(look["photos"], "instagram")[0] if x["sha"] in tiktok]
+    ok = ok or [{**x, "canva_ok": True} for x in social_photos.alternatives(alt)]
+    photo = ok[0] if ok else None
+    raw, canva_ok = (photo["data"], photo["canva_ok"]) if photo else (None, True)
+    content = {"category": look["category"], "title": look["title"], "palette": look["palette"] or "ivory"}
+    ih = _input_hash("ig_reel_cover", content, [raw], not canva_ok)
+    rights = {"rights": [photo["sha"]]} if photo and photo["permission"] else {}
+    if previous.get("input_hash") == ih and previous.get("path") and storage.resolve(previous["path"]):
+        return {**previous, **rights, "reused": True}   # unchanged: no new Canva call (control of PR 41, 5c)
+    _, png, origin = _render_png("ig_reel_cover", content, raw, canva_ok=canva_ok)
+    path, _h = storage.save(f"assets/{look['article_id'] or 'misc'}/reel-cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", png)
+    return {"path": path, "origin": origin, "input_hash": ih, **rights}
+
+
 def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
     a = db.one("select * from articles where id = %s", [article_id])
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
     art = {"headline": v["headline"], "subtitle": v["subtitle"], "intro": v["intro"], "social_angle": v["social_angle"],
            "category": cat["name_sr"] if cat else "", "kind": a["kind"], "url": f"https://cliche.rs/{v['slug']}/"}
-    hw = _weekly_horoscope(a, v)
-    if hw:   # owner 2026-12-14: the weekly horoscope is humorous, and so are its posts
+    if hw := _weekly_horoscope(a, v):   # owner 2026-12-14: the weekly horoscope is humorous, and so are its posts
         art.update({"ton": "šaljiv i duhovit, sa ukusom (nedeljni horoskop)", "tema": (hw.get("theme") or {}).get("title", "")})
     task = {"article": art, "body_excerpt": v["body_md"][:2500]}
     if rev := revision.active(a):
@@ -2500,126 +2722,30 @@ def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str |
                             "previous_posts": db.all("""select distinct on (channel) channel::text channel, caption from social_posts
                                                         where article_id = %s and created_at < %s::timestamptz
                                                         order by channel, created_at desc""", [article_id, rev["requested_at"]])}
-    # control of PR 41 (round 2), point 1: the same input to the same agent version reuses its earlier result
-    # (no new paid call); a changed text, headline, category or agent version makes a new one
-    import hashlib
-    ver = db.one("""select av.id, av.provider, av.model from agents ag join agent_versions av on av.id = ag.active_version_id
-                    where ag.key = 'social_media'""") or {}
-    # round 3: the provider actually used is part of the key, so a mock (test mode) result is never reused once the
-    # agent runs live, and the other way round
-    used, simulated = resolve_provider(ver.get("provider") or "mock")
-    ikey = "social:" + hashlib.sha256(json.dumps({"t": task, "v": str(ver.get("id")), "p": used, "s": simulated,
-                                                  "m": ver.get("model")}, sort_keys=True, default=str).encode()).hexdigest()
-    res = run_agent("social_media", task=task, trigger=trigger, user_id=user_id,
-                    task_kind="social", knowledge_query="društvene mreže ton", mock_context={"article": art},
-                    workflow_execution_id=execution_id, idempotency_key=ikey)
-    o = res.output
-    spec = a["design_spec"] or {}
-    pal = spec.get("palette", "ivory")
-    kicker = spec.get("kicker") or (cat["name_sr"].upper() if cat else "CLICHÉ")
-    category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
-    title = spec.get("overlay_title") or v["headline"].replace("[TEST] ", "")
-    photo, photo_path, social_notes = None, None, []
-    if own := social_photo(article_id):
-        photo, photo_path = own
-    elif storage.resolve(f"assets/{article_id}/photo.png"):
+    res = _social_run(task, art, trigger=trigger, user_id=user_id, execution_id=execution_id)
+    look = _social_look(a, v, cat["name_sr"] if cat else None)
+    social_notes = []
+    if a["kind"] == "article" and not social_photo(article_id) and storage.resolve(f"assets/{article_id}/photo.png"):
         # a photo without a recorded origin (made before 2026-12-24) may be someone else's: never reposted
         social_notes.append("Fotografija bez zabeleženog porekla nije korišćena na mrežama; postavi je kao svoju "
                             "(„Postavi svoju fotografiju“ → Moja) ako jeste.")
+    saved = (a["meta"] or {}).get("social_alternative") or {}
+    alt = saved.get("photos") if saved.get("headline") == v["headline"] else None   # looked for once per headline
+    if alt is None and a["kind"] == "article" and _networks_without_photo(look):
+        alt = _social_alternative(look, art, trigger=trigger, user_id=user_id, execution_id=execution_id)
     db.exec("update social_posts set state = 'rejected' where article_id = %s and state in ('draft','awaiting_approval')", [article_id])
-    created = []
-
-    def post(channel: str, caption: str, hashtags: list, slides: list, renders: list[tuple[str, dict, bytes | None]],
-             assets=None) -> None:
-        sp = db.one("""insert into social_posts(article_id, channel, caption, hashtags, slides, link_url, run_id, is_test)
-                       values (%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
-                    [article_id, channel, caption, hashtags, _j(slides), art["url"], res.run_id, a["is_test"]])
-        ids = [str(x["id"]) for x in assets(str(sp["id"]))] if assets else \
-            [str(_render_asset(article_id, tk, c, ph, c.get("title", ""), social_post_id=str(sp["id"]), run_id=res.run_id,
-                               photo_path=_src_path(article_id, ph))["id"])
-             for tk, c, ph in renders]
-        db.exec("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, sp["id"]])
-        created.append(str(sp["id"]))
-
-    if hw:
-        pal = spec.get("palette") or "blush"
-        slides, cards = horoscope_weekly_carousel(v, article_id, pal)
-        post("instagram_carousel", o.get("instagram_carousel", {}).get("caption") or o["instagram_feed"]["caption"],
-             o["instagram_feed"].get("hashtags", []), slides, cards)
-        cover = cards[0]
-        post("instagram_story", "", [], o["instagram_story"]["frames"],
-             [("horoscope_story", {"category": "Horoskop", "title": cover[1]["title"], "palette": pal}, cover[2])])
-        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": pal}, cover[2])])
-        tt = o.get("tiktok") or {}
-        # TikTok gets the same cards as the Instagram carousel (as the daily horoscope does)
-        post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"], tt.get("hashtags") or o["instagram_feed"].get("hashtags", []),
-             slides, cards)
-    elif a["kind"] == "horoscope":
-        slides, cards = horoscope_carousel(v)
-        post("instagram_carousel", o.get("instagram_carousel", {}).get("caption") or o["instagram_feed"]["caption"],
-             o["instagram_feed"].get("hashtags", []), slides, cards)
-        post("instagram_story", "", [], o["instagram_story"]["frames"],
-             [("horoscope_story", {"category": "Horoskop", "title": v["headline"].replace("[TEST] ", ""), "palette": "noir"}, None)])
-        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": "noir"}, None)])
-        tt = o.get("tiktok") or {}
-        # the same cards as the Instagram carousel: every sign stays readable (TikTok shows 4:5 photos as they are)
-        post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"], tt.get("hashtags") or o["instagram_feed"].get("hashtags", []),
-             slides, cards)
-    else:
-        # owner's rules 2026-12-14: every Instagram image has the Cliché logo at the top and the category at the bottom;
-        # a Story also has the title, cliche.rs and "Link u bio" (the bio link is the Lnk.Bio page)
-        post("instagram_feed", o["instagram_feed"]["caption"], o["instagram_feed"].get("hashtags", []), [],
-             [("ig_post", {"category": category, "title": title, "palette": pal}, photo)])
-        car = o.get("instagram_carousel") or {}
-        slides = car.get("slides") or spec.get("carousel_slides") or []
-        # owner 2026-12-24: 3 cards — photo + title, burgundy card with text, a second photo with text
-        second = _own_second_photo(article_id, photo) if photo is not None else None
-        if photo is not None and second:
-            mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
-            last = slides[-1] if len(slides) > 2 else {}
-            cc = {"category": category, "title": title, "body_title": mid.get("title") or v.get("subtitle") or title,
-                  "body": mid.get("text", "") or v.get("intro") or title,
-                  "title2": last.get("title") or last.get("text") or v.get("subtitle") or title}
-            cslides = [{"title": title, "text": ""}, {"title": cc["body_title"], "text": cc["body"]},
-                       {"title": cc["title2"], "text": "Više na cliche.rs"}]
-            post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), cslides, [],
-                 assets=lambda sp_id: _carousel_assets(article_id, cc, {"IMAGE": (photo, photo_path), "IMAGE2": second},
-                                                       social_post_id=sp_id, run_id=res.run_id))
-        elif slides:
-            social_notes.append("Karusel nije napravljen: za tri kartice trebaju dve Cliché fotografije (naslovna i još jedna "
-                                "sopstvena ili AI), a tuđe se ne objavljuju na mrežama.")
-        frames = o["instagram_story"]["frames"][:4]
-        post("instagram_story", "", [], frames,
-             [("ig_story", {"category": category, "title": title if i == 0 else (f.get("title") or title),
-                            "body": f.get("text", ""), "palette": pal}, photo)
-              for i, f in enumerate(frames)])
-        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": kicker, "title": title, "palette": pal}, photo)])
-        tt = o.get("tiktok") or {}
-        # an older agent version without a TikTok part: the carousel slides (or story frames) become the TikTok slides
-        tslides = (tt.get("slides") or car.get("slides") or frames)[:TIKTOK_SLIDES_MAX]
-        if tslides:
-            tslides = [{**tslides[0], "title": tslides[0].get("title") or title, "post_title": _short(tt.get("title") or title, 90)}] + tslides[1:]
-            post("tiktok", tt.get("caption") or o["instagram_feed"]["caption"],
-                 tt.get("hashtags") or o["instagram_feed"].get("hashtags", []), tslides,
-                 [("tiktok_cover" if i == 0 and photo is not None else "tiktok_photo",
-                   {"kicker": kicker if i == 0 else "", "category": category if i == 0 else "", "title": sl.get("title", ""),
-                    "body": sl.get("text", ""), "palette": pal}, photo if i == 0 else None) for i, sl in enumerate(tslides)])
+    o = res.output
+    created, notes = _social_package(look, o, res.run_id, art["url"], alt)
     reel = {"reel_concept": o.get("reel_concept", ""), "tiktok_video_concept": (o.get("tiktok") or {}).get("video_concept", "")}
+    if alt:
+        reel["social_alternative"] = {"headline": v["headline"], "photos": alt}
     if a["kind"] != "horoscope":
-        try:  # cover for a Reel / short video: logo at the top, the article title at the bottom (made by hand from it)
-            rc_content = {"category": category, "title": title, "palette": pal}
-            ih = _input_hash("ig_reel_cover", rc_content, [photo], False)
-            prev = (a["meta"] or {}).get("reel_cover") or {}
-            if prev.get("input_hash") == ih and prev.get("path") and storage.resolve(prev["path"]):
-                reel["reel_cover"] = {**prev, "reused": True}   # unchanged: no new Canva call (control of PR 41, 5c)
-            else:
-                _, png, origin = _render_png("ig_reel_cover", rc_content, photo)
-                path, _h = storage.save(f"assets/{article_id}/reel-cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", png)
-                reel["reel_cover"] = {"path": path, "origin": origin, "input_hash": ih}
+        try:
+            reel["reel_cover"] = _reel_cover(look, (a["meta"] or {}).get("reel_cover") or {}, alt)
         except Exception as e:  # noqa: BLE001  the cover is extra material: it never stops the package
             reel["reel_cover_error"] = str(e)[:200]
-    if social_notes:
-        reel["social_note"] = " ".join(social_notes)
+    if social_notes + notes:
+        reel["social_note"] = " ".join(social_notes + notes)
     db.exec("""update articles set state = 'awaiting_approval', meta = (meta - 'reel_cover' - 'reel_cover_error' - 'social_note') || %s
                where id = %s""", [_j(reel), article_id])
     revision.finish(article_id)

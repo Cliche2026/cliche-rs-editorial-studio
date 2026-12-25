@@ -221,6 +221,9 @@ SOCIAL = {
             "video_concept": S},
             "required": ["caption", "hashtags", "slides"]},
         "reel_concept": S,
+        # only for „Osveži društvene mreže“ (owner 2026-12-25): is the published text still worth posting
+        "topicality": {"type": "object", "properties": {"status": {"type": "string", "enum": ["aktuelno", "proveriti", "zastarelo"]},
+                                                        "reason": S}, "required": ["status", "reason"]},
     },
     "required": ["instagram_feed", "instagram_story", "facebook"],
 }

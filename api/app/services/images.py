@@ -438,7 +438,7 @@ def pixabay_search(query: str, key: str, per_page: int = 4) -> list[dict]:
         return r.json()
     out = []
     for hit in _cached("pixabay", params, fetch).get("hits", [])[:per_page]:
-        big = hit.get("largeImageURL")   # up to 1280 px; fullHD/original need approved full API access
+        big = hit.get("fullHDURL") or hit.get("largeImageURL")   # 1280 px; 1920 px once Pixabay approves full API access
         if not big or (hit.get("imageWidth") or 0) < MIN_WIDTH:
             continue
         author = hit.get("user") or "Pixabay"
@@ -456,9 +456,9 @@ def pixabay_again(page_url: str, key: str) -> str:
         raise ImageRejected("adresa fotografije je istekla")
     r = httpx.get(PIXABAY_API, params={"id": m.group(1), "key": key}, headers={"User-Agent": UA}, timeout=get_settings().http_timeout / 2)
     hits = r.json().get("hits", []) if r.status_code < 400 else []
-    if not hits or not hits[0].get("largeImageURL"):
+    if not hits or not (hits[0].get("fullHDURL") or hits[0].get("largeImageURL")):
         raise ImageRejected("fotografija više nije dostupna na Pixabay-u")
-    return hits[0]["largeImageURL"]
+    return hits[0].get("fullHDURL") or hits[0]["largeImageURL"]
 
 
 def stock_search(provider: str, query: str, key: str) -> list[dict]:

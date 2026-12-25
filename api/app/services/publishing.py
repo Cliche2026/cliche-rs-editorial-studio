@@ -11,7 +11,7 @@ from ..adapters import notify
 from ..adapters import tiktok as tiktok_ad
 from ..adapters import wordpress as wp_ad
 from ..adapters.base import DefiniteFailure, EndpointNotAllowed, UnknownOutcome, is_live
-from . import checks, products
+from . import checks, products, social_photos
 
 
 class ApprovalError(Exception):
@@ -293,7 +293,8 @@ def restore_version(article_id: str, user: dict, version_id: str) -> dict:
     return edit_article(article_id, user, {}, f"Vraćena verzija {v['version_no']}", base_version_id=str(v["id"]))
 
 
-def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = None, comment: str = "") -> dict:
+def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = None, comment: str = "",
+                   confirm_no_photo: bool = False) -> dict:
     scheduled_for = _aware(scheduled_for)
     with db.tx() as c:
         s = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()
@@ -306,6 +307,11 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
         if danger:   # round 4: the same rule for social posts (single, "Odobri sve" and scheduled all pass here)
             raise ApprovalError("Objava ima link sa tajnim podatkom ili privatnom adresom: " + _list(danger)
                                 + ". Izmeni objavu, pa je odobri ponovo.")
+        _photo_gate(s, scheduled_for, c)
+        # owner 2026-12-25: a post that stayed without a photo (no permission) never slips through "Odobri sve"
+        if not confirm_no_photo and social_photos.without_photo(s, c):
+            raise ApprovalError("Objava je bez fotografije jer nijedna fotografija teksta još nema dozvolu za ovu mrežu. Potvrdi "
+                                "dozvolu i napravi slike ponovo, ili posebno potvrdi objavu bez fotografije.")
         h = c.execute("select social_post_hash(%s) h", [post_id]).fetchone()["h"]
         ap = c.execute("""insert into approvals(content_type, article_id, social_post_id, social_version_no, channel, content_hash,
                           decision, comment, approver_id, scheduled_for) values ('social_post', %s, %s, %s, %s, %s, 'approved', %s, %s, %s)
@@ -317,6 +323,12 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
     if scheduled_for:
         out["job"] = schedule_social(post_id, user, scheduled_for)
     return out
+
+
+def _photo_gate(post: dict, when: datetime | None, c=None) -> None:
+    """Owner 2026-12-25: every photo of the post has a permission in force for this network on the day it goes out."""
+    if why := social_photos.blocked_now(post, when, c):
+        raise ApprovalError("Fotografija nema važeću dozvolu za ovu mrežu: " + " ".join(why) + " Potvrdi dozvolu ili napravi slike ponovo.")
 
 
 RESCHEDULE_REFUSED = {
@@ -337,6 +349,7 @@ def schedule_social(post_id: str, user: dict, when: datetime) -> dict:
                           order by created_at desc limit 1""", [post_id, s["version_no"]]).fetchone()
         if not ap:
             raise ApprovalError("Nema važećeg odobrenja za ovu verziju objave.")
+        _photo_gate(s, when, c)
         mode = _mode(s["channel"])
         key = f"{s['channel']}:{post_id}:{ap['id']}:{mode}"
         ex = c.execute("select * from publication_jobs where idempotency_key = %s for update", [key]).fetchone()
@@ -402,6 +415,13 @@ def process_job(job_id: str, worker: str = "api") -> dict:
         notify.send("Objava zaustavljena", "Sadržaj ima link sa tajnim podatkom ili privatnom adresom. Izmeni ga i "
                     "odobri ponovo.", "error", "/approvals")
         return {"ok": False, "reason": "unsafe_link", "error": _list(danger)}
+    # owner 2026-12-25: a permission may have been withdrawn or have run out since the approval
+    if job["content_type"] == "social_post":
+        why = social_photos.blocked_now(db.one("select channel::text channel, asset_ids from social_posts where id = %s", [job["social_post_id"]]))
+        if why:
+            db.exec("select fail_publication_job(%s, %s, true)", [job_id, ("fotografija bez dozvole: " + " ".join(why))[:500]])
+            notify.send("Objava zaustavljena", "Fotografija više nema važeću dozvolu za ovu mrežu. " + " ".join(why), "error", "/social")
+            return {"ok": False, "reason": "photo_permission", "error": " ".join(why)}
     # configuration problems are found BEFORE the job counts as sent: nothing left the server, so the outcome is a
     # definite failure that can be retried after the fix, never an "unknown" that needs reconciling (review 3)
     try:

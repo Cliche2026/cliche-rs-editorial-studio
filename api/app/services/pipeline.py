@@ -8,7 +8,7 @@ from ..agents.runtime import AgentUnavailable, NoCredits
 import contextlib
 import contextvars
 
-from . import budget, photo_review, publishing, revision
+from . import budget, photo_review, publishing, revision, social_refresh
 
 _holding = contextvars.ContextVar("production_lock", default=False)
 
@@ -233,6 +233,7 @@ def _tick(rounds: int, execution_id: str | None) -> dict:
         log["tasks"].extend(run_tasks(execution_id=execution_id))
         if not step:
             break
+    log["social_refresh"] = social_refresh.run_pending(execution_id)
     log["publish"] = publishing.process_due()
     return log
 

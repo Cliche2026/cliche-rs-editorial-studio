@@ -199,6 +199,62 @@ def import_archive(pages: int = 5) -> dict:
     return {"imported": n, "simulated": False}
 
 
+def read_post(post_id: int) -> dict:
+    """One published post of cliche.rs, read from the public REST API (GET, no login): the real title, address, text and
+    photos. Nothing is ever written to the site here. A post that is not public is not readable this way."""
+    i = integration("wp_archive")
+    if i["mode"] != "live":
+        raise ValueError("Čitanje arhive cliche.rs nije uključeno (Podešavanja → Integracije → cliche.rs arhiva → Uživo).")
+    base = check_endpoint(i["config"].get("base_url", "https://cliche.rs")).rstrip("/")
+    with httpx.Client(timeout=get_settings().http_timeout, headers={"User-Agent": "ClicheEditorialStudio/1.0"}) as c:
+        r = c.get(f"{base}/wp-json/wp/v2/posts/{int(post_id)}", params={"_embed": "wp:featuredmedia,wp:term"})
+    if r.status_code in (401, 403, 404, 410):
+        raise LookupError("Tekst više nije javno dostupan na sajtu.")
+    if r.status_code >= 400:
+        raise httpx.HTTPError(f"cliche.rs je vratio grešku {r.status_code}")
+    p = r.json()
+    return {"id": p["id"], "url": p["link"], "published_at": p.get("date"), "title": md_strip(p["title"]["rendered"]),
+            "excerpt": md_strip(p["excerpt"]["rendered"]), "text": html_text(p["content"]["rendered"]),
+            "photos": post_photos(p, base)}
+
+
+def html_text(html: str) -> str:
+    import re
+    html = re.sub(r"(?is)<(script|style|figure|iframe|form)\b.*?</\1>", " ", html or "")
+    html = re.sub(r"(?i)</(p|h[1-6]|li|div|blockquote)>|<br\s*/?>", "\n", html)
+    return re.sub(r"\n\s*\n+", "\n\n", re.sub(r"[ \t]+", " ", md_strip(html))).strip()
+
+
+def post_photos(post: dict, base: str, limit: int = 6) -> list[dict]:
+    """[{url, alt, credit}] of a post: its featured photo, then the photos in the text. Only files on the site itself (or
+    on WordPress's own copy of them): never somebody else's server."""
+    from html.parser import HTMLParser
+    from urllib.parse import urlsplit
+
+    from ..services.images import _largest
+    site = (urlsplit(base).hostname or "").removeprefix("www.")
+    out: list[dict] = []
+
+    def add(url: str, alt: str, credit: str = "") -> None:
+        u = urlsplit(url or "")
+        host = (u.hostname or "").removeprefix("www.")
+        ours = host == site or (host in ("i0.wp.com", "i1.wp.com", "i2.wp.com", "i3.wp.com") and u.path.startswith((f"/{site}/", f"/www.{site}/")))
+        if u.scheme == "https" and ours and len(out) < limit and url not in {x["url"] for x in out}:
+            out.append({"url": url, "alt": md_strip(alt)[:200], "credit": md_strip(credit)[:120]})
+
+    for m in (post.get("_embedded") or {}).get("wp:featuredmedia") or []:
+        if m.get("media_type") == "image":
+            add(m.get("source_url") or "", m.get("alt_text") or "", (m.get("caption") or {}).get("rendered") or "")
+
+    class Imgs(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag == "img":
+                a = dict(attrs)
+                add(_largest(a.get("srcset") or "", a.get("data-src") or a.get("src") or "")[0], a.get("alt") or "")
+    Imgs().feed(post["content"]["rendered"] or "")
+    return out
+
+
 def md_strip(s: str) -> str:
     import html
     import re

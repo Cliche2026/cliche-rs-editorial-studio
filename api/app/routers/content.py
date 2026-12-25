@@ -10,7 +10,7 @@ from .. import db
 from ..adapters import notify
 from ..agents import handlers as h
 from ..security import media_url, require
-from ..services import budget, images, master_look, photo_checks, photo_review, photo_test, products, publishing, renderer, storage
+from ..services import budget, images, master_look, photo_checks, photo_review, photo_test, products, publishing, renderer, social_photos, social_refresh, storage
 from ..services import revision as revision_service
 
 router = APIRouter(prefix="/api", tags=["content"])
@@ -93,8 +93,8 @@ def overview(user: dict = Depends(require("read"))):
                             from publication_jobs j left join articles a on a.id = j.article_id and j.content_type = 'article'
                             left join social_posts s on s.id = j.social_post_id
                            where j.state in ('pending', 'unknown', 'claimed', 'submitted') order by j.scheduled_for limit 15""")
-    social = db.all("""select s.id, s.channel::text, s.caption, s.state::text, s.asset_ids, a.title
-                         from social_posts s join articles a on a.id = s.article_id
+    social = db.all("""select s.id, s.channel::text, s.caption, s.state::text, s.asset_ids, coalesce(a.title, r.title) title
+                         from social_posts s left join articles a on a.id = s.article_id left join social_refreshes r on r.id = s.refresh_id
                         where s.state = 'awaiting_approval' order by s.created_at desc limit 8""")
     for s in social:
         p = db.one("select storage_path from visual_assets where id = %s", [s["asset_ids"][0]]) if s["asset_ids"] else None
@@ -190,7 +190,7 @@ def calendar(start: date, end: date, user: dict = Depends(require("read"))):
       union all
       select 'social', s.id, coalesce(nullif(left(s.caption, 80), ''), a.title), a.kind, s.state::text,
              coalesce(pp.published_at, s.scheduled_for), c.name_sr, s.channel::text
-        from social_posts s join articles a on a.id = s.article_id left join categories c on c.id = a.category_id
+        from social_posts s left join articles a on a.id = s.article_id left join categories c on c.id = a.category_id
         left join lateral (select max(published_at) published_at from publications
                             where content_key = s.id::text and content_type = 'social_post') pp on true
        where s.state in ('approved', 'scheduled', 'publishing', 'published')
@@ -909,7 +909,9 @@ def _to_png(img) -> bytes:
 # ------------------------------------------------------------------ social
 @router.get("/social")
 def list_social(state: str | None = None, user: dict = Depends(require("read"))):
-    rows = db.all("""select s.*, s.channel::text, s.state::text, a.title article_title from social_posts s join articles a on a.id = s.article_id
+    # an older cliche.rs text has no article in the Studio, only the refresh its posts were made by
+    rows = db.all("""select s.*, s.channel::text, s.state::text, coalesce(a.title, r.title) article_title, r.topicality
+                     from social_posts s left join articles a on a.id = s.article_id left join social_refreshes r on r.id = s.refresh_id
                      where (%s::text is null or s.state::text = %s) and s.state <> 'rejected'
                      order by coalesce(s.scheduled_for, s.created_at) desc limit 200""", [state, state])
     for s in rows:
@@ -922,12 +924,13 @@ class SocialApprove(BaseModel):
     scheduled_for: datetime | None = None
     publish_now: bool = False
     comment: str = ""
+    confirm_no_photo: bool = False   # she looked at a post that stayed without a photo and wants it so
 
 
 @router.post("/social/{sid}/approve")
 def social_approve(sid: str, body: SocialApprove, user: dict = Depends(require("approve"))):
     when = datetime.now(timezone.utc) if body.publish_now else body.scheduled_for
-    return _guard(publishing.approve_social, sid, user, when, body.comment)
+    return _guard(publishing.approve_social, sid, user, when, body.comment, body.confirm_no_photo)
 
 
 @router.post("/social/{sid}/schedule")
@@ -950,6 +953,83 @@ class SocialEdit(BaseModel):
 def social_edit(sid: str, body: SocialEdit, user: dict = Depends(require("edit_content"))):
     _guard(publishing.edit_social, sid, user, body.caption, body.hashtags)
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ photos for the networks, „Osveži društvene mreže“
+class Subject(BaseModel):
+    """One text: an article of the Studio, an older cliche.rs post, or a refresh already made."""
+    article_id: str | None = None
+    wp_post_id: int | None = None
+    refresh_id: str | None = None
+
+
+def _one_of(*values) -> None:
+    if sum(v is not None for v in values) != 1:
+        raise HTTPException(400, "Izaberi tačno jedan tekst.")
+
+
+@router.get("/social-photos")
+def social_photo_list(article_id: str | None = None, refresh_id: str | None = None, user: dict = Depends(require("read"))):
+    """Every photo of the text and whether it may go on each network. Free."""
+    _one_of(article_id, refresh_id)
+    return social_photos.report(_guard(social_refresh.photos_of, article_id, refresh_id), media_url)
+
+
+class PermissionBody(Subject):
+    photo: str                       # hash of the exact file
+    platforms: list[str]
+    evidence: str                    # who gave it and how
+    edit_allowed: bool = False
+    canva_allowed: bool = False
+    valid_until: date | None = None
+
+
+@router.post("/social-photos/permission")
+def social_photo_permission(body: PermissionBody, user: dict = Depends(require("approve"))):
+    _one_of(body.article_id, body.refresh_id)
+    items = _guard(social_refresh.photos_of, body.article_id, body.refresh_id)
+    n = _guard(social_photos.allow, items, body.photo, body.platforms, user, evidence=body.evidence, edit_allowed=body.edit_allowed,
+               canva_allowed=body.canva_allowed, valid_until=body.valid_until, article_id=body.article_id)
+    return {"ok": True, "recorded": n}
+
+
+@router.post("/social-photos/permission/{pid}/revoke")
+def social_photo_revoke(pid: str, user: dict = Depends(require("approve"))):
+    return {"ok": True, "withdrawn_posts": _guard(social_photos.revoke, pid, user)}
+
+
+@router.post("/social-photos/rebuild")
+def social_photo_rebuild(body: Subject, user: dict = Depends(require("edit_content"))):
+    """The pictures of the waiting posts again, with the photos allowed now. Free: no agent."""
+    _one_of(body.article_id, body.refresh_id)
+    return _guard(social_refresh.rebuild, user, body.article_id, body.refresh_id)
+
+
+class RefreshBody(Subject):
+    comment: str = ""
+
+
+@router.get("/social-refresh")
+def refreshes(user: dict = Depends(require("read"))):
+    return social_refresh.recent()
+
+
+@router.get("/social-refresh/archive")
+def refresh_archive(q: str = "", user: dict = Depends(require("read"))):
+    return social_refresh.archive(q)
+
+
+@router.get("/social-refresh/estimate")
+def refresh_estimate(article_id: str | None = None, wp_post_id: int | None = None, user: dict = Depends(require("approve"))):
+    _one_of(article_id, wp_post_id)
+    return _guard(social_refresh.estimate, article_id, wp_post_id)
+
+
+@router.post("/social-refresh")
+def refresh_start(body: RefreshBody, user: dict = Depends(require("approve"))):
+    """New posts for a published text. The text, its address and date on WordPress stay exactly as they are."""
+    _one_of(body.article_id, body.wp_post_id)
+    return {"ok": True, **_guard(social_refresh.request, user, body.article_id, body.wp_post_id, body.comment)}
 
 
 # ------------------------------------------------------------------ publishing jobs

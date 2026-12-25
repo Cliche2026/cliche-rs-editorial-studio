@@ -299,6 +299,7 @@ AGENT_UPGRADES += [   # owner 2026-12-25: permanent upgrade of the agents and on
     ("quality_control", "Poređenje sa prethodnom verzijom, tri preporuke, sitne napomene bez plaćene dorade — 2026-12-25"),
     ("horoscope", "Revizija popravlja postojeći horoskop, ne piše novi; prvo stvarna fotografija, pa AI — 2026-12-25"),
     ("designer", "Zadržava dobre fotografije, nesigurne nudi vlasnici, besplatne biblioteke i za horoskop — 2026-12-25"),
+    ("social_media", "Objave kao nastavak članka, „Osveži društvene mreže“ i provera aktuelnosti — 2026-12-25"),
 ]
 UPGRADES_APPLIED = "agent_upgrades_applied"
 
