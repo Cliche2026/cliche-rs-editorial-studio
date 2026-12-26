@@ -927,7 +927,9 @@ def _legacy_tiktok_cards(owner, snapshot=False):
                   [aid, Jsonb([{"title": "Naslov", "text": "Tekst"}])])
     paths, ids = [], []
     for i, fmt in enumerate(("web_featured", "web_inline")):
-        path, digest = storage.save(f"assets/{aid}/original-{i}.jpg", _img(1200, 1500, (40 + i * 80, 60, 90)))
+        # Photo permissions are intentionally global per file hash; isolate bytes across test cases.
+        path, digest = storage.save(f"assets/{aid}/original-{i}.jpg",
+                                    _img(1200, 1500, (40 + i * 80, 60, 90)) + aid.encode("ascii"))
         db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
                      license, credit, content_hash, third_party, is_primary)
                      values (%s,%s,1200,1500,%s,'image/jpeg','licensed','Fotografija','Isti fotograf',%s,true,%s)""",
