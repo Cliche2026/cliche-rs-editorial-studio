@@ -162,7 +162,7 @@ def test_posts_follow_the_article_cover_first_then_photos_in_text(user):
     path = {x["sha"]: x["path"] for x in social_photos.of_article(aid)}
     assert _inputs(posts["instagram_feed"])[0]["inp"]["photos"]["IMAGE"] == path[cover]
     assert _inputs(posts["instagram_carousel"])[0]["inp"]["photos"] == {"IMAGE": path[cover], "IMAGE2": path[a]}
-    assert [x["inp"]["photos"].get("IMAGE") for x in _inputs(posts["tiktok"])[:3]] == [path[cover], path[a], path[b]]
+    assert [x["inp"]["photos"].get("IMAGE") for x in _inputs(posts["tiktok"])] == [path[cover], path[a], None, path[b]]
 
 
 def test_withdrawn_or_expired_permission_stops_the_post(user):
