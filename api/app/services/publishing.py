@@ -329,6 +329,7 @@ def approve_social(post_id: str, user: dict, scheduled_for: datetime | None = No
 
 def _photo_gate(post: dict, when: datetime | None, c=None) -> None:
     """Owner 2026-12-25: every photo of the post has a permission in force for this network on the day it goes out."""
+    social_photos.restore_legacy_tiktok_rights(post, when, c)
     if why := social_photos.blocked_now(post, when, c):
         raise ApprovalError("Fotografija nema važeću dozvolu za ovu mrežu: " + " ".join(why) + " Potvrdi dozvolu ili napravi slike ponovo.")
 

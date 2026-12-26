@@ -221,6 +221,65 @@ def _withdraw(sha: str, platforms: list[str]) -> int:
     return len(ids)
 
 
+def restore_legacy_tiktok_rights(post: dict, when: datetime | None, conn) -> None:
+    """Attach existing TikTok permissions to older cards without altering their content.
+
+    Older refreshes saved the exact IMAGE path in the render input, but not the rights hash.
+    Only that recorded path, matched to an active original of this article, is evidence.
+    Never guess from credit, title, URL, position, or the flattened output. Unverifiable
+    legacy cards still fail blocked_now. No renderer, Canva, new permission or job is used.
+    Called inside the approval/scheduling transaction, with the post already locked.
+    """
+    if conn is None or str(post.get("channel")) != "tiktok" or not post.get("article_id") or not post.get("id"):
+        return
+    rows = db.all("""select id, render_report from visual_assets
+                     where id = any(%s::uuid[]) and social_post_id = %s and article_id = %s
+                       and active and third_party and origin in ('canva', 'template_render')
+                       and coalesce(render_report->'input'->'rights', 'null'::jsonb) = 'null'::jsonb
+                     for update""", [post.get("asset_ids") or [], post["id"], post["article_id"]], conn)
+    if not rows:
+        return
+    try:
+        originals = {x["path"]: x for x in of_article(str(post["article_id"]))}
+    except OSError:
+        return  # a missing original is not evidence of a permission
+    day = max(_today(), when.astimezone(ZoneInfo("Europe/Belgrade")).date()) if when else _today()
+    for row in rows:
+        report = row["render_report"]
+        inp = report.get("input") if isinstance(report, dict) else None
+        if not isinstance(inp, dict):
+            continue
+        paths = inp.get("photos")
+        # A legacy TikTok cover is a single-photo card. A composite/unknown input cannot be inferred.
+        if inp.get("template") != "tiktok_cover" or not isinstance(paths, dict) or set(paths) != {"IMAGE"}:
+            continue
+        path = paths["IMAGE"]
+        if not isinstance(path, str):
+            continue
+        photo = originals.get(path)
+        if not photo or photo["kind"] not in ("third", "unknown"):
+            continue
+        original = storage.resolve(path)
+        if not original:
+            continue
+        try:
+            digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if digest != photo["sha"]:
+            continue
+        grant = permission(digest, "tiktok", day, conn)
+        if not grant or not grant["edit_allowed"]:
+            continue
+        # Record only provenance, leaving the exact storage path, content hash, asset ID, copy and approval hash intact.
+        # The normal permission gate now checks the hash again on approval, scheduling and sending.
+        db.exec("""update visual_assets set render_report =
+                      jsonb_set(render_report, '{input,rights}', to_jsonb(array[%s::text]), true)
+                   where id = %s""", [digest, row["id"]], conn)
+        db.audit("system", "studio", "photo.legacy_tiktok_rights_restored", "visual_asset",
+                 str(row["id"]), {"photo": digest, "platform": "tiktok"}, conn)
+
+
 def blocked_now(post: dict, when: datetime | None = None, conn=None) -> list[str]:
     """Why this post may not go out (at that time): a photo in it has no permission in force for its network. Checked at
     approval, at scheduling and once more right before sending."""
