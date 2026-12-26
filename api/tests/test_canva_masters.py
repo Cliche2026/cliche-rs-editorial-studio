@@ -915,3 +915,78 @@ def test_carousel_excerpt_is_from_article_not_social_copy():
     intro = "Praznična večera ne mora da bude rezervisana za 31. decembar. Izaberite mesto za svoje veče."
     assert h._carousel_excerpt({"intro": intro, "subtitle": "Drugo"}) == intro
     assert h._carousel_excerpt({"intro": "", "subtitle": "Odobren podnaslov."}) == "Odobren podnaslov."
+
+
+# A legacy TikTok card can have a recorded original but no rights list. Confirming the exact
+# original must not require rendering again (or uploading a photo to Canva).
+def _legacy_tiktok_cards(owner):
+    from app.services import social_photos
+    aid = _article("published")
+    post = db.one("""insert into social_posts(article_id, channel, caption, hashtags, slides, state)
+                     values (%s,'tiktok','Naš originalni copy',array['cliche'],%s,'awaiting_approval') returning id""",
+                  [aid, Jsonb([{"title": "Naslov", "text": "Tekst"}])])
+    paths, ids = [], []
+    for i, fmt in enumerate(("web_featured", "web_inline")):
+        path, digest = storage.save(f"assets/{aid}/original-{i}.jpg", _img(1200, 1500, (40 + i * 80, 60, 90)))
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                     license, credit, content_hash, third_party, is_primary)
+                     values (%s,%s,1200,1500,%s,'image/jpeg','licensed','Fotografija','Isti fotograf',%s,true,%s)""",
+                [aid, fmt, path, digest, i == 0])
+        visual, visual_hash = storage.save(f"assets/{aid}/existing-tiktok-{i}.png", _img(1080, 1920, (40, 30, 90 + i * 80), fmt="PNG"))
+        report = {"input": {"template": "tiktok_cover", "content": {"title": "Naslov"}, "photos": {"IMAGE": path}, "local": False}}
+        va = db.one("""insert into visual_assets(article_id, social_post_id, format, width, height, storage_path, mime,
+                         origin, credit, content_hash, third_party, render_report)
+                         values (%s,%s,'ig_story',1080,1920,%s,'image/png','canva','Isti fotograf',%s,true,%s) returning id""",
+                    [aid, post["id"], visual, visual_hash, Jsonb(report)])
+        paths.append(path)
+        ids.append(va["id"])
+    db.exec("update social_posts set asset_ids = %s::uuid[] where id = %s", [ids, post["id"]])
+    return aid, post["id"], ids, social_photos.of_article(aid)
+
+
+def test_legacy_tiktok_rights_restore_preserves_exact_existing_cards_and_copy(owner, canva):
+    from app.services import social_photos
+    aid, pid, ids, originals = _legacy_tiktok_cards(owner)
+    before = db.one("select caption, hashtags, slides, asset_ids, content_hash, version_no from social_posts where id = %s", [pid])
+    visuals = db.all("select id, storage_path, content_hash, active from visual_assets where id = any(%s) order by id", [ids])
+    pixels = [storage.read(v["storage_path"]) for v in visuals]
+    # The same credit is not enough: each file needs its own permission for TikTok.
+    social_photos.allow(originals, originals[0]["sha"], ["tiktok"], owner, evidence="Mejl fotografa", edit_allowed=True)
+    with pytest.raises(publishing.ApprovalError, match="dozvola"):
+        publishing.approve_social(str(pid), owner)
+    assert db.val("select count(*) from visual_assets where id = any(%s) and render_report->'input'->'rights' is not null", [ids]) == 0
+    social_photos.allow(originals, originals[1]["sha"], ["instagram"], owner, evidence="Mejl fotografa", edit_allowed=True)
+    with pytest.raises(publishing.ApprovalError, match="dozvola"):
+        publishing.approve_social(str(pid), owner)
+    social_photos.allow(originals, originals[1]["sha"], ["tiktok"], owner, evidence="Mejl fotografa", edit_allowed=True)
+    publishing.approve_social(str(pid), owner)
+    assert db.one("select caption, hashtags, slides, asset_ids, content_hash, version_no from social_posts where id = %s", [pid]) == before
+    assert db.all("select id, storage_path, content_hash, active from visual_assets where id = any(%s) order by id", [ids]) == visuals
+    assert [storage.read(v["storage_path"]) for v in visuals] == pixels
+    assert [db.val("select render_report->'input'->'rights' from visual_assets where id = %s", [i]) for i in ids] == [[x["sha"]] for x in originals]
+    assert not canva
+    assert db.val("select count(*) from publication_jobs where social_post_id = %s", [pid]) == 0
+    # Withdrawal must still invalidate the approval; the recovered hashes are the normal permission records.
+    grant = social_photos.permission(originals[0]["sha"], "tiktok")
+    social_photos.revoke(str(grant["id"]), owner)
+    assert db.val("select state::text from social_posts where id = %s", [pid]) == "rejected"
+
+
+@pytest.mark.parametrize("missing", ["path", "source", "expired"])
+def test_legacy_tiktok_rights_do_not_guess_or_extend_permission(owner, missing):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from app.services import social_photos
+    aid, pid, ids, originals = _legacy_tiktok_cards(owner)
+    today = datetime.now(ZoneInfo("Europe/Belgrade"))
+    for x in originals:
+        social_photos.allow(originals, x["sha"], ["tiktok"], owner, evidence="Mejl fotografa", edit_allowed=True,
+                            valid_until=today.date() if missing == "expired" else None)
+    if missing == "path":
+        db.exec("""update visual_assets set render_report = render_report #- '{input,photos,IMAGE}' where id = %s""", [ids[1]])
+    elif missing == "source":
+        storage.save(originals[1]["path"], _img(1200, 1500, (111, 123, 234)))  # different bytes, no permission for this file
+    with pytest.raises(publishing.ApprovalError, match="dozvola"):
+        publishing.approve_social(str(pid), owner, scheduled_for=today + timedelta(days=1) if missing == "expired" else None)
+    assert db.val("select state::text from social_posts where id = %s", [pid]) == "awaiting_approval"
+    assert db.val("select count(*) from publication_jobs where social_post_id = %s", [pid]) == 0
