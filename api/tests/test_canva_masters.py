@@ -935,7 +935,7 @@ def test_carousel_excerpt_is_from_article_not_social_copy():
 
 # A legacy TikTok card can have a recorded original but no rights list. Confirming the exact
 # original must not require rendering again (or uploading a photo to Canva).
-def _legacy_tiktok_cards(owner):
+def _legacy_tiktok_cards(owner, snapshot=False):
     from app.services import social_photos
     aid = _article("published")
     post = db.one("""insert into social_posts(article_id, channel, caption, hashtags, slides, state)
@@ -943,13 +943,16 @@ def _legacy_tiktok_cards(owner):
                   [aid, Jsonb([{"title": "Naslov", "text": "Tekst"}])])
     paths, ids = [], []
     for i, fmt in enumerate(("web_featured", "web_inline")):
-        path, digest = storage.save(f"assets/{aid}/original-{i}.jpg", _img(1200, 1500, (40 + i * 80, 60, 90)))
+        # Photo permissions are intentionally global per file hash; isolate bytes across test cases.
+        path, digest = storage.save(f"assets/{aid}/original-{i}.jpg",
+                                    _img(1200, 1500, (40 + i * 80, 60, 90)) + aid.encode("ascii"))
         db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
                      license, credit, content_hash, third_party, is_primary)
                      values (%s,%s,1200,1500,%s,'image/jpeg','licensed','Fotografija','Isti fotograf',%s,true,%s)""",
                 [aid, fmt, path, digest, i == 0])
         visual, visual_hash = storage.save(f"assets/{aid}/existing-tiktok-{i}.png", _img(1080, 1920, (40, 30, 90 + i * 80), fmt="PNG"))
-        report = {"input": {"template": "tiktok_cover", "content": {"title": "Naslov"}, "photos": {"IMAGE": path}, "local": False}}
+        source = h._src_path(aid, storage.read(path)) if snapshot else path
+        report = {"input": {"template": "tiktok_cover", "content": {"title": "Naslov"}, "photos": {"IMAGE": source}, "local": False}}
         va = db.one("""insert into visual_assets(article_id, social_post_id, format, width, height, storage_path, mime,
                          origin, credit, content_hash, third_party, render_report)
                          values (%s,%s,'ig_story',1080,1920,%s,'image/png','canva','Isti fotograf',%s,true,%s) returning id""",
@@ -960,9 +963,10 @@ def _legacy_tiktok_cards(owner):
     return aid, post["id"], ids, social_photos.of_article(aid)
 
 
-def test_legacy_tiktok_rights_restore_preserves_exact_existing_cards_and_copy(owner, canva):
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_legacy_tiktok_rights_restore_preserves_exact_existing_cards_and_copy(owner, canva, snapshot):
     from app.services import social_photos
-    aid, pid, ids, originals = _legacy_tiktok_cards(owner)
+    aid, pid, ids, originals = _legacy_tiktok_cards(owner, snapshot=snapshot)
     before = db.one("select caption, hashtags, slides, asset_ids, content_hash, version_no from social_posts where id = %s", [pid])
     visuals = db.all("select id, storage_path, content_hash, active from visual_assets where id = any(%s) order by id", [ids])
     pixels = [storage.read(v["storage_path"]) for v in visuals]
@@ -1005,6 +1009,27 @@ def test_legacy_tiktok_rights_do_not_guess_or_extend_permission(owner, missing):
     with pytest.raises(publishing.ApprovalError, match="dozvola"):
         publishing.approve_social(str(pid), owner, scheduled_for=today + timedelta(days=1) if missing == "expired" else None)
     assert db.val("select state::text from social_posts where id = %s", [pid]) == "awaiting_approval"
+    assert db.val("select count(*) from publication_jobs where social_post_id = %s", [pid]) == 0
+
+
+@pytest.mark.parametrize("problem", ["incorrect_name", "different_bytes", "inactive_source"])
+def test_legacy_tiktok_snapshot_requires_exact_named_copy_and_active_original(owner, problem):
+    from app.services import social_photos
+    aid, pid, ids, originals = _legacy_tiktok_cards(owner, snapshot=True)
+    for x in originals:
+        social_photos.allow(originals, x["sha"], ["tiktok"], owner, evidence="Mejl fotografa", edit_allowed=True)
+    path = db.val("select render_report->'input'->'photos'->>'IMAGE' from visual_assets where id = %s", [ids[1]])
+    if problem == "incorrect_name":
+        wrong, _ = storage.save(f"assets/{aid}/social-src-{'0' * 24}.png", storage.read(path))
+        db.exec("""update visual_assets set render_report = jsonb_set(render_report, '{input,photos,IMAGE}',
+                      to_jsonb(%s::text)) where id = %s""", [wrong, ids[1]])
+    elif problem == "different_bytes":
+        storage.save(path, storage.read(originals[0]["path"]))
+    elif problem == "inactive_source":
+        db.exec("update visual_assets set active = false where article_id = %s and storage_path = %s and social_post_id is null",
+                [aid, originals[1]["path"]])
+    with pytest.raises(publishing.ApprovalError, match="dozvola"):
+        publishing.approve_social(str(pid), owner)
     assert db.val("select count(*) from publication_jobs where social_post_id = %s", [pid]) == 0
 
 def test_tiktok_card_plan_keeps_text_penultimate_and_cta_last():

@@ -225,7 +225,8 @@ def restore_legacy_tiktok_rights(post: dict, when: datetime | None, conn) -> Non
     """Attach existing TikTok permissions to older cards without altering their content.
 
     Older refreshes saved the exact IMAGE path in the render input, but not the rights hash.
-    Only that recorded path, matched to an active original of this article, is evidence.
+    The input may use the article's original path or the immutable social-src copy named by its hash.
+    Only that recorded file, byte-for-byte equal to an active original of this article, is evidence.
     Never guess from credit, title, URL, position, or the flattened output. Unverifiable
     legacy cards still fail blocked_now. No renderer, Canva, new permission or job is used.
     Called inside the approval/scheduling transaction, with the post already locked.
@@ -240,7 +241,7 @@ def restore_legacy_tiktok_rights(post: dict, when: datetime | None, conn) -> Non
     if not rows:
         return
     try:
-        originals = {x["path"]: x for x in of_article(str(post["article_id"]))}
+        originals = {x["sha"]: x for x in of_article(str(post["article_id"]))}
     except OSError:
         return  # a missing original is not evidence of a permission
     day = max(_today(), when.astimezone(ZoneInfo("Europe/Belgrade")).date()) if when else _today()
@@ -256,9 +257,6 @@ def restore_legacy_tiktok_rights(post: dict, when: datetime | None, conn) -> Non
         path = paths["IMAGE"]
         if not isinstance(path, str):
             continue
-        photo = originals.get(path)
-        if not photo or photo["kind"] not in ("third", "unknown"):
-            continue
         original = storage.resolve(path)
         if not original:
             continue
@@ -266,7 +264,13 @@ def restore_legacy_tiktok_rights(post: dict, when: datetime | None, conn) -> Non
             digest = hashlib.sha256(original.read_bytes()).hexdigest()
         except OSError:
             continue
-        if digest != photo["sha"]:
+        photo = originals.get(digest)
+        if not photo or photo["kind"] not in ("third", "unknown"):
+            continue
+        # handlers._src_path stores immutable copies under precisely this content-addressed name.
+        # A different directory, an incorrectly named snapshot or unrelated file is not proof.
+        snapshot = f"assets/{post['article_id']}/social-src-{digest[:24]}.png"
+        if path not in (photo["path"], snapshot):
             continue
         grant = permission(digest, "tiktok", day, conn)
         if not grant or not grant["edit_allowed"]:
