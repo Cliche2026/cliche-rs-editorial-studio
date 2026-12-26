@@ -384,6 +384,32 @@ def reject_social(post_id: str, user: dict, comment: str = "") -> None:
         db.audit("user", str(user["id"]), "social.rejected", "social_post", post_id, {"comment": comment}, c)
 
 
+def handoff_story(post_id: str, user: dict) -> None:
+    """Cancel only an unsent Instagram Story, serializing with the publication worker."""
+    with db.tx() as c:
+        # Claiming a job locks the job before the post; use the same order.
+        c.execute("select id from publication_jobs where social_post_id = %s order by id for update", [post_id]).fetchall()
+        s = c.execute("select channel::text, state::text from social_posts where id = %s for update", [post_id]).fetchone()
+        if not s:
+            raise NotFound("Objava ne postoji.")
+        if s["channel"] != "instagram_story":
+            raise ApprovalError("Ručno preuzimanje je dostupno samo za Instagram Story.")
+        if s["state"] not in ("draft", "awaiting_approval", "approved", "scheduled"):
+            raise ApprovalError("Story je već pokrenut, objavljen ili uklonjen. Osveži stranicu.")
+        # Recheck after acquiring the post lock in case scheduling created a job concurrently.
+        jobs = c.execute("select state::text from publication_jobs where social_post_id = %s for update", [post_id]).fetchall()
+        if any(j["state"] in ("claimed", "submitted", "unknown", "succeeded") for j in jobs) or c.execute(
+                "select 1 from publications where content_type = 'social_post' and content_key = %s limit 1",
+                [post_id]).fetchone():
+            raise ApprovalError("Story je već pokrenut ili možda objavljen. Ne objavljuj ga ručno dok ne proveriš.")
+        c.execute("update publication_jobs set state = 'cancelled' where social_post_id = %s and state = 'pending'", [post_id])
+        c.execute("""update approvals set valid = false, invalidated_reason = 'manual_story_handoff', invalidated_at = now()
+                     where social_post_id = %s and valid""", [post_id])
+        c.execute("update social_posts set state = 'rejected' where id = %s", [post_id])
+        db.audit("user", str(user["id"]), "social.story_handoff", "social_post", post_id,
+                 {"comment": "Story objavljuje vlasnica ručno, sa link-stikerom"}, c)
+
+
 def edit_social(post_id: str, user: dict, caption: str | None, hashtags: list[str] | None) -> None:
     with db.tx() as c:
         s = c.execute("select * from social_posts where id = %s for update", [post_id]).fetchone()

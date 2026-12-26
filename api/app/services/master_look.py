@@ -191,6 +191,21 @@ def _png(img):
     return buf.getvalue()
 
 
+TIKTOK_CTA = "Pročitaj ceo tekst na cliche.rs"
+
+
+def render_tiktok_excerpt(excerpt, category):
+    """Vertical counterpart to the approved burgundy Instagram excerpt card."""
+    key = "tiktok_cover"
+    img = _base(key, None, text_card=True)
+    d = ImageDraw.Draw(img)
+    body = _draw_fit(d, excerpt, (120, 440, 960, 1330), "sans", 54, 34,
+                     spacing=1.4, fill=PALETTE["ivory"])
+    kb = LAYOUTS[key][1]
+    cat = _draw_fit(d, category, kb, "sans", 32, 20)
+    return [_png(img)], [{"body": body, "category": cat, "heading": {"lines": []}}]
+
+
 def render_fitted(key, texts, photos, exports=None):
     """One deterministic fit pass on every still PNG, including Canva exports.
     Preserve the Canva logo, original image and approved composition; fit text
