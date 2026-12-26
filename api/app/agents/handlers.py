@@ -1032,9 +1032,22 @@ def _render_pages(template_key: str, content: dict, photos: dict[str, bytes | No
     # supporting TikTok photo has only the logo and the category. No guessed
     # captions and no repeated headline. The editable Canva copy is unaffected.
     display_texts = {**texts}
-    if template_key == "tiktok_cover" and content.get("photo_only"):
-        display_texts["TITLE"] = ""
+    if template_key == "tiktok_cover":
+        role = content.get("tt_role")
+        if role == "excerpt":
+            excerpt = content.get("excerpt") or ""
+            if not excerpt:
+                raise ValueError("Nedostaje odlomak iz članka.")
+            pages, fitted = master_look.render_tiktok_excerpt(excerpt, texts.get("KICKER", ""))
+            return tpl, pages, "template_render", {"master": m["design_id"], "layout_version": master_look.LAYOUT_VERSION,
+                                                  "role": "excerpt", "fit": fitted}
+        if role == "cta":
+            display_texts["TITLE"] = master_look.TIKTOK_CTA
+        elif content.get("photo_only"):
+            display_texts["TITLE"] = ""
     report: dict = {"master": m["design_id"], "texts": sorted(texts)}
+    if template_key == "tiktok_cover" and content.get("tt_role"):
+        report["role"] = content["tt_role"]
     prepared: dict[str, bytes | None] = {}
     for field in m["images"]:
         raw = photos.get(field)
@@ -1091,6 +1104,8 @@ def _input_hash(template_key: str, content: dict, photos: list[bytes | None], lo
     parts = [template_key, m.get("design_id", ""), master_look.LAYOUT_VERSION if m else "", "local" if local else "any",
              json.dumps(canva_masters.fields(template_key, content) if m else content, sort_keys=True, default=str),
              str(bool(content.get("photo_only")))]
+    if template_key == "tiktok_cover" and content.get("tt_role"):
+        parts += ["tiktok-editorial-v1", content["tt_role"], content.get("excerpt") or ""]
     parts += [hashlib.sha256(p).hexdigest() if p else "-" for p in photos]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
@@ -1221,7 +1236,7 @@ def regenerate_asset(asset_id: str, *, title: str | None = None, user_id: str | 
     if not canva_masters.master_for(key):
         raise ValueError("Pojedinačno se ponovo prave vizuali iz CLICHÉ mastera; za horoskop koristi „Napravi vizual ponovo“.")
     content = {**inp["content"], **({"title": title.strip()[:200]} if title and title.strip() else {})}
-    if key == "tiktok_cover":
+    if key == "tiktok_cover" and not content.get("tt_role"):
         # Also correct older cards that were created before photo_only existed.
         content["photo_only"] = str(asset_id) != str((sp["asset_ids"] or [asset_id])[0])
     photos = {}
@@ -1324,6 +1339,24 @@ def _carousel_excerpt(v: dict) -> str:
     raise ValueError("Nema kratkog odlomka iz odobrenog teksta za drugu karticu.")
 
 
+def _tiktok_card_plan(items: list, content: dict, version: dict) -> list:
+    """3 cards with up to two photos, 4 with three or more.
+    The excerpt is always penultimate and the CTA always last."""
+    if not items:
+        return []
+
+    def card(role, item=None):
+        return ({**content, "tt_role": role, "photo_only": role != "cover",
+                 **({"excerpt": _carousel_excerpt(version)} if role == "excerpt" else {})}, item)
+
+    plan = [card("cover", items[0])]
+    if len(items) >= 3:
+        plan.append(card("photo", items[1]))
+    plan.append(card("excerpt"))
+    plan.append(card("cta", items[-1] if len(items) > 1 else None))
+    return plan
+
+
 def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
     sp = db.one("select * from social_posts where id = %s", [post_id])
     if not sp:
@@ -1369,25 +1402,25 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
         raise PermissionError("Ovi vizuali se već prave; sačekaj.")
     saved = []
     try:
-        # TikTok: one real full-size photograph per Canva vertical card, never an empty black card.
+        # TikTok: full-bleed photos plus an intentional excerpt card and final CTA.
         # Facebook uses the approved Feed master for its draft preview; its link publishing mode is unchanged.
-        groups = [[p] for p in picked] if key == "tiktok_cover" else [picked]
+        groups = [(cc, [item] if item else []) for cc, item in _tiktok_card_plan(picked, content, v)] if key == "tiktok_cover" else [(content, picked)]
         rendered = []
         rights = [x["sha"] for x in picked if x["permission"]]
-        for group_idx, group in enumerate(groups):
-            card_content = {**content, "photo_only": key == "tiktok_cover" and group_idx > 0}
+        for card_content, group in groups:
             photos = {f: x["data"] for f, x in zip(("IMAGE", "IMAGE2"), group)}
-            tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=True)
-            if origin != "canva" or len(pages) != canva_masters.master_for(key)["pages"]:
+            intentional_text = key == "tiktok_cover" and not group and card_content.get("tt_role") in ("excerpt", "cta")
+            tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=not intentional_text)
+            if origin != ("template_render" if intentional_text else "canva") or len(pages) != canva_masters.master_for(key)["pages"]:
                 raise ValueError("Canva nije vratila kompletan novi dizajn; postojeći vizuali nisu menjani.")
             paths = {f: x["path"] for f, x in zip(photos, group)}
             for i, data in enumerate(pages):
                 # Carousel middle card is text only. Every TikTok card has its own source and render report.
-                source = social_photos.source_of(group[0] if i == 0 else group[1] if key == "ig_carousel" and i == 2 else None) or {}
-                inp = {"template": key, "content": card_content, "photos": paths, "local": False, "page": i,
+                source = social_photos.source_of(group[0] if group and i == 0 else group[1] if key == "ig_carousel" and i == 2 else None) or {}
+                inp = {"template": key, "content": card_content, "photos": paths, "local": intentional_text, "page": i,
                        "rights": [x["sha"] for x in group if x["permission"]]}
-                rendered.append((data, source, inp, rep, i))
-        for i, (data, _, _, _, _) in enumerate(rendered):
+                rendered.append((data, source, inp, rep, i, origin))
+        for i, (data, _, _, _, _, _) in enumerate(rendered):
             saved.append(storage.save(f"assets/{aid}/{key}-refresh-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{i}.png", data))
         with db.tx() as c:
             now_a = c.execute("select state::text, current_version_id from articles where id = %s for update", [aid]).fetchone()
@@ -1399,15 +1432,15 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
             still = {x["sha"] for x in social_photos.of_article(aid)}
             if any(x["sha"] not in still for x in picked):
                 raise PermissionError("Fotografija se promenila; vizuali nisu zamenjeni.")
-            if any(not social_photos.permission(sha, platform, conn=c) for sha in rights):
+            if any(not (grant := social_photos.permission(sha, platform, conn=c)) or not grant["edit_allowed"] or not grant["canva_allowed"] for sha in rights):
                 raise PermissionError("Dozvola za fotografiju je u međuvremenu povučena; vizuali nisu zamenjeni.")
             ids = []
-            for (path, digest), (_, source, inp, rep, i) in zip(saved, rendered):
+            for (path, digest), (_, source, inp, rep, i, origin) in zip(saved, rendered):
                 row = c.execute("""insert into visual_assets(article_id, social_post_id, template_id, format, width, height,
                                storage_path, mime, origin, license, credit, alt_text, content_hash, source_url, source_page_url,
                                third_party, render_report)
-                               values (%s,%s,%s,%s,%s,%s,%s,'image/png','canva',%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
-                                [aid, post_id, tpl["id"], tpl["format"], tpl["width"], tpl["height"], path,
+                               values (%s,%s,%s,%s,%s,%s,%s,'image/png',%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
+                                [aid, post_id, tpl["id"], tpl["format"], tpl["width"], tpl["height"], path, origin,
                                  images.license_for(source) if source else "Cliché šablon", images.credit_for(source) if source else "Cliché",
                                  title, digest, photo_checks.safe_url(source.get("image_url")) or None,
                                  photo_checks.safe_url(source.get("page_url")) or None,
@@ -1418,7 +1451,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
             c.execute("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, post_id])
             db.audit("user", str(user_id), "social.visuals_refreshed", "social_post", post_id,
                      {"master": rep.get("master"), "photos": [x["sha"] for x in picked], "new": ids}, conn=c)
-        return {"asset_ids": ids, "origin": origin, "canva_design": rep.get("canva_design")}
+        return {"asset_ids": ids, "origin": "canva" if any(r[-1] == "canva" for r in rendered) else origin, "canva_design": rep.get("canva_design")}
     except Exception:
         for path, _ in saved:
             if f := storage.resolve(path):
@@ -2954,9 +2987,13 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
     tslides = (tt.get("slides") or car.get("slides") or frames)[:TIKTOK_SLIDES_MAX]
     if tslides:
         tslides = [{**tslides[0], "title": tslides[0].get("title") or title, "post_title": _short(tt.get("title") or title, 90)}] + tslides[1:]
-        if photos["tiktok"]:   # PR 48–50: one real photo per card; the headline only on the first, never a black text card
-            renders = [("tiktok_cover", {"category": category, "title": title, "palette": pal, "photo_only": i > 0}, ph)
-                       for i, ph in enumerate(photos["tiktok"][:4])]
+        if photos["tiktok"]:
+            try:
+                renders = [("tiktok_cover", cc, ph) for cc, ph in _tiktok_card_plan(
+                    photos["tiktok"][:4], {"category": category, "title": title, "palette": pal}, v)]
+            except ValueError as e:
+                renders = []
+                notes.append(f"TikTok: {e}")
         elif _teodora_simulated():   # test mode keeps its text cards
             renders = [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""), "body": sl.get("text", ""),
                                          "palette": pal}, None) for i, sl in enumerate(tslides)]
