@@ -428,8 +428,23 @@ def brand_keys(brand: str) -> list[str]:
     return [k for k in keys if len(k) >= 2]
 
 
+# Official venue sites whose domain is not a literal transliteration of the venue name.
+VENUE_SITES = (
+    ("cinestar", "cinestarcinemas.rs", ("https://cinestarcinemas.rs/info-o-bioskopu", "https://cinestarcinemas.rs/sedista")),
+    ("kulturni centar beograda", "kcb.org.rs", ("https://www.kcb.org.rs/premises/dvorana-kulturnog-centra/",)),
+    ("mts dvorana", "mtsdvorana.rs", ("https://mtsdvorana.rs/strana/konferencije",)),
+)
+
+
+def _venue_pages(brand: str, name: str = "") -> list[str]:
+    label = fold(f"{brand} {name}")
+    return [url for key, _, urls in VENUE_SITES if key in label for url in urls]
+
+
 def is_brand_host(host: str, brand: str) -> bool:
     """The host carries the brand's name. A PRESUMPTION, not proof of ownership."""
+    if any(key in fold(brand or "") and host.lower().removeprefix("www.") == domain for key, domain, _ in VENUE_SITES):
+        return True
     labels = _labels(host)
     if not labels or not brand:
         return False
@@ -627,7 +642,7 @@ def candidate_pages(product: dict, v: dict) -> list[tuple[str, str]]:
     brand's own sitemap come later (see search)."""
     brand = product.get("brand") or ""
     ident = pm.Identity(product)
-    pages: list[tuple[str, str]] = []
+    pages: list[tuple[str, str]] = [(u, "zvanična stranica sa fotografijama prostora") for u in _venue_pages(brand, product.get("name") or "")]
     if product.get("url") and product.get("link_ok") is not False:
         pages.append((product["url"], "Miličin link za proizvod"))
     if product.get("url_removed") and not _gone(product.get("removed_why") or link_note(product, v)):
