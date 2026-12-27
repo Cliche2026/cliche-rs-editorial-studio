@@ -512,13 +512,13 @@ def variant_check(ident: Identity, text: str, file_text: str = "", ids: dict | N
         my_numbers = {w for w in mine if NUMBER.match(w)}
         if mine and all(w in ws for w in mine):
             checks.append("potvrđena")
-        elif my_numbers and their_numbers - my_numbers - {n for _, n in ident.numbers} and not my_numbers & their_numbers:
+        elif not ident.is_car and my_numbers and their_numbers - my_numbers - {n for _, n in ident.numbers} and not my_numbers & their_numbers:
             # a shade given by its number, and the description names another number (not a file size)
             checks.append("druga")
             notes.append(f"druga nijansa ({', '.join(sorted(their_numbers - my_numbers))[:20]} umesto {ident.variant_label})")
         else:
             other_colours = sorted((ws & COLOR_WORDS) - set(mine) - set(ident.all_words) - ident.brand_words)
-            if other_colours and not any(w in ws for w in mine):
+            if other_colours and (not ident.is_car or bool(set(mine) & COLOR_WORDS)) and not any(w in ws for w in mine):
                 checks.append("druga")
                 notes.append(f"druga nijansa ili boja ({', '.join(other_colours[:3])} umesto {ident.variant_label})")
             else:
