@@ -264,3 +264,17 @@ def test_paused_horoscope_and_blocked_task_do_not_monopolize_batch(monkeypatch):
     finally:
         db.exec("update agents set status = %s where key = 'horoscope'", [ag["status"]])
         db.exec("update tasks set status = 'cancelled' where id = any(%s::uuid[])", [task_ids])
+
+
+def test_ai_image_uses_same_openai_credit_cooldown(monkeypatch):
+    from app.agents import handlers as h, runtime
+    from app.services import budget
+    try:
+        runtime._quota_exhausted()
+        monkeypatch.setattr(h, "resolve_provider", lambda provider: ("openai", False))
+        def should_not_reserve(*args, **kwargs):
+            pytest.fail("A blocked image must not reach pricing, reservation, or the provider")
+        monkeypatch.setattr(budget, "price_for", should_not_reserve)
+        assert h._ai_image("test", "not-a-run") == (None, None)
+    finally:
+        db.exec("delete from settings where key = %s", [runtime.QUOTA_SETTING])
