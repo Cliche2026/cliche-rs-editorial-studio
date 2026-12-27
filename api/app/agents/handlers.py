@@ -14,8 +14,9 @@ from ..services import (brand_store, budget, canva_masters, checks, cover, cover
                        photo_checks, product_match, product_sources, products, renderer, rss, storage)
 from ..services import photo_review, revision, social_photos
 from .mock import slugify
-from .providers import ProviderError, get_provider, resolve_provider
-from .runtime import AgentUnavailable, run_agent
+from .providers import ProviderError, QuotaExhausted, get_provider, resolve_provider
+from .runtime import (AgentUnavailable, NoCredits, _notify_no_credits, _quota_exhausted,
+                      _quota_probe, _quota_recovered, run_agent)
 from .schemas import HOROSCOPE, HOROSCOPE_WEEKLY, horoscope_revision
 
 TZ = ZoneInfo("Europe/Belgrade")
@@ -2649,6 +2650,11 @@ def _ai_image(prompt: str, run_id: str, size: str = INLINE_SIZE, quality: str = 
     the tokens OpenAI reports (the model's token prices) when the answer carries usage. The Designer's scene gets the
     Cliché look for its palette and style (images.ai_prompt). A temporary provider error is retried once."""
     prov, simulated = resolve_provider("openai")
+    try:
+        quota_lease = _quota_probe(prov)
+    except NoCredits:
+        # Keep the existing missing-image path, but do not contact the empty account.
+        return None, None
     qprice = budget.price_for("openai", f"{model}:{quality}")
     tokens = budget.price_for("openai", model)
     if not simulated and not (qprice and qprice.get("per_image_usd")):
@@ -2667,7 +2673,14 @@ def _ai_image(prompt: str, run_id: str, size: str = INLINE_SIZE, quality: str = 
     for attempt in (1, 2):
         try:
             data = get_provider(prov).image(full_prompt, size, model=model, quality=quality, usage=usage)
+            _quota_recovered(quota_lease)
             break
+        except QuotaExhausted as e:
+            budget.release(res_id)
+            if prov == "openai":
+                _quota_exhausted()
+            _notify_no_credits(e)
+            return None, None
         except ProviderError as e:
             if attempt == 1 and e.retryable:
                 time.sleep(3)
