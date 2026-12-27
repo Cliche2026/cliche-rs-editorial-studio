@@ -1581,7 +1581,7 @@ MAX_PRODUCT_IMAGES = 6
 
 def _is_product_text(v: dict) -> bool:
     """A text about concrete products (Milica listed them): decided from the text alone, never from the search settings."""
-    return any(isinstance(p, dict) and (p.get("name") or p.get("brand")) for p in ((v.get("extra") or {}).get("products") or []))
+    return not photo_review.editorial_beauty(v) and any(isinstance(p, dict) and (p.get("name") or p.get("brand")) for p in ((v.get("extra") or {}).get("products") or []))
 
 
 def _product_slots(v: dict, headings: list[str], limit: int = MAX_PRODUCT_IMAGES) -> list[dict]:
@@ -1624,6 +1624,10 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
     by_id: dict[str, dict] = {}
     per_slot: dict[str, list[str]] = {s["slot"]: [] for s in slots}
     product_text = any(s["source"] == "product" for s in slots)
+    if photo_review.editorial_beauty(v):
+        for s in slots:
+            if s["source"] in ("brand", "instagram", "product"):
+                s["source"] = "stock"
     if not research:
         for s in slots:   # owner 2026-12-17: without the search a product still never gets a stand-in
             if s["source"] == "product" or s.get("product_text"):
@@ -1685,6 +1689,7 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
             for i, c in enumerate(found):
                 c["id"] = f"p{s['slot']}{i + 1}"
                 c["product_brand"] = (s.get("product") or {}).get("brand") or ""
+                c["photo_product"] = s.get("product") or {}
                 by_id[c["id"]] = c
                 ids.append(c["id"])
         if s["source"] in ("brand", "stock") and not ids and stocks and s.get("stock_query") and not s.get("no_stock"):
@@ -1753,8 +1758,27 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
 PICK_SCHEMA = {"type": "object", "properties": {"picks": {"type": "array", "items": {"type": "object", "properties": {
     "slot": {"type": "string"}, "candidate_id": {"type": "string"}, "reason": {"type": "string"},
     # owner 2026-12-17: a product's photo is used only when the Designer is sure it shows exactly that product
-    "identity": {"type": "string", "enum": ["tacan", "slican", "nesigurno"]}},
+    "identity": {"type": "string", "enum": ["tacan", "model_tacan", "slican", "nesigurno"]}},
     "required": ["slot", "candidate_id"]}}}, "required": ["picks"]}
+
+
+def _verified_car_model(candidate: dict) -> bool:
+    """Official car model photo; engine or equipment may be visually unverifiable, never contradict the source."""
+    product = candidate.get("photo_product") or {}
+    ident = product_match.Identity(product)
+    match = candidate.get("match") or {}
+    models = set(ident.codes[:1] or ident.letter_codes[:1])
+    return bool(ident.is_car and models & set(match.get("hits") or [])
+                and match.get("level") in ("tacno", "delimicno")
+                and product_sources.is_brand_host(candidate.get("host") or "", ident.brand)
+                and not product_sources.proven_other(candidate))
+
+
+def _photo_label(candidate: dict | None, alt: str, caption: str) -> tuple[str, str]:
+    if candidate and candidate.get("model_only"):
+        label = "Fotografija modela; motor i paket opreme nisu potvrđeni."
+        return f"{alt} — {label}", f"{caption or alt}. {label}"[:200]
+    return alt, caption
 
 
 def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger: str, user_id: str | None,
@@ -1766,13 +1790,15 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
     product_text = any(s["source"] == "product" or s.get("product_text") for s in slots)
     cand_info = [{"id": i, "za_mesta": [s for s, ids in per_slot.items() if i in ids], "izvor": by_id[i].get("publisher"),
                   "opis": by_id[i].get("alt", ""), "stranica": by_id[i].get("page_title", ""),
+                  "proizvod": by_id[i].get("photo_product") or {}, "auto_model_dozvoljen": _verified_car_model(by_id[i]),
                   # PR 33: what the text around the photo says (a hint only: the look at the photo decides)
                   **({"provera_teksta": by_id[i]["match"]["reason"]} if by_id[i].get("match") else {})} for i in offered]
     task = {"korak": "izbor_fotografija",
             "uputstvo": ("Pogledaj priložene slike. Za svako mesto izaberi candidate_id fotografije koja zaista prikazuje ono o "
                          "čemu je to mesto (naslov sekcije, opis), u Cliché stilu. Ako nijedna ne odgovara, vrati 'none'. "
-                         "Ne biraj istu sliku dvaput. Ne biraj slike sa logotipom ili tekstom preko slike, kolaže, "
-                         "proizvode na belom bez atmosfere za naslovnu, mutne ili male slike. Prednost imaju kampanjske i "
+                          "Odgovori za svako mesto, uz razlog i kada biraš none. Ne biraj istu sliku dvaput unutar teksta. "
+                         "Ne biraj plakate, oglase, kolaže, mutne ili male slike ni slike sa dodatim tekstom ili logom preko slike. "
+                         "Čista zvanična fotografija stvarnog proizvoda na neutralnoj pozadini dobra je u tekstu i prihvatljiva za naslovnu ako nema bolje. Prednost imaju kampanjske i "
                          "editorijalne fotografije sa atmosferom i dobrim svetlom. Naslovna se seče na skoro kvadratni "
                          "isečak sa sredine: glavni motiv mora biti u sredini. Ako nijedna nije dovoljno dobra, 'none' je "
                          "bolji izbor od slabe slike: " + ("tada mesto ostaje prazno i vlasnica dodaje fotografiju (tekst je o "
@@ -1780,13 +1806,15 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
                          "tada sliku pravi AI u Cliché stilu. ") + "Za mesto proizvoda (kandidati p…) izaberi "
                          "sliku na kojoj je baš taj proizvod, oštru i veliku; čist kadar proizvoda tu je dobar izbor. Za svaki izbor upiši "
                          "identity: 'tacan' samo kada si sigurna da je na slici baš taj proizvod, model i varijanta (ili baš "
-                         "to mesto), 'slican' kada je to isti brend ali drugi model ili varijanta, 'nesigurno' kada ne možeš "
-                         "da proceniš. Slika proizvoda koja nije 'tacan' se ne koristi."
+                         "to mesto), 'model_tacan' isključivo za automobil kada je auto_model_dozvoljen=true, jasno se vidi taj model i generacija, a samo motor ili paket opreme nije moguće videti. "
+                         "Ne koristi model_tacan za drugi model, generaciju ili dokazano drugu varijantu. 'slican' je drugi model ili varijanta; 'nesigurno' kada ne možeš da proceniš. "
+                         "Stari idealni opis kadra nije uslov: bitno je da fotografija verno prikazuje stvarni predmet. Dozvolu vlasnica potvrđuje kasnije; ne odbacuj predlog samo zato što još nije upisana. "
+                         "Za lokacije biraj stvarni enterijer ili eksterijer baš te lokacije, nikad filmski plakat ili generičku salu."
                          + (" Kandidat koji počinje sa „e“ je fotografija koja već stoji u tekstu: izaberi je kada i dalje odgovara, "
                             "a zameni je samo kada je druga ponuđena zaista bolja." if any(by_id[i].get("existing") for i in offered) else "")
                          + (f" Primedba urednice: {remark}" if remark else "")),
             "tekst": {"headline": art["headline"], "category": art["category"]},
-            "mesta": [{"slot": s["slot"], "gde": s["where"], "sta_treba": s["want"], "kandidati": per_slot[s["slot"]]}
+            "mesta": [{"slot": s["slot"], "gde": s["where"], "sta_treba": s["want"], "proizvod": s.get("product") or {}, "kandidati": per_slot[s["slot"]]}
                       for s in slots if per_slot[s["slot"]]]}
     try:
         res = run_agent("designer", task=task, external=cand_info, trigger=trigger, user_id=user_id, task_kind="visuals",
@@ -1801,24 +1829,29 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
         return {}
     picks = {str(p.get("slot")): p for p in raw if isinstance(p, dict)}
     out, used = {}, set()
-    for s in slots:
+    for s in sorted(slots, key=lambda slot: slot["slot"] == "featured"):
         ids, p = per_slot[s["slot"]], picks.get(s["slot"]) or {}
         choice = p.get("candidate_id") or "none"   # a slot the Designer did not answer stays empty
         strict = s["source"] == "product" or s.get("product_text")
         if choice in ids:   # what she thought of the one she looked at closest is shown to the owner with the suggestion
-            s["looked"] = {choice: p.get("identity") or "neprovereno"}
+            s["looked"] = {choice: p.get("identity") if p.get("identity") in ("tacan", "slican", "nesigurno") else "nesigurno"}
         if strict and choice in ids and product_sources.proven_other(by_id[choice]):
             # PR 33 review: proof in the page's text (another variant or product) outranks the look at the preview
             s["why"] = "tekst stranice dokazuje drugu varijantu ili drugi proizvod: " + \
                        ((by_id[choice].get("match") or {}).get("reason") or "")[:120]
             continue
-        if strict and choice in ids and p.get("identity") != "tacan":
+        model_only = strict and choice in ids and p.get("identity") == "model_tacan" and _verified_car_model(by_id[choice])
+        if strict and choice in ids and p.get("identity") != "tacan" and not model_only:
             s["why"] = "dizajnerka nije sigurna da je na fotografiji baš taj proizvod" + \
                        (" (drugi model ili varijanta)" if p.get("identity") == "slican" else "")
             continue
-        if choice in ids and choice not in used:
+        if choice in ids and (choice not in used or s["slot"] == "featured"):
+            if model_only:
+                by_id[choice]["model_only"] = True
             out[s["slot"]] = choice
             used.add(choice)
+        elif ids and not s.get("why"):
+            s["why"] = str(p.get("reason") or "dizajnerka nije izabrala fotografiju")[:200]
     return out
 
 
@@ -2111,7 +2144,8 @@ def _visual_plan(a: dict, v: dict, art: dict, *, fashion: bool, level: str, rese
                                        "stock_available": bool(research and _stocks()),
                                        # owner 2026-12-15: product texts show the products, photographed by the brand
                                        "products": [{k: p.get(k) for k in ("brand", "name", "url")}
-                                                    for p in ((v.get("extra") or {}).get("products") or [])][:8], **(extra or {})},
+                                                    for p in ((v.get("extra") or {}).get("products") or [])][:8] if product_text else [],
+                                       **({"editorial_rule": "Ovo je tekst o tehnici šminkanja, ne o proizvodu. Različiti jasni kadrovi očiju sa tamnoplavim, bordo i maslinastim ajlajnerom, prirodna koža, bez ambalaže, brenda i logotipa. Stock ili originalna generička ilustracija tehnike, nikada AI imitacija imenovanog proizvoda. Opis mora jasno reći da je AI ilustracija ako se generiše."} if photo_review.editorial_beauty(v) else {}), **(extra or {})},
                      trigger=trigger, user_id=user_id, task_kind="visuals", knowledge_query="vizuelni identitet",
                      mock_context={"article": art}, workflow_execution_id=execution_id)
 
@@ -2197,6 +2231,7 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
         bi, f = s["bi"], s.get("replaces")
         heading, alt, caption = (bi.get("after_heading") or "").strip(), bi.get("alt_text") or "", (bi.get("caption") or "")[:200]
         c = by_id.get(picks.get(s["slot"], ""))
+        alt, caption = _photo_label(c, alt, caption)
         sort = f["asset"]["sort"] if f else top + 1 + s["n"]
         if c and not c.get("existing"):
             try:
@@ -2224,7 +2259,11 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
                          + "; pogledaj predloge ili je dodaj pre odobravanja.")
             continue
         if _ai_ok(level) and bi.get("image_prompt"):
-            data, origin = _ai_image(bi["image_prompt"], run_id, INLINE_SIZE, _ai_quality("inline", level), model=_ai_model("inline"),
+            prompt = bi["image_prompt"]
+            if photo_review.editorial_beauty(v):
+                prompt += ". Generic illustration of eyeliner technique; no product, packaging, logo or brand."
+                caption = "AI ilustracija tehnike šminkanja."
+            data, origin = _ai_image(prompt, run_id, INLINE_SIZE, _ai_quality("inline", level), model=_ai_model("inline"),
                                      palette=o.get("palette"), style=bi.get("visual_style"), role="inline")
             if data is not None:
                 data, w, h = images.normalize(data)
@@ -2266,6 +2305,10 @@ def _improve_cover(a, v, art, found, need_cover, slots, picks, by_id, o, run_id,
     article_id = str(a["id"])
     c = by_id.get(picks.get("featured", ""))
     alt = o.get("alt_text") or v["headline"]
+    if c and c.get("photo_product"):
+        product = c["photo_product"]
+        alt = f"{product.get('brand', '')} {product.get('name', '')}".strip()
+        alt, _ = _photo_label(c, alt, "")
     if c and c.get("existing"):
         return "", False
     if found["products"]:
@@ -2372,7 +2415,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     if a["kind"] == "article":
         # owner 2026-12-17: a text about concrete products, whatever its category and whether the search runs or not
         product = _product_slots(v, art["headings"])
-        product_text = bool(product)
+        product_text = bool(product) and not photo_review.editorial_beauty(v)
         if fp.get("source") in ("brand", "stock") or product_text:
             slots.append({"slot": "featured", "source": "brand" if product_text else fp["source"],
                           "stock_query": fp.get("stock_query"), "no_stock": product_text, "product_text": product_text,
@@ -2462,6 +2505,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         n, bi = s["n"], s["bi"]
         heading, alt, caption = (bi.get("after_heading") or "").strip(), bi.get("alt_text") or "", (bi.get("caption") or "")[:200]
         c = by_id.get(picks.get(s["slot"], ""))
+        alt, caption = _photo_label(c, alt, caption)
         if c and c["kind"] == "instagram":
             inline.append(_save_embed(article_id, n, c, alt=alt, caption=caption, placement=heading, run_id=res.run_id))
             continue
@@ -2484,6 +2528,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             continue
         prompt = bi.get("image_prompt") or (f"{base_prompt}. A detail for the section: {heading}" if base_prompt
                                             else f"Editorial photograph for the section: {heading}")
+        if photo_review.editorial_beauty(v):
+            prompt += ". Generic illustration of eyeliner technique; no product, packaging, logo or brand."
+            caption = "AI ilustracija tehnike šminkanja."
         data, origin = _ai_image(prompt, res.run_id, INLINE_SIZE, _ai_quality("inline", level), model=_ai_model("inline"),
                                  palette=o.get("palette"), style=bi.get("visual_style"), role="inline")
         if data is None:
