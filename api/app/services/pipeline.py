@@ -72,15 +72,20 @@ def run_tasks(limit: int = 6, execution_id: str | None = None, kinds: tuple[str,
         where, params = "status = 'pending' and kind = any(%s)", [list(kinds)]
     else:
         where, params = "status = 'pending' and (due_at is null or due_at <= now() + interval '18 hours')", []
+    visited = []
     for _ in range(limit):
         # claim one task atomically: the dashboard button and n8n's schedule can run at the same moment,
         # and each task must be written exactly once
         t = db.one(f"""update tasks set status = 'in_progress' where id = (
-                          select id from tasks where {where} order by priority, due_at nulls last
-                          for update skip locked limit 1) returning *""", params)
+                          select id from tasks where {where}
+                          and not (id = any(%s::uuid[]))
+                          and exists (select 1 from agents a where a.key = tasks.agent_key and a.status = 'enabled')
+                          order by priority, due_at nulls last
+                          for update skip locked limit 1) returning *""", [*params, visited])
         if not t:
             break
         tid = str(t["id"])
+        visited.append(tid)  # skipped tasks stay pending, but cannot monopolize this batch
         if t["kind"] == "article" and t["assigned_by"] != "owner":
             # a text the owner never asked for (topic picked by an agent) is not written
             db.exec("""update tasks set status = 'cancelled', last_error = 'otkazano: temu nije izabrao vlasnik'

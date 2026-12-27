@@ -40,7 +40,7 @@ jobs:
           python -m pip install -r api/requirements.txt
       - name: Test Canva masters and targeted visual refresh
         working-directory: api
-        run: python -m pytest -q tests/test_canva_masters.py tests/test_story_handoff.py tests/test_social_refresh.py tests/test_tiktok.py
+        run: python -m pytest -q tests/test_canva_masters.py tests/test_story_handoff.py tests/test_social_refresh.py tests/test_tiktok.py tests/test_brand_texts.py
       - name: Test and build Studio frontend
         working-directory: web
         run: |

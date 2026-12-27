@@ -212,3 +212,69 @@ def test_openai_429_without_credits_is_recognised(monkeypatch):
     with pytest.raises(providers.ProviderError) as e:
         providers.OpenAIProvider().complete("s", "u", {"type": "object"}, "gpt-6.2-sol", None, 100)
     assert not isinstance(e.value, providers.QuotaExhausted)
+
+
+def test_quota_cooldown_blocks_all_live_openai_agents_until_single_probe():
+    from datetime import datetime, timedelta, timezone
+    from app.agents import runtime
+    db.exec("delete from settings where key = %s", [runtime.QUOTA_SETTING])
+    try:
+        assert runtime._quota_probe("openai") is None
+        runtime._quota_exhausted()
+        with pytest.raises(runtime.NoCredits):
+            runtime._quota_probe("openai")
+        assert runtime._quota_probe("mock") is None
+        assert runtime._quota_probe("anthropic") is None
+        db.set_setting(runtime.QUOTA_SETTING, (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
+        lease = runtime._quota_probe("openai")
+        assert lease
+        with pytest.raises(runtime.NoCredits):
+            runtime._quota_probe("openai")
+        runtime._quota_recovered(lease)
+        assert runtime._quota_probe("openai") is None
+    finally:
+        db.exec("delete from settings where key = %s", [runtime.QUOTA_SETTING])
+
+
+def test_paused_horoscope_and_blocked_task_do_not_monopolize_batch(monkeypatch):
+    from app.agents import handlers as h, runtime
+    from app.services import pipeline
+    ag = db.one("select status from agents where key = 'horoscope'")
+    task_ids = []
+    calls = []
+    def no_credits(period, day, *, task_id, **kwargs):
+        calls.append(task_id)
+        raise runtime.NoCredits("OpenAI nalog nema kredita")
+    monkeypatch.setattr(h, "produce_horoscope", no_credits)
+    try:
+        db.exec("update agents set status = 'enabled' where key = 'horoscope'")
+        for day in ("2040-01-02", "2040-01-09"):
+            task_ids.append(str(db.val("""insert into tasks(agent_key, kind, brief, priority, due_at)
+                values ('horoscope', 'horoscope_weekly', %s, 1, '1900-01-01') returning id""",
+                [{"date": day}])))
+        pipeline.run_tasks(limit=2, kinds=("horoscope_weekly",))
+        assert set(calls) == set(task_ids)
+        assert len(calls) == 2
+        for tid in task_ids:
+            assert db.one("select status, attempts from tasks where id = %s", [tid]) == {"status": "pending", "attempts": 0}
+        calls.clear()
+        db.exec("update agents set status = 'paused' where key = 'horoscope'")
+        pipeline.run_tasks(limit=6, kinds=("horoscope_weekly",))
+        assert not calls
+    finally:
+        db.exec("update agents set status = %s where key = 'horoscope'", [ag["status"]])
+        db.exec("update tasks set status = 'cancelled' where id = any(%s::uuid[])", [task_ids])
+
+
+def test_ai_image_uses_same_openai_credit_cooldown(monkeypatch):
+    from app.agents import handlers as h, runtime
+    from app.services import budget
+    try:
+        runtime._quota_exhausted()
+        monkeypatch.setattr(h, "resolve_provider", lambda provider: ("openai", False))
+        def should_not_reserve(*args, **kwargs):
+            pytest.fail("A blocked image must not reach pricing, reservation, or the provider")
+        monkeypatch.setattr(budget, "price_for", should_not_reserve)
+        assert h._ai_image("test", "not-a-run") == (None, None)
+    finally:
+        db.exec("delete from settings where key = %s", [runtime.QUOTA_SETTING])

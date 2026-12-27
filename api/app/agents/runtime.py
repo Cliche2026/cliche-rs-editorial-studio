@@ -6,6 +6,7 @@
 import json
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import jsonschema
@@ -24,13 +25,43 @@ class NoCredits(AgentUnavailable):
 
 
 NO_CREDITS_TITLE = "OpenAI nalog nema kredita"
+QUOTA_COOLDOWN = timedelta(minutes=30)
+QUOTA_SETTING = "openai_quota_retry_after"
+
+
+def _quota_probe(provider: str) -> str | None:
+    """Persist across workers/restarts. While credits are exhausted, allow only one probe per cooldown."""
+    if provider != "openai":
+        return None
+    with db.tx() as c:
+        row = db.one("select value from settings where key = %s for update", [QUOTA_SETTING], c)
+        if not row:
+            return None
+        now = datetime.now(timezone.utc)
+        if datetime.fromisoformat(row["value"]) > now:
+            raise NoCredits(f"{NO_CREDITS_TITLE} — posao čeka dopunu (sledeća provera za najviše 30 min)")
+        # Reserve the next probe window before making a network call; no other worker may probe concurrently.
+        lease = (now + QUOTA_COOLDOWN).isoformat()
+        db.set_setting(QUOTA_SETTING, lease, conn=c)
+        return lease
+
+
+def _quota_exhausted() -> None:
+    db.set_setting(QUOTA_SETTING, (datetime.now(timezone.utc) + QUOTA_COOLDOWN).isoformat())
+
+
+def _quota_recovered(lease: str | None) -> None:
+    if lease:
+        # Never clear a newer failure reported by a concurrent in-flight request.
+        db.exec("delete from settings where key = %s and value #>> '{}' = %s", [QUOTA_SETTING, lease])
+
 
 
 def _notify_no_credits(e: Exception) -> None:
     if not db.val("select exists(select 1 from notifications where title = %s and created_at > now() - interval '6 hours')",
                   [NO_CREDITS_TITLE]):
         db.notify(NO_CREDITS_TITLE, "Svi AI poslovi čekaju. Dopuni kredit na platform.openai.com/settings/organization/billing; "
-                  "posao se nastavlja sam čim kredit stigne, ništa ne treba ponovo pokretati. (" + str(e)[:160] + ")",
+                  "provera kredita se obavlja najviše jednom na 30 minuta; posao se automatski nastavlja nakon uspešne provere. (" + str(e)[:160] + ")",
                   "error", "/budget")
 
 
@@ -113,6 +144,7 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
     configured_provider = provider_override or version["provider"]
     model = model_override or version["model"]
     provider_name, simulated = resolve_provider(configured_provider)
+    quota_lease = _quota_probe(provider_name)
     schema = schema_override or version["output_schema"] or {"type": "object"}
     system, user, chunks = build_prompt(agent, version, task, external, knowledge_query, category_id)
 
@@ -159,6 +191,8 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
             if e.billed_unknown and not simulated:
                 unknown_eur = est
             raise
+        _quota_recovered(quota_lease)  # provider accepted the request, even if later validation fails
+        quota_lease = None
         in_tok, out_tok = comp.input_tokens, comp.output_tokens
         searches = int(comp.raw.get("web_search_calls") or 0)
         web_sources = list(comp.raw.get("web_sources") or [])
@@ -197,6 +231,8 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
         _finish(run_id, status, error=str(e)[:2000], in_tok=in_tok, out_tok=out_tok, est=est, cost=cost,
                 ms=int((time.time() - t0) * 1000))
         if isinstance(e, QuotaExhausted):
+            if provider_name == "openai":
+                _quota_exhausted()
             _notify_no_credits(e)
             raise NoCredits(f"{NO_CREDITS_TITLE} — posao čeka dopunu") from e
         if status == "blocked":
