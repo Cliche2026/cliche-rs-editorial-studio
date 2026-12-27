@@ -39,6 +39,18 @@ def product_labels(v: dict) -> list[tuple[str, str]]:
     return out
 
 
+def editorial_beauty(v: dict) -> bool:
+    """A technique article with one incidental recommendation is not a product roundup.
+    Keep the exception narrow: a colour-eyeliner headline, not a named brand or product.
+    """
+    products = [p for p in ((v.get("extra") or {}).get("products") or [])
+                if isinstance(p, dict) and (p.get("name") or p.get("brand"))]
+    title = images._fold(v.get("headline") or "")
+    if len(products) != 1 or not re.search(r"\bajlajner\w*\b", title) or not re.search(r"\b(boji|bojama|smink\w*|tehnik\w*)\b", title):
+        return False
+    return not any(images._fold(products[0].get(k) or "") in title for k in ("name", "brand") if products[0].get(k))
+
+
 def _shows(asset_text: str, products: list[tuple[str, str]]) -> str:
     """The product of the text this photo is labelled with, or ""."""
     t = f" {images._fold(asset_text)} "
@@ -68,7 +80,7 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
     assets = db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
                        and format in ('web_featured', 'web_inline', 'web_embed') order by is_primary desc, sort, created_at""",
                     [article["id"]])
-    products = product_labels(version) if article["kind"] == "article" else []
+    products = product_labels(version) if article["kind"] == "article" and not editorial_beauty(version) else []
     heads = headings(version.get("body_md"))
     keep, flagged, cover_asset, cover_why, cover_drop, shown = [], [], None, "", False, set()
     for a in assets:
