@@ -52,25 +52,38 @@ DIRECTION = {
                   "lifestyle editorial interior natural light",
                   "authentic, aesthetically styled lifestyle scene, natural light, editorial magazine look"),
 }
+# Whole words only: "suvu kožu", "Automatski ajlajner", "Autor", "Suveniri" and "Autobusom" are no car texts.
 _WORDS = [
-    ("parfem", r"\b(?:parfem\w*|miris\w*|edp|edt|kolonjsk\w*|fragrance)\b"),
-    ("auto", r"\b(?:auto\w*|automobil\w*|suv\w*|vozil\w*|limuzin\w*|kabriolet\w*|hibrid\w*)\b"),
-    ("beauty", r"\b(?:lepot\w*|nega|negu|kozmet\w*|serum\w*|krem\w*|smink\w*|maskar\w*|ruz\w*|ajlajner\w*|puder\w*|"
-               r"karmin\w*|trepavic\w*|kos[ae]\b|koz[ae]\b|beauty|makeup|derm\w*)\b"),
-    ("moda", r"\b(?:mod[aeiu]\b|modn\w*|fashion|stil\b|torb\w*|cipel\w*|kaput\w*|haljin\w*|kolekcij\w*|trend\w*)\b"),
+    ("parfem", r"\b(?:parfem\w*|edp|edt|kolonjsk\w*|fragrance\w*|perfume\w*)\b"),
+    ("auto", r"\b(?:auto|auta|autom|automobil\w*|suv|suv-\w*|vozil[aoiu]\w*|limuzin\w*|kabriolet\w*|karavan\w*|"
+             r"krosover\w*|elektricn\w* (?:auto\w*|vozil\w*))\b"),
+    ("beauty", r"\b(?:lepot\w*|nega|negu|nege|kozmet\w*|serum\w*|krem\w*|smink\w*|maskar\w*|ruz|ruzev\w*|ajlajner\w*|"
+               r"puder\w*|karmin\w*|trepavic\w*|kos[ae]|koz[aeu]|beauty|makeup|derm\w*)\b"),
+    ("moda", r"\b(?:mod[aeiu]|modn\w*|fashion|stil|torb\w*|cipel\w*|kaput\w*|haljin\w*|kolekcij\w*|trend\w*)\b"),
 ]
+# "miris" is a perfume word only inside a beauty text or next to a perfume product ("miris kafe" is food).
+_SCENT = r"\b(?:miris\w*|mirisn\w*)\b"
+
+
+def _match(text: str) -> str:
+    t = images._fold(text or "")
+    for key, rx in _WORDS:
+        if re.search(rx, t):
+            return key
+    return ""
 
 
 def category_key(category: str, headline: str = "", products: list[dict] | None = None) -> str:
-    """Which art direction fits: the headline decides first (a perfume text in Lepota is a perfume text), then the
-    category, then the products' names. Everything else is lifestyle."""
+    """Which art direction fits. A beauty category (Lepota) wins, except that a perfume headline in it is a perfume
+    text; otherwise the headline decides, then the category, then the products' names. Everything else is lifestyle."""
     names = " ".join(f"{p.get('brand') or ''} {p.get('name') or ''}" for p in (products or []) if isinstance(p, dict))
-    for text in (headline, category, names):
-        t = images._fold(text or "")
-        for key, rx in _WORDS:
-            if re.search(rx, t):
-                return key
-    return "lifestyle"
+    cat, head, prod = _match(category), _match(headline), _match(names)
+    scent = bool(re.search(_SCENT, images._fold(headline or "")))
+    if cat in ("beauty", "parfem"):
+        return "parfem" if (head == "parfem" or cat == "parfem" or (scent and head in ("", "parfem"))) else "beauty"
+    if scent and prod == "parfem":
+        return "parfem"
+    return head or cat or prod or "lifestyle"
 
 
 def direction(key: str) -> dict:
@@ -172,6 +185,16 @@ def quality(data: bytes, *, stylized: bool = False) -> tuple[bool, list[str]]:
     return not bad, bad
 
 
+# A studio shot of a person (fashion look, campaign model) is an editorial photo even on a plain backdrop: never cut,
+# never put on a scene, never refused for it (reviewer's probe 2026-12-28).
+_PERSON = r"\b(?:model|modela|modelom|manekenk\w*|kampanj\w*|campaign|lookbook|editorial|portret\w*|portrait)\b"
+
+
+def studio_shot_ok(key: str, text: str = "") -> bool:
+    """A plain-backdrop photo that stays as it is: always in fashion, and wherever its words name a person or a campaign."""
+    return key == "moda" or (key != "auto" and bool(re.search(_PERSON, images._fold(text or ""))))  # "model" of a car is no person
+
+
 def may_process(rights: dict | None) -> tuple[bool, str]:
     """May someone else's photo be processed (stylized) at all? Never from a refused or expired source of the
     product's own brand, nor when the recorded terms limit editing. Allowed here still means: the owner checks the
@@ -200,10 +223,18 @@ def stylize(data: bytes, label: str, *, theme: str = "", key: str = "") -> tuple
                         "menjan. Dozvolu za ovu obradu potvrđuješ pri odobravanju.")}
 
 
-def prepare_inline(data: bytes, candidate: dict, label: str, *, theme: str = "", key: str = "") -> dict:
-    """What goes into the text from a chosen photo, after Nina's own check.
+def prepare_inline(data: bytes, candidate: dict, label: str, *, theme: str = "", key: str = "", art: str = "") -> dict:
+    """What goes into the text from a chosen photo, after Nina's own check. key seeds the stylizing; art is the
+    category's art direction (category_key): a fashion or person studio shot is never stylized or refused for its backdrop.
     {"ok": True, "data", "w", "h", "composition" (None or the stylizing record), "note"} or {"ok": False, "why"}."""
     seen = look(data)
+    words = " ".join(str(candidate.get(k) or "") for k in ("alt", "page_title", "caption")) + " " + label
+    if seen["look"] == "katalog" and studio_shot_ok(art or (key if key in DIRECTION else ""), words):
+        good, bad = quality(data, stylized=True)   # size and sharpness only: a studio portrait is not a packshot
+        if not good:
+            return {"ok": False, "why": "fotografija nije prošla Ninu proveru kvaliteta: " + "; ".join(bad)}
+        w, h = Image.open(io.BytesIO(data)).size
+        return {"ok": True, "data": data, "w": w, "h": h, "composition": None, "original": None, "note": ""}
     if seen["look"] == "katalog" and candidate.get("stock"):
         return {"ok": False, "why": "fotografija iz besplatne biblioteke ima kataloški izgled"}
     if seen["look"] == "katalog":

@@ -24,11 +24,13 @@ import re
 from datetime import datetime
 
 import httpx
+from psycopg.types.json import Jsonb
 
 from .. import db
 from . import brand_library, product_match, product_sources, storage
 
 REFRESH_DAYS = 14
+RETRY_HOURS = 24                   # a failed search (expired token, Instagram refusal) pauses only this long
 MEDIA_LIMIT = 30                   # newest posts read per account (one call)
 MAX_ACCOUNTS = 3                   # accounts looked at for one text
 MAX_VIDEO_BYTES = 300 * 1024 * 1024
@@ -125,16 +127,25 @@ def _handles(brand: str, row: dict | None) -> list[str]:
 
 
 def _recent(account: str) -> dict | None:
-    return db.one("select * from brand_media_searches where account = %s and searched_at > now() - %s::interval",
-                  [account.lower(), f"{REFRESH_DAYS} days"])
+    """The account's last search while it still counts: a good one for REFRESH_DAYS, a failed one (expired token,
+    refusal) only for RETRY_HOURS, so a renewed token works the next day and a broken one is not hammered."""
+    return db.one("""select * from brand_media_searches where account = %s
+                     and searched_at > now() - (case when ok then %s else %s end)::interval""",
+                  [account.lower(), f"{REFRESH_DAYS} days", f"{RETRY_HOURS} hours"])
 
 
-def _searched(account: str, brand_id, ok: bool, is_official: bool, result: str, found: int) -> None:
-    db.exec("""insert into brand_media_searches(account, brand_id, searched_at, ok, official, result, found)
-               values (%s, %s, now(), %s, %s, %s, %s)
+_KEEP_FIELDS = ("id", "caption", "media_type", "media_product_type", "permalink", "timestamp")
+
+
+def _searched(account: str, brand_id, ok: bool, is_official: bool, result: str, found: int,
+              media: list[dict] | None = None) -> None:
+    kept = [{k: m.get(k) for k in _KEEP_FIELDS} | {"has_file": bool(m.get("media_url"))}
+            for m in (media or []) if isinstance(m, dict)]
+    db.exec("""insert into brand_media_searches(account, brand_id, searched_at, ok, official, result, found, media)
+               values (%s, %s, now(), %s, %s, %s, %s, %s)
                on conflict (account) do update set brand_id = excluded.brand_id, searched_at = now(), ok = excluded.ok,
-                 official = excluded.official, result = excluded.result, found = excluded.found""",
-            [account.lower(), brand_id, ok, is_official, result[:300], found])
+                 official = excluded.official, result = excluded.result, found = excluded.found, media = excluded.media""",
+            [account.lower(), brand_id, ok, is_official, result[:300], found, Jsonb(kept)])
 
 
 def _ts(v: str | None):
@@ -174,10 +185,15 @@ def _keep(media: list[dict], products: list[dict], brand: str, brand_id, account
                         returning id""",
                      [brand_id, brand, label, brand_library.product_norm(p.get("brand") or "", p.get("name") or ""), kind,
                       str(m.get("id") or ""), link, account, is_official, (m.get("caption") or "")[:2000], _ts(m.get("timestamp")),
-                      bool(m.get("media_url")), best[0], best[1][:300], [article_id] if article_id else [],
+                      bool(m.get("media_url") or m.get("has_file")), best[0], best[1][:300], [article_id] if article_id else [],
                       article_id, article_id, article_id])
         n += 1 if row else 0
     return n
+
+
+def _auth_error(msg: str) -> bool:
+    m = msg.lower()
+    return any(w in m for w in ("access token", "oauthexception", "session has expired", "(#190)", "code 190", "permissions"))
 
 
 # ------------------------------------------------------------------------------------------------ for one text
@@ -194,9 +210,10 @@ def discover_for_article(article_id: str | None, products: list[dict], *, call=N
         mine = [p for p in products if (p.get("brand") or "").strip() == brand]
         for handle in _handles(brand, row):
             done = _recent(handle)
-            if done:   # never searched twice: what was found then is already in the library
+            if done:   # never searched twice: the posts it showed then are matched again for this text's products
                 out["skipped"] += 1
                 if done["ok"] and done["official"]:
+                    out["found"] += _keep(done.get("media") or [], mine, brand, bid, done["account"], True, article_id)
                     break
                 continue
             try:
@@ -204,18 +221,22 @@ def discover_for_article(article_id: str | None, products: list[dict], *, call=N
             except NotConnected as e:
                 out["notes"].append(f"Instagram: {e}.")
                 return out
-            except Exception as e:  # noqa: BLE001 - a refusal from Instagram is recorded and never retried here
-                _searched(handle, bid, False, False, str(e), 0)
+            except Exception as e:  # noqa: BLE001 - a refusal of this account pauses it for RETRY_HOURS only
                 out["searched"] += 1
+                if _auth_error(str(e)):   # the Studio's own token: nothing is recorded, the next text tries again
+                    out["notes"].append("Instagram: veza sa Instagramom ne radi (token istekao ili odbijen); "
+                                        "pretraga se ponavlja kad se veza obnovi.")
+                    return out
+                _searched(handle, bid, False, False, str(e), 0)
                 continue
             out["searched"] += 1
             is_official = official(acc, brand, bid)
             if not is_official:
                 _searched(handle, bid, True, False, "nalog nije zvanični nalog brenda (sajt na profilu nije sajt brenda)", 0)
                 continue
-            found = _keep(((acc.get("media") or {}).get("data") or []), mine, brand, bid, acc.get("username") or handle,
-                          True, article_id)
-            _searched(handle, bid, True, True, f"pronađeno {found}", found)
+            media = (acc.get("media") or {}).get("data") or []
+            found = _keep(media, mine, brand, bid, acc.get("username") or handle, True, article_id)
+            _searched(handle, bid, True, True, f"pronađeno {found}", found, media)
             out["found"] += found
             break
     if out["found"]:
@@ -286,8 +307,11 @@ def save_video(media_id: str, *, call=None, fetch=None) -> dict:
             raise RuntimeError("Instagram ne daje datoteku ovog videa (preuzimanje isključeno ili licencirana muzika); ostaje link")
         data = (fetch or _fetch)(url)
         path, _ = storage.save(f"media-library/{media_id}.mp4", data)
-        db.exec("update brand_media set storage_path = %s, saved_at = now(), save_error = '', file_available = true where id = %s",
-                [path, media_id])
+        kept = db.val("""update brand_media set storage_path = %s, saved_at = now(), save_error = '', file_available = true
+                         where id = %s and rights_status = 'dozvoljeno' returning id""", [path, media_id])
+        if not kept:   # the permission was withdrawn while the file was downloading: nothing stays on disk
+            if f := storage.resolve(path):
+                f.unlink()
     except NotConnected as e:
         db.exec("update brand_media set save_error = %s where id = %s", [str(e)[:300], media_id])
     except Exception as e:  # noqa: BLE001

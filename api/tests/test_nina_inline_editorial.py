@@ -395,3 +395,128 @@ def test_an_empty_product_place_gets_the_official_post_embedded(monkeypatch):
     emb = db.all("select * from visual_assets where article_id = %s and active and format = 'web_embed'", [aid])
     assert len(emb) == 1 and emb[0]["source_url"] in (POSTS[0]["permalink"], POSTS[2]["permalink"])
     assert emb[0]["origin"] == "instagram_embed" and emb[0]["placement"] == "Volume Noir maskara"
+
+
+# ------------------------------------------------------------------------------------------------ review of 2e3d239
+@pytest.mark.parametrize("cat,title,want", [
+    ("Lepota", "5 seruma za suvu kožu", "beauty"), ("Lepota", "Suva koža zimi: šta pomaže", "beauty"),
+    ("Lepota", "Automatski ajlajner koji traje", "beauty"), ("Kultura", "Autor koji osvaja scenu", "lifestyle"),
+    ("Lifestyle", "Autentični ukusi Beograda", "lifestyle"), ("Putovanja", "Autobusom kroz Srbiju", "lifestyle"),
+    ("Lifestyle", "Suveniri iz Pariza", "lifestyle"), ("Hrana", "Kafa čiji miris budi", "lifestyle"),
+    ("Lepota", "5 mirisa za zimske večeri", "parfem"), ("Lepota", "5 parfema za zimu", "parfem"),
+    ("Lifestyle", "Novi SUV za porodicu", "auto"), ("Auto", "5 porodičnih automobila", "auto"),
+    ("Moda", "Stil koji prkosi zimi", "moda")])
+def test_whole_words_decide_the_art_direction_and_lepota_wins(cat, title, want):
+    assert inline_art.category_key(cat, title) == want
+
+
+def _person(bg=(225, 225, 228)) -> bytes:
+    im = Image.new("RGB", (1200, 1500), bg)
+    d = ImageDraw.Draw(im)
+    d.ellipse([530, 130, 670, 300], fill=(205, 160, 135))
+    d.polygon([(450, 320), (750, 320), (820, 800), (700, 1350), (500, 1350), (380, 800)], fill=(60, 70, 110))
+    for k in range(20):
+        d.line([(450 + k * 15, 330), (400 + k * 20, 1300)], fill=(80, 95, 140), width=3)
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=93)
+    return b.getvalue()
+
+
+def test_a_fashion_or_person_studio_shot_is_never_cut_or_refused():
+    d = _person()
+    assert inline_art.look(d)["look"] == "katalog"   # a plain backdrop...
+    r = inline_art.prepare_inline(d, {}, "Kaput", theme="Moda kaputi", key="x", art="moda")
+    assert r["ok"] and r["data"] == d and r["composition"] is None, "modni kadar ostaje kakav jeste"
+    r = inline_art.prepare_inline(d, {}, "Model sa maskarom Volume Noir", theme="maskare", key="x", art="beauty")
+    assert r["ok"] and r["composition"] is None, "osoba u kampanji nije katalog"
+    assert inline_art.prepare_inline(packshot(), {}, "Volume Noir maskara", key="x", art="beauty")["composition"]
+
+
+def test_inline_revision_handles_every_catalogue_photo(monkeypatch):
+    # a second photo of a product that already has a good one
+    aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
+    _asset(aid, "Naslovna", scene_jpeg(1800, 1200, (90, 40, 50)), fmt="web_featured", origin="ai_generated")
+    _asset(aid, "Lumina Volume Noir maskara", scene_jpeg(1600, 1067, (120, 60, 70)), placement="Volume Noir maskara")
+    _asset(aid, "Lumina Volume Noir maskara detalj", packshot(color=(90, 10, 10)), placement="Kraj")
+    revision.request(aid, _owner(), "", "inline")
+    _found(monkeypatch, {})
+    h.design(aid)
+    now = {x["alt_text"]: x for x in _inline(aid)}
+    assert now["Lumina Volume Noir maskara"]["composition"] is None
+    assert (now["Lumina Volume Noir maskara detalj"]["composition"] or {}).get("kind") == "u_tekstu"
+    assert not any(photo_review.catalogue(x) for x in now.values())
+
+
+def test_inline_revision_handles_a_catalogue_photo_outside_the_plan(monkeypatch):
+    aid = _article([], "Uvod.\n\n### Jutro\n\nTekst.\n\n### Vece\n\nTekst.", "Lagan jutarnji ritual")
+    _asset(aid, "Naslovna", scene_jpeg(1800, 1200, (90, 40, 50)), fmt="web_featured", origin="ai_generated")
+    _asset(aid, "Lampa", packshot(), placement="Jutro")
+    _asset(aid, "Scena", scene_jpeg(1600, 1067), placement="Vece")
+    revision.request(aid, _owner(), "", "inline")
+    _found(monkeypatch, {})
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: pytest.fail("bez AI slike"))
+    h.design(aid)
+    assert not any(photo_review.catalogue(x) for x in _inline(aid))
+    assert "Lampa" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+
+
+def test_when_the_chosen_photo_fails_the_next_one_from_the_same_page_is_used(monkeypatch):
+    aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
+    _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "mala", scene_jpeg(820, 540)), _cand("b", "velika", scene_jpeg(1600, 1067))]})
+    h.design(aid, move_state=False)
+    assert [x["source_url"] for x in _inline(aid)] == ["https://lumina.example.com/b.jpg"]
+    assert "sledeća sa iste stranice" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+
+
+def test_a_stylized_photo_is_offered_to_a_new_text_from_its_original(monkeypatch):
+    aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
+    _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "Volume Noir", packshot())]})
+    h.design(aid, move_state=False)
+    st = _inline(aid)[0]
+    assert (st["composition"] or {}).get("kind") == "u_tekstu"
+    db.exec("alter table articles disable trigger articles_state_guard_t")
+    db.exec("update articles set state = 'published' where id = %s", [aid])
+    db.exec("alter table articles enable trigger articles_state_guard_t")
+    got = photo_review.library(MASCARAS[0], str(_article(MASCARAS[:1], BODY_M, "Maskare za praznike")))
+    db.exec("update visual_assets set active = false where article_id = %s", [aid])   # the tests after this one start clean
+    assert got and got[0]["data"] == storage.read(st["composition"]["source_path"])
+
+
+def test_instagram_second_product_new_text_and_expired_token(monkeypatch):
+    _meta_live(monkeypatch)
+    calls = []
+    posts = POSTS + [{"id": "9", "caption": "Lumina Curl Lift maskara podiže trepavice", "media_type": "IMAGE",
+                      "permalink": "https://www.instagram.com/p/DDD/", "timestamp": "2026-12-18T10:00:00+0000"}]
+
+    def call(x):
+        calls.append(x)
+        return _account("https://lumina.example.com", posts)
+    a1, a2, a3 = (_article(p, BODY_M, t) for p, t in ((MASCARAS[:1], "A"), (MASCARAS[1:], "B"), (MASCARAS[:1], "C")))
+    brand_media.discover_for_article(a1, MASCARAS[:1], call=call)
+    assert brand_media.discover_for_article(a2, MASCARAS[1:], call=call)["found"] == 1, "drugi proizvod istog brenda"
+    assert len(brand_media.for_product(MASCARAS[1])) == 1 and len(brand_media.listed(article_id=a2)) == 1
+    brand_media.discover_for_article(a3, MASCARAS[:1], call=call)
+    assert len(brand_media.listed(article_id=a3)) == 2, "novi tekst o istom proizvodu dobija vezu"
+    assert calls == ["lumina"], "nalog se ne pretražuje ponovo"
+    db.exec("delete from brand_media")
+    db.exec("delete from brand_media_searches")
+
+    def bad(x):
+        raise RuntimeError("Instagram 400: Error validating access token: Session has expired")
+    r = brand_media.discover_for_article(a1, MASCARAS[:1], call=bad)
+    assert r["found"] == 0 and "token" in r["notes"][0] and not db.val("select count(*) from brand_media_searches")
+    assert brand_media.discover_for_article(a1, MASCARAS[:1], call=call)["found"] == 2, "posle obnove tokena radi odmah"
+
+
+def test_a_permission_withdrawn_during_the_download_leaves_no_file(monkeypatch):
+    _meta_live(monkeypatch)
+    call = lambda x: _account("https://lumina.example.com", POSTS)  # noqa: E731
+    brand_media.discover_for_article(None, MASCARAS[:1], call=call)
+    i = str(db.val("select id from brand_media where media_kind = 'reel'"))
+
+    def fetch(u):
+        brand_media.set_rights(i, "odbijeno", "brend povukao", _owner())
+        return b"x" * 20
+    r = brand_media.set_rights(i, "dozvoljeno", "mejl brenda", _owner(), call=call, fetch=fetch)
+    assert r["rights_status"] == "odbijeno" and r["storage_path"] is None
+    assert not storage.resolve(f"media-library/{i}.mp4")

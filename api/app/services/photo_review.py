@@ -72,13 +72,16 @@ def _section_gone(placement: str, heads: list[str]) -> bool:
     return not any(key == images._norm(x) or (images._norm(x) and (key in images._norm(x) or images._norm(x) in key)) for x in heads)
 
 
-def catalogue(asset: dict) -> bool:
+def catalogue(asset: dict, art: str = "") -> bool:
     """A photo of Nina's in the text with the catalogue look (owner 2026-12-28): someone else's photo, not stylized,
-    showing the product alone on a white or plain background. Reads the saved file only (free)."""
+    showing the product alone on a white or plain background. Reads the saved file only (free). A studio shot in a
+    fashion text, or of a person or a campaign, is not a catalogue photo (art = inline_art.category_key)."""
     if asset["format"] != "web_inline" or asset["origin"] not in ("source_image", "stock_photo") or asset.get("composition") \
             or by_owner(asset) or not asset.get("storage_path"):
         return False
     from . import inline_art
+    if inline_art.studio_shot_ok(art, f"{asset.get('alt_text') or ''} {asset.get('caption') or ''}"):
+        return False
     try:
         return inline_art.look(storage.read(asset["storage_path"]))["look"] == "katalog"
     except Exception:  # noqa: BLE001 - a file that can't be read is judged elsewhere
@@ -97,6 +100,11 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
                     [article["id"]])
     products = product_labels(version) if article["kind"] == "article" and not editorial_beauty(version) else []
     heads = headings(version.get("body_md"))
+    from . import inline_art
+    cat = article.get("category") or (db.val("select name_sr from categories where id = %s", [article["category_id"]])
+                                      if article.get("category_id") else "") or ""
+    art = inline_art.category_key(cat, version.get("headline") or "",
+                                  (version.get("extra") or {}).get("products") or [])
     keep, flagged, cover_asset, cover_why, cover_drop, shown = [], [], None, "", False, set()
     for a in assets:
         if a["format"] == "web_featured":
@@ -122,7 +130,7 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
             pass
         elif products and a["origin"] == "source_image" and not label:
             why, drop = "proizvod sa fotografije više nije u tekstu", True
-        elif (asked or everything) and catalogue(a):
+        elif (asked or everything) and catalogue(a, art):
             why, cat = "kataloška fotografija na beloj ili jednobojnoj pozadini", True
         elif everything:
             why = "tražila si nove fotografije"
@@ -196,8 +204,8 @@ def library(product: dict, article_id: str, limit: int = 2) -> list[dict]:
         t = f" {images._fold((r['alt_text'] or '') + ' ' + (r['caption'] or ''))} "
         if f" {name} " not in t or (brand and f" {brand} " not in t) or r["content_hash"] in seen:
             continue
-        try:
-            data = storage.read(r["storage_path"])
+        try:   # a photo Nina stylized is offered from its original: the new text checks and processes it again
+            data = storage.read((r.get("composition") or {}).get("source_path") or r["storage_path"])
             preview = images.thumbnail(data)
         except (FileNotFoundError, images.ImageRejected):
             continue

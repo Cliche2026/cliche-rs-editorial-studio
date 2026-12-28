@@ -44,7 +44,8 @@ create table if not exists brand_media (
 create index if not exists brand_media_product on brand_media(product_norm);
 create index if not exists brand_media_articles on brand_media using gin(article_ids);
 
--- One search of one account: the next text about the same brand does not search again before refresh_days. An
+-- One search of one account: the next text about the same brand does not search again before refresh_days (a
+-- failed search, such as an expired token, pauses only one day). An
 -- official account found once is the brand's handle from then on.
 create table if not exists brand_media_searches (
   account text primary key,
@@ -53,5 +54,7 @@ create table if not exists brand_media_searches (
   ok boolean not null default false,
   official boolean not null default false,
   result text not null default '',
-  found int not null default 0
+  found int not null default 0,
+  media jsonb not null default '[]'::jsonb          -- what the official account showed then (no file addresses: they expire),
+                                                    -- so a later text about another product of the brand is matched without a new call
 );

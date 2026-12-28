@@ -1804,12 +1804,50 @@ def _checked_inline(c: dict, data: bytes, label: str, slot: dict, picks: dict, *
     editing) or not used. A photo that is not used stays among the suggestions, with the reason on its place."""
     if c.get("kind") == "instagram":
         return {"data": data, "w": 0, "h": 0, "composition": None, "original": None, "note": ""}
-    r = inline_art.prepare_inline(data, c, label, theme=theme, key=f"{label}|{c.get('image_url') or ''}")
+    r = inline_art.prepare_inline(data, c, label, theme=theme, key=f"{label}|{c.get('image_url') or ''}", art=key)
     if r["ok"]:
         return r
     slot["why"] = r["why"]
     picks.pop(slot["slot"], None)   # not used: photo_review.save keeps it as a suggestion
     return None
+
+
+MAX_FALLBACKS = 2
+
+
+def _first_good(c: dict, s: dict, picks: dict, by_id: dict, per_slot: dict, label: str, *, theme: str,
+                key: str) -> tuple[dict, dict | None]:
+    """The chosen photo after Nina's check, or (reviewer 2026-12-28) the next photo of the same place that passes it:
+    only one from the same product page as the chosen one (the same product, which the Designer confirmed), or for a
+    free-library place the next free photo. At most MAX_FALLBACKS more are looked at; nothing is paid for."""
+    data, _, _ = _materialize(c)
+    placed = _checked_inline(c, data, label or c.get("alt", ""), s, picks, theme=theme, key=key)
+    if placed or c.get("kind") == "instagram":
+        return c, placed
+    first_why = s.get("why") or ""
+    tried = 0
+    for i in per_slot.get(s["slot"]) or []:
+        c2 = by_id.get(i)
+        if tried >= MAX_FALLBACKS or not c2 or c2 is c or c2.get("kind") != "image" or c2.get("refused_rights") \
+                or c2.get("existing"):
+            continue
+        same = (c.get("stock") and c2.get("stock")) or (not c2.get("stock") and c2.get("page_url") and
+                                                        c2.get("page_url") == c.get("page_url") and not product_sources.proven_other(c2))
+        if not same:
+            continue
+        tried += 1
+        try:
+            d2, _, _ = _materialize(c2)
+        except Exception:  # noqa: BLE001
+            continue
+        if placed := _checked_inline(c2, d2, label or c2.get("alt", ""), s, picks, theme=theme, key=key):
+            picks[s["slot"]] = i
+            s["why"] = ""
+            placed["note"] = (placed["note"] + " " if placed["note"] else "") + \
+                f"„{label}“: izabrana fotografija nije prošla proveru ({first_why}), pa je stavljena sledeća sa iste stranice."
+            return c2, placed
+    s["why"] = first_why
+    return c, None
 
 
 def _instagram_library(article_id: str, v: dict, notes: list[str], problems: list[str]) -> None:
@@ -1852,7 +1890,7 @@ def _restyle_existing(article_id: str, asset: dict, sort: int, *, theme: str, ke
     rights = cover.source_rights(page, brand) if asset.get("third_party") else {}
     stock = asset.get("origin") == "stock_photo"
     r = inline_art.prepare_inline(data, {"rights": rights, "stock": stock}, asset.get("alt_text") or "", theme=theme,
-                                  key=f"{asset.get('alt_text')}|{asset.get('content_hash')}")
+                                  key=f"{asset.get('alt_text')}|{asset.get('content_hash')}", art=key)
     if not r["ok"]:
         return r
     src = {"image_url": asset.get("source_url") or page, "page_url": page,
@@ -2372,8 +2410,7 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
                     _save_embed(article_id, sort, c, alt=alt, caption=caption, placement=heading, run_id=run_id)
                     placed = {"note": ""}
                 else:
-                    data, w, h = _materialize(c)
-                    placed = _checked_inline(c, data, alt or c.get("alt", ""), s, picks, theme=theme, key=art_key)
+                    c, placed = _first_good(c, s, picks, by_id, per_slot, alt or c.get("alt", ""), theme=theme, key=art_key)
                     if placed:
                         _save_inline(article_id, sort, placed["data"], placed["w"], placed["h"],
                                      origin="stock_photo" if c.get("stock") else "source_image", alt=alt or c.get("alt", ""),
@@ -2434,6 +2471,25 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
                     off.append(f["asset"])
                 continue
         if f:
+            stayed += 1
+    # reviewer 2026-12-28: every catalogue photo she asked about is handled, also one that had no place of its own in
+    # this round (a second photo of a product that already has a good one, or a photo outside the plan): it is stylized
+    # from its own file when its source allows it, or it stays and the note names it
+    handled = {str((s.get("replaces") or {}).get("asset", {}).get("id")) for s in slots if s.get("replaces")}
+    for f in flagged:
+        if not f.get("catalogue") or f["drop"] or str(f["asset"]["id"]) in handled:
+            continue
+        prod = next((p for p in ((v.get("extra") or {}).get("products") or []) if isinstance(p, dict)
+                     and f["product"] and f["product"] == f"{p.get('brand') or ''} {p.get('name') or ''}".strip()), {})
+        made = _restyle_existing(article_id, f["asset"], f["asset"]["sort"], theme=theme, key=art_key, run_id=run_id,
+                                 brand=prod.get("brand") or "")
+        if made.get("ok"):
+            notes.append(made["note"])
+            added += 1
+            off.append(f["asset"])
+        else:
+            notes.append(f"„{f['asset']['alt_text']}“ i dalje ima kataloški izgled: {made.get('why') or 'nije moguće stilizovati'}; "
+                         "pogledaj predloge ili dodaj editorial fotografiju.")
             stayed += 1
     # a product text whose AI or general pictures now have real photos beside them no longer needs them
     if product_text and added:
@@ -2692,8 +2748,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             continue
         if c:
             try:
-                data, w, h = _materialize(c)
-                placed = _checked_inline(c, data, alt or c.get("alt", ""), s, picks, theme=theme, key=art_key)
+                c, placed = _first_good(c, s, picks, by_id, per_slot, alt or c.get("alt", ""), theme=theme, key=art_key)
                 if placed:
                     inline.append(_save_inline(article_id, n, placed["data"], placed["w"], placed["h"],
                                                origin="stock_photo" if c.get("stock") else "source_image", alt=alt or c.get("alt", ""),
