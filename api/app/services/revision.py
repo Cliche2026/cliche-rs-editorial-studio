@@ -5,6 +5,7 @@ The request is kept in articles.meta.revision while it runs, and the pipeline re
   full    Milica → links → Dušan → Nina (only what needs changing) → Teodora → back to the owner
   text    Milica → links → Dušan → back to the owner (photos and social posts stay)
   photos  Nina → back to the owner (text and social posts stay)
+  inline  Nina, only the photos IN the text → back to the owner (cover, text and social posts stay; owner 2026-12-28)
   social  Teodora and Nina's social visuals → back to the owner (text and photos stay)
 Dušan may send an owner's revision back to Milica at most `auto_rounds` times (setting "revision", default 1)."""
 import uuid
@@ -15,7 +16,7 @@ from psycopg.types.json import Jsonb
 from .. import db
 
 SCOPES = {"full": "Kompletna urednička revizija", "text": "Samo tekst", "photos": "Samo fotografije",
-          "social": "Samo društvene mreže"}
+          "inline": "Samo fotografije u tekstu", "social": "Samo društvene mreže"}
 OPEN = ("awaiting_approval", "needs_human_decision", "approved", "scheduled")
 WORKING = ("qc_review", "revision", "visuals", "social_prep")   # she may also decide before the package is finished
 DEFAULTS = {"auto_rounds": 1, "max_searches": 5, "round_searches": 2}
@@ -38,7 +39,8 @@ def active(article: dict | None) -> dict | None:
 def request(article_id: str, user: dict, comment: str = "", scope: str = "full") -> dict:
     from .publishing import ApprovalError, NotFound
     if scope not in SCOPES:
-        raise ApprovalError("Izaberi vrstu revizije: kompletna, samo tekst, samo fotografije ili samo društvene mreže.")
+        raise ApprovalError("Izaberi vrstu revizije: kompletna, samo tekst, samo fotografije, samo fotografije u tekstu "
+                            "ili samo društvene mreže.")
     comment = comment.strip()
     with db.tx() as c:
         a = c.execute("select *, state::text state from articles where id = %s for update", [article_id]).fetchone()
@@ -60,7 +62,7 @@ def request(article_id: str, user: dict, comment: str = "", scope: str = "full")
                 raise ApprovalError("Milica upravo piše novu verziju. Sačekaj da završi.")
             c.execute("""update tasks set status = 'cancelled', last_error = 'zamenjeno revizijom vlasnice' where article_id = %s
                          and kind = 'revision' and status = 'pending'""", [article_id])
-        if scope == "photos" and a["kind"] == "horoscope":
+        if scope in ("photos", "inline") and a["kind"] == "horoscope":
             raise ApprovalError("Horoskop nema posebnu reviziju fotografija; zameni ih u pregledu ili traži kompletnu reviziju.")
         h = c.execute("select article_publish_hash(%s) h", [a["current_version_id"]]).fetchone()["h"]
         c.execute("""insert into approvals(content_type, article_id, article_version_id, channel, content_hash, decision, comment, approver_id)
@@ -83,7 +85,8 @@ def request(article_id: str, user: dict, comment: str = "", scope: str = "full")
         # remarks and failures of the earlier round say nothing about the new one
         c.execute("""update articles set state = %s, meta = (meta - 'qc_note' - 'qc_warning' - 'qc_link_note' - 'stuck_reason'
                      - 'step_failures' - 'revision_review') || %s where id = %s""",
-                  [{"photos": "visuals", "social": "social_prep"}.get(scope, "revision"), Jsonb({"revision": rec}), article_id])
+                  [{"photos": "visuals", "inline": "visuals", "social": "social_prep"}.get(scope, "revision"), Jsonb({"revision": rec}),
+                   article_id])
         if a["kind"] == "article" and scope in ("full", "text"):
             brief = f"Revizija po zahtevu vlasnika: {comment}" if comment else FULL_BRIEF
             c.execute("""insert into tasks(agent_key, kind, category_id, brief, priority, article_id, topic_id, assigned_by)
@@ -185,10 +188,11 @@ def estimate(article_id: str) -> dict:
              "photos": {"label": "Fotografije", **_run_estimate("designer", 2)},
              "social": {"label": "Društvene mreže", **_run_estimate("social_media", 1)}}
     parts["photos"]["max"] += _images_estimate(a, v)
-    uses = {"full": ("text", "control", "photos", "social"), "text": ("text", "control"), "photos": ("photos",), "social": ("social",)}
+    uses = {"full": ("text", "control", "photos", "social"), "text": ("text", "control"), "photos": ("photos",),
+            "inline": ("photos",), "social": ("social",)}
     out = []
     for key, label in SCOPES.items():
-        if key == "photos" and a["kind"] == "horoscope":
+        if key in ("photos", "inline") and a["kind"] == "horoscope":
             continue
         rows = [{"key": k, "label": parts[k]["label"], "usual_eur": round(parts[k]["usual"], 3), "max_eur": round(parts[k]["max"], 3)}
                 for k in uses[key]]

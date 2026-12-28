@@ -72,16 +72,40 @@ def _section_gone(placement: str, heads: list[str]) -> bool:
     return not any(key == images._norm(x) or (images._norm(x) and (key in images._norm(x) or images._norm(x) in key)) for x in heads)
 
 
-def audit(article: dict, version: dict, *, asked: bool = False, everything: bool = False) -> dict:
+def catalogue(asset: dict, art: str = "") -> bool:
+    """A photo of Nina's in the text with the catalogue look (owner 2026-12-28): someone else's photo, not stylized,
+    showing the product alone on a white or plain background. Reads the saved file only (free). A studio shot of a
+    person or a campaign (as Nina saw it when she placed it, or as its words say) is not a catalogue photo."""
+    if asset["format"] != "web_inline" or asset["origin"] not in ("source_image", "stock_photo") or asset.get("composition") \
+            or by_owner(asset) or not asset.get("storage_path"):
+        return False
+    from . import inline_art
+    if inline_art.studio_shot_ok(art, f"{asset.get('alt_text') or ''} {asset.get('caption') or ''}",
+                                 bool((asset.get("render_report") or {}).get("person"))):
+        return False
+    try:
+        return inline_art.look(storage.read(asset["storage_path"]))["look"] == "katalog"
+    except Exception:  # noqa: BLE001 - a file that can't be read is judged elsewhere
+        return False
+
+
+def audit(article: dict, version: dict, *, asked: bool = False, everything: bool = False, inline_only: bool = False) -> dict:
     """What stays and what does not. asked: a revision she started (AI pictures are then also looked at again, since an
     original may exist now). everything: she asked for the photos themselves, so every photo of Nina's is looked at
     again (it may well stay). Reads the database only.
-    flagged: [{"asset", "why", "drop"}]; drop = it must not stay even when nothing better is found (a wrong product)."""
+    flagged: [{"asset", "why", "drop"}]; drop = it must not stay even when nothing better is found (a wrong product).
+    inline_only: „Samo fotografije u tekstu“ (owner 2026-12-28) — the cover is never questioned; a catalogue photo in the
+    text is (catalogue = True on its entry)."""
     assets = db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
                        and format in ('web_featured', 'web_inline', 'web_embed') order by is_primary desc, sort, created_at""",
                     [article["id"]])
     products = product_labels(version) if article["kind"] == "article" and not editorial_beauty(version) else []
     heads = headings(version.get("body_md"))
+    from . import inline_art
+    cat = article.get("category") or (db.val("select name_sr from categories where id = %s", [article["category_id"]])
+                                      if article.get("category_id") else "") or ""
+    art = inline_art.category_key(cat, version.get("headline") or "",
+                                  (version.get("extra") or {}).get("products") or [])
     keep, flagged, cover_asset, cover_why, cover_drop, shown = [], [], None, "", False, set()
     for a in assets:
         if a["format"] == "web_featured":
@@ -90,7 +114,7 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
             cover_asset = a
             parts = [p.get("product") or "" for p in ((a.get("composition") or {}).get("parts") or [])]
             gone = [p for p in parts if p and products and not _shows(p, products)]
-            if by_owner(a) or (a.get("composition") or {}).get("kind") == "gotova":
+            if by_owner(a) or (a.get("composition") or {}).get("kind") == "gotova" or inline_only:
                 continue
             if gone:
                 cover_why, cover_drop = f"na naslovnoj je proizvod kojeg više nema u tekstu ({', '.join(gone)})", True
@@ -101,12 +125,14 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
             elif asked and a["origin"] == "ai_generated" and article["kind"] == "article":
                 cover_why = "naslovna je AI slika; tražena je originalna fotografija"
             continue
-        why, drop = "", False
+        why, drop, cat = "", False, False
         label = _shows(f"{a['alt_text']} {a['caption'] or ''}", products)
         if by_owner(a):
             pass
         elif products and a["origin"] == "source_image" and not label:
             why, drop = "proizvod sa fotografije više nije u tekstu", True
+        elif (asked or everything) and catalogue(a, art):
+            why, cat = "kataloška fotografija na beloj ili jednobojnoj pozadini", True
         elif everything:
             why = "tražila si nove fotografije"
         elif asked and products and a["origin"] in ("ai_generated", "stock_photo"):
@@ -116,14 +142,15 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
         elif asked and article["kind"] == "article" and _section_gone(a["placement"], heads):
             why = "odeljak uz koji je stajala je promenjen"
         if why:
-            flagged.append({"asset": a, "why": why, "drop": drop, "product": label})
+            flagged.append({"asset": a, "why": why, "drop": drop, "product": label, "catalogue": cat})
         else:
             keep.append(a)
         if label and not drop:
             shown.add(label)
     missing = [label for label, _ in products if label not in shown]
     return {"keep": keep, "flagged": flagged, "cover": cover_asset, "cover_why": cover_why, "cover_drop": cover_drop,
-            "missing_products": missing, "products": [p for p, _ in products], "any": bool(assets), "everything": everything}
+            "missing_products": missing, "products": [p for p, _ in products], "any": bool(assets), "everything": everything,
+            "inline_only": inline_only}
 
 
 def needs_work(article: dict, version: dict) -> bool:
@@ -133,8 +160,8 @@ def needs_work(article: dict, version: dict) -> bool:
     if (article.get("meta") or {}).get("visuals_stale"):   # a horoscope that got another theme
         return True
     spec = article.get("design_spec") or {}
-    asked = bool(rev and rev["scope"] in ("full", "photos"))
-    a = audit(article, version, asked=asked)
+    asked = bool(rev and rev["scope"] in ("full", "photos", "inline"))
+    a = audit(article, version, asked=asked, inline_only=bool(rev and rev["scope"] == "inline"))
     no_cover_known = str(spec.get("cover_missing")).lower() == "true"
     if a["cover"] is None and not no_cover_known:
         return True
@@ -178,8 +205,8 @@ def library(product: dict, article_id: str, limit: int = 2) -> list[dict]:
         t = f" {images._fold((r['alt_text'] or '') + ' ' + (r['caption'] or ''))} "
         if f" {name} " not in t or (brand and f" {brand} " not in t) or r["content_hash"] in seen:
             continue
-        try:
-            data = storage.read(r["storage_path"])
+        try:   # a photo Nina stylized is offered from its original: the new text checks and processes it again
+            data = storage.read((r.get("composition") or {}).get("source_path") or r["storage_path"])
             preview = images.thumbnail(data)
         except (FileNotFoundError, images.ImageRejected):
             continue

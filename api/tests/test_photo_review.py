@@ -3,6 +3,7 @@ throwing them away, and may use the free libraries for horoscopes too."""
 import io
 
 import pytest
+from photo_fixtures import scene_jpeg
 from fastapi.testclient import TestClient
 from PIL import Image
 from psycopg.types.json import Jsonb
@@ -19,9 +20,7 @@ PRODUCTS = [{"brand": "Brendić", "name": "Krem Alfa", "url": "https://brendic.e
 
 
 def _jpg(w=1800, h_=1200, color=(200, 180, 150)):
-    b = io.BytesIO()
-    Image.new("RGB", (w, h_), color).save(b, "JPEG")
-    return b.getvalue()
+    return scene_jpeg(w, h_, color)   # a photograph, not a flat packshot background (Nina V10)
 
 
 @pytest.fixture(autouse=True)

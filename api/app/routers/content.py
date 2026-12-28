@@ -11,6 +11,7 @@ from ..adapters import notify
 from ..agents import handlers as h
 from ..security import media_url, require
 from ..services import budget, images, master_look, photo_checks, photo_review, photo_test, products, publishing, renderer, social_photos, social_refresh, storage
+from ..services import brand_media
 from ..services import revision as revision_service
 
 router = APIRouter(prefix="/api", tags=["content"])
@@ -251,6 +252,7 @@ def get_article(aid: str, user: dict = Depends(require("read"))):
             "photo_candidates": [{**x, "preview_url": media_url(x["preview_path"]) if x["preview_path"] else None, "preview_path": None, "full_path": None}
                                  for x in photo_review.listed(aid)],
             "photo_rights": publishing.photos_needing_rights(aid),
+            "instagram_media": [_media_row(x) for x in brand_media.listed(article_id=aid)] if a["kind"] == "article" else [],
             "video_review": publishing.videos_needing_review(aid),
             "reel_cover_url": media_url(rc["path"]) if (rc := (a.get("meta") or {}).get("reel_cover")) else None,
             "videos": {k: media_url(x["path"]) for k in ("reels_video", "tiktok_video")
@@ -769,6 +771,28 @@ def use_candidate(aid: str, cid: str, body: CandidateUse, user: dict = Depends(r
 def dismiss_candidate(aid: str, cid: str, user: dict = Depends(require("edit_content"))):
     _candidate(photo_review.dismiss, aid, cid, user)
     return {"ok": True}
+
+
+def _media_row(r: dict) -> dict:
+    """A post of the Instagram library for the owner: the saved video only through a signed Studio address."""
+    return {**{k: v for k, v in r.items() if k != "storage_path"}, "video_url": media_url(r["storage_path"]) if r.get("storage_path") else None}
+
+
+@router.get("/media-library")
+def media_library(product: str | None = None, article_id: str | None = None, user: dict = Depends(require("edit_content"))):
+    """Owner 2026-12-28: Instagram posts and Reels of products from the brands' official accounts. Free (reads the library)."""
+    return [_media_row(x) for x in brand_media.listed(article_id=article_id, product=product)]
+
+
+class MediaRights(BaseModel):
+    status: str                        # nepoznato | u_proveri | dozvoljeno | odbijeno
+    note: str = ""                     # for dozvoljeno: where the permission comes from
+
+
+@router.post("/media-library/{mid}/rights")
+def media_rights(mid: str, body: MediaRights, user: dict = Depends(require("approve"))):
+    """Only the owner (approver) records the rights of one post; an allowed video is then saved for Reels/TikTok."""
+    return {"ok": True, "item": _media_row(_candidate(brand_media.set_rights, mid, body.status, body.note, user))}
 
 
 CANVA_DESIGN_RE = r"(?:/design/|^)(D[A-Za-z0-9_-]{10})(?:[/?#]|$)"
