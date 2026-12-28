@@ -94,6 +94,8 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
                 continue
             if gone:
                 cover_why, cover_drop = f"na naslovnoj je proizvod kojeg više nema u tekstu ({', '.join(gone)})", True
+            elif asked and (a.get("composition") or {}).get("style") in ("p1", "p2", "p3"):
+                cover_why = "stara kompozicija umesto jedne editorial fotografije"
             elif everything:
                 cover_why = "tražila si nove fotografije"
             elif asked and a["origin"] == "ai_generated" and article["kind"] == "article":

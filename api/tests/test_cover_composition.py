@@ -289,7 +289,9 @@ def _composed(aid):
 def products_only(monkeypatch):
     """The simulated brand photos are 16:9 scenes, so Nina's featured pick would be used whole as an editorial photo;
     these tests look at the composition of the products."""
-    monkeypatch.setattr(cover_art, "editorial_fit", lambda p: False)
+    # Production now deliberately uses a single editorial scene; legacy rendering tests above
+    # still exercise explicitly requested P1/P2/P3 independently.
+    pass
 
 
 def test_product_text_cover_is_a_composition_with_every_part_recorded(web, monkeypatch, products_only):
@@ -298,12 +300,12 @@ def test_product_text_cover_is_a_composition_with_every_part_recorded(web, monke
     h.design(aid, move_state=False)
     feat = _composed(aid)
     comp = feat["composition"]
-    assert comp and 2 <= len(comp["parts"]) <= 5 and not ai
+    assert comp and len(comp["parts"]) == 1 and not ai
     # owner 2026-12-22: a clean photo 1600 × 900, no title or category on it (no template card)
-    assert comp["clean"] and comp["style"] in ("p1", "p2", "p3") and (feat["width"], feat["height"]) == (1600, 900)
+    assert comp["clean"] and comp["style"] == "foto" and (feat["width"], feat["height"]) == (1600, 900)
     assert feat["mime"] == "image/jpeg" and Image.open(io.BytesIO(storage.read(feat["storage_path"]))).size == (1600, 900)
     assert feat["third_party"] and feat["origin"] == "source_image"
-    assert feat["credit"].startswith("Foto: ") and feat["credit"].endswith("kompozicija Cliché")
+    assert feat["credit"].startswith("Foto: ") and not feat["credit"].endswith("kompozicija Cliché")
     assert "Proizvodi nisu menjani" in feat["license"] and "bez AI-ja" in feat["license"]
     assert comp["style_label"] in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
     for p in comp["parts"]:
@@ -687,3 +689,16 @@ def test_new_cover_endpoint(web, monkeypatch):
     assert r.status_code == 200 and r.json()["style"] == "p3"
     assert c.post(f"/api/articles/{aid}/new-cover", json={"style": "x"}, headers=hdr).status_code == 400
     assert c.post(f"/api/articles/{aid}/new-cover", json={"style": "p3"}).status_code == 401
+
+
+@pytest.mark.parametrize("headline", ["Maskara za dugo veče", "Parfem na poklon"])
+def test_product_roundup_cover_is_atmospheric(headline):
+    query, prompt = h._atmosphere_cover({"headline": headline})
+    assert query and "collage" in prompt and "logos" in prompt
+    assert h._atmosphere_cover({"headline": "Pet porodičnih SUV-ova"}) is None
+
+
+def test_automatic_cover_never_uses_packshots_as_mosaic():
+    assert h._single_editorial([(_packshot(), {}), (_packshot(color=(200, 60, 60)), {})]) is None
+    scene = (_scene(2000, 1125), {})
+    assert h._single_editorial([(_packshot(), {}), scene]) == scene

@@ -1882,6 +1882,32 @@ def _missing_bodies(bodies: list[dict], headings: list[str], base_prompt: str, n
 COVER_STYLES = ("auto", "p1", "p2", "p3")
 
 
+def _atmosphere_cover(v: dict) -> tuple[str, str] | None:
+    """Atmospheric covers for beauty roundups, not substitutes for named product photos in the article."""
+    title = images._fold(v.get("headline") or "")
+    if re.search(r"\b(?:parfem\w*|miris\w*)\b", title):
+        return ("perfume still life amber glass bottle natural window light",
+                "Single sophisticated editorial still life, generic unlabelled amber fragrance bottle by a window, "
+                "natural light and tactile fabric. No named products, labels, logos, text, collage or panels.")
+    if re.search(r"\b(?:maskar\w*|ajlajner\w*|smink\w*|ruz\w*|trepavic\w*)\b", title):
+        return ("natural makeup close up eyes subtle lashes editorial portrait",
+                "Single sophisticated fashion and beauty editorial photograph of a fictional adult model, natural "
+                "eyes, lightly defined realistic lashes, visible skin texture, soft window light. No packaging, "
+                "brands, logos, text or collage.")
+    return None
+
+
+def _single_editorial(entries, editorial=None):
+    """Choose one original scene rather than an automatic product composition."""
+    for entry in ([editorial] if editorial else []) + entries:
+        try:
+            if cover_art.editorial_fit(cover_art.prepare(entry[0], "", cut=False)):
+                return entry
+        except Exception:
+            continue
+    return None
+
+
 def _cover_composition(slots: list[dict], picks: dict, by_id: dict, theme: dict, notes: list[str],
                        requested: str = "auto") -> tuple[bytes | None, dict | None]:
     """Owner 2026-12-21 / 2026-12-22: the portal cover of a product text is a clean 1600 × 900 visual (services/cover_art)
@@ -1925,7 +1951,12 @@ def _cover_composition(slots: list[dict], picks: dict, by_id: dict, theme: dict,
                 editorial = None
     if left_out:
         notes.append("Naslovna: izostavljeno — " + "; ".join(left_out) + ".")
-    if not entries and editorial:   # only the featured photo: it is the one dominant photo
+    if requested == "auto":
+        editorial = _single_editorial(entries, editorial)
+        if not editorial:
+            return None, None
+        entries = [editorial]
+    if not entries and editorial:
         entries = [editorial]
     if not entries:
         return None, None
@@ -1934,6 +1965,8 @@ def _cover_composition(slots: list[dict], picks: dict, by_id: dict, theme: dict,
                                 key=theme.get("key", ""), requested=requested, editorial=editorial)
     except Exception as e:  # noqa: BLE001 - never without a cover because of the drawing: the single photo follows
         notes.append(f"Naslovna kompozicija nije napravljena ({str(e)[:100]}); korišćena je jedna fotografija.")
+        return None, None
+    if requested == "auto" and desc.get("style") != "foto":
         return None, None
     notes.append(f"Naslovna: {desc['style_label']} ({desc['style_why']}).")
     if not desc["rights_ok"]:
@@ -2007,7 +2040,13 @@ def new_cover(article_id: str, style: str = "auto", *, user_id: str | None = Non
     if not entries:
         raise LookupError("Tekst nema sačuvane fotografije proizvoda od kojih bi se napravila naslovna; dodaj fotografiju.")
     theme = _cover_theme(article_id, v, names)
-    img, desc = cover.build(entries, theme=theme["text"], category=theme["category"], key=theme["key"], requested=style)
+    editorial = _single_editorial(entries) if style == "auto" else None
+    if style == "auto" and not editorial:
+        raise LookupError("Nema odgovarajuće pojedinačne editorial fotografije; mozaik se ne pravi automatski.")
+    img, desc = cover.build([editorial] if editorial else entries, theme=theme["text"], category=theme["category"],
+                            key=theme["key"], requested=style, editorial=editorial)
+    if style == "auto" and desc.get("style") != "foto":
+        raise LookupError("Nema odgovarajuće pojedinačne editorial fotografije.")
     note = " ".join(notes + [f"Naslovna: {desc['style_label']} ({desc['style_why']}).", desc["rights_note"]])
     asset = _replace_cover(article_id, img, desc, v.get("headline") or "", note, user_id=user_id, action="cover.new",
                            details={"style": style, "made": desc["style"]})
@@ -2144,7 +2183,7 @@ def _visual_plan(a: dict, v: dict, art: dict, *, fashion: bool, level: str, rese
                  trigger: str, user_id: str | None, execution_id: str | None):
     """The Designer's plan for the article's visuals: what each photo shows and where it is looked for."""
     product_text = a["kind"] == "article" and _is_product_text(v)
-    ai_allowed = _ai_ok(level) and not product_text   # a real product is never drawn by AI (owner 2026-12-17)
+    ai_allowed = _ai_ok(level) and (not product_text or _atmosphere_cover(v) is not None)
     return run_agent("designer", task={"article": art, "ai_image_allowed": ai_allowed, "budget_level": level,
                                        # owner 2026-12-14: 3–4 photos per text (featured + body images)
                                        "body_images_wanted": "3" if fashion else "2-3", "total_images_wanted": "3-4",
@@ -2191,9 +2230,11 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
         waiting = {f["product"]: f for f in flagged if f["product"] and not f["drop"]}
         bodies = [(b, waiting.get(b["alt_text"])) for b in _product_slots(v, art["headings"]) if b["alt_text"] not in shown]
         if need_cover:
-            slots.append({"slot": "featured", "source": "brand", "stock_query": None, "no_stock": True, "product_text": True,
-                          "where": "naslovna slika (fotografija preko celog formata, bez teksta): fotografija proizvoda iz teksta",
-                          "want": spec_old.get("alt_text") or v["headline"]})
+            atmosphere = _atmosphere_cover(v)
+            slots.append({"slot": "featured", "source": "stock" if atmosphere else "brand",
+                          "stock_query": atmosphere[0] if atmosphere else None, "no_stock": not atmosphere,
+                          "product_text": not atmosphere, "where": "jedna editorial naslovna fotografija bez mozaika",
+                          "want": atmosphere[0] if atmosphere else spec_old.get("alt_text") or v["headline"]})
     else:
         res = _visual_plan(a, v, art, fashion=fashion, level=level, research=research, trigger=trigger, user_id=user_id,
                            execution_id=execution_id,
@@ -2225,7 +2266,7 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
     by_id, per_slot = _collect(slots, o, v, research, problems)
     for s in slots:
         old = found["cover"] if s["slot"] == "featured" and not found["cover_drop"] else (s.get("replaces") or {}).get("asset")
-        if old:
+        if old and not (s["slot"] == "featured" and (old.get("composition") or {}).get("style") in ("p1", "p2", "p3")):
             _existing_candidate(s, old, by_id, per_slot)
     picks = _pick(slots, by_id, per_slot, art, trigger=trigger, user_id=user_id, execution_id=execution_id, problems=problems,
                   remark=remark)
@@ -2318,15 +2359,17 @@ def _improve_cover(a, v, art, found, need_cover, slots, picks, by_id, o, run_id,
         alt, _ = _photo_label(c, alt, "")
     if c and c.get("existing"):
         return "", False
-    if found["products"]:
+    atmosphere = _atmosphere_cover(v) if found["products"] else None
+    if found["products"] and not atmosphere:
         if c:   # her pick alone, only when it is good enough to fill the cover by itself
             img, desc = _cover_composition([s for s in slots if s["slot"] == "featured"], picks, by_id, _cover_theme(article_id, v, cat_names), [])
             if desc and desc["style"] == "foto":
                 _replace_cover(article_id, img, desc, alt, "", user_id=None, action="cover.new", details={"by": "nina", "made": "foto"})
                 drop_social_photo(article_id)
                 return desc["rights_note"], True
-        if found["cover"] is not None and not found["cover_drop"]:   # only an original editorial photo replaces a good cover
-            if found["cover"]["origin"] != "ai_generated":
+        if found["cover"] is not None and not found["cover_drop"]:
+            old_style = (found["cover"].get("composition") or {}).get("style")
+            if found["cover"]["origin"] != "ai_generated" and old_style not in ("p1", "p2", "p3"):
                 return "", False
         try:
             r = new_cover(article_id)   # from the photos now kept with the text; free
@@ -2347,9 +2390,10 @@ def _improve_cover(a, v, art, found, need_cover, slots, picks, by_id, o, run_id,
             problems.append(f"naslovna: {c.get('host')}: {str(e)[:100]}")
     again = found["cover"] is not None and found["everything"] and found["remark"] and not c \
         and found["cover"]["origin"] in ("ai_generated", "placeholder", "template_render", "canva") and not found["cover"]["third_party"]
-    if photo is None and (found["cover"] is None or again) and _ai_ok(level):
+    obsolete = (found["cover"] or {}).get("composition") or {}
+    if photo is None and (found["cover"] is None or again or (atmosphere and obsolete.get("style") in ("p1", "p2", "p3"))) and _ai_ok(level):
         fp = o.get("featured_photo") or {}
-        photo, origin = _ai_image(fp.get("image_prompt") or o.get("image_prompt") or f"Editorial magazine photograph for the article: {v['headline']}",
+        photo, origin = _ai_image(atmosphere[1] if atmosphere else fp.get("image_prompt") or o.get("image_prompt") or f"Editorial magazine photograph for the article: {v['headline']}",
                                   run_id, COVER_SIZE, _ai_quality("featured", level), model=_ai_model("featured"), palette=o.get("palette"),
                                   style=fp.get("visual_style"), role="featured")
     if photo is None:
@@ -2400,7 +2444,8 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
            "headings": [m.group(2).strip() for m in re.finditer(r"^(#{2,4})\s+(.*)$", v["body_md"] or "", re.M)]}
     level = budget.status()["level"]
     product_text = a["kind"] == "article" and _is_product_text(v)
-    ai_allowed = _ai_ok(level) and not product_text   # a real product is never drawn by AI (owner 2026-12-17)
+    atmosphere = _atmosphere_cover(v) if product_text else None
+    ai_allowed = _ai_ok(level) and (not product_text or atmosphere is not None)
     # owner 2026-12-25: free photos fit horoscopes and every other lifestyle category too
     research = a["kind"] in ("article", "horoscope") and _research_enabled()
     rev = revision.active(a)
@@ -2423,7 +2468,11 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         # owner 2026-12-17: a text about concrete products, whatever its category and whether the search runs or not
         product = _product_slots(v, art["headings"])
         product_text = bool(product) and not photo_review.editorial_beauty(v)
-        if fp.get("source") in ("brand", "stock") or product_text:
+        if atmosphere:
+            slots.append({"slot": "featured", "source": "stock", "stock_query": atmosphere[0],
+                          "where": "jedna editorial fotografija bez ambalaže brenda, teksta i mozaika",
+                          "want": atmosphere[0]})
+        elif fp.get("source") in ("brand", "stock") or product_text:
             slots.append({"slot": "featured", "source": "brand" if product_text else fp["source"],
                           "stock_query": fp.get("stock_query"), "no_stock": product_text, "product_text": product_text,
                           "where": "naslovna slika (fotografija preko celog formata, bez teksta)" + (": fotografija proizvoda iz teksta" if product_text else ""),
@@ -2451,7 +2500,9 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
 
     photo, photo_origin, photo_source, composition = None, None, None, None
     product_text = a["kind"] == "article" and _is_product_text(v)
-    if product_text:   # owner 2026-12-22: a clean cover from the text's own photos, as Nina picked them
+    if atmosphere and (fp.get("source") == "ai" or not o.get("alt_text")):
+        o["alt_text"] = "Atmosferična editorial fotografija, bez prikaza konkretnog proizvoda"
+    if product_text and not atmosphere:   # only one authentic editorial scene
         photo, composition = _cover_composition(slots, picks, by_id, _cover_theme(article_id, v, cat_names), notes)
         if composition:
             photo_source = {"composition": True}
@@ -2459,22 +2510,23 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         if "featured" in picks:
             c = by_id[picks["featured"]]
             try:
-                photo, _, _ = _materialize(c)
-                photo_source = c
+                data, _, _ = _materialize(c)
+                if not product_text or atmosphere or _single_editorial([(data, {})]):
+                    photo, photo_source = data, c
             except Exception as e:  # noqa: BLE001
                 problems.append(f"naslovna: {c.get('host')}: {str(e)[:100]}")
-        if photo is None and product_text:   # a real product never gets an AI or stock stand-in (owner 2026-12-17)
+        if photo is None and product_text and not atmosphere:
             fwhy = next((x.get("why") for x in slots if x["slot"] == "featured" and x.get("why")), "")
             notes.append("Naslovna: nije nađena potvrđena fotografija proizvoda ili brenda" + (f" ({fwhy})" if fwhy else "")
-                         + "; AI i besplatne fotografije se za tekstove o proizvodima ne koriste. Dodaj fotografiju pre odobravanja.")
+                         + "; potreban je jedan stvaran editorial kadar, bez mozaika. Dodaj fotografiju pre odobravanja.")
         elif photo is None and ai_allowed:   # no photo found or none planned: the Designer makes it (owner 14.12.)
-            prompt = base_prompt or f"Editorial magazine photograph for the article: {v['headline']}"
+            prompt = atmosphere[1] if atmosphere else base_prompt or f"Editorial magazine photograph for the article: {v['headline']}"
             photo, photo_origin = _ai_image(prompt, res.run_id, COVER_SIZE, _ai_quality("featured", level),
                                             model=_ai_model("featured"), palette=o.get("palette"),
                                             style=fp.get("visual_style"), role="featured")
             if photo is None:
                 notes.append("Naslovna fotografija nije napravljena (AI slika nije uspela ili je mesečni budžet potrošen).")
-        if photo is None:
+        if photo is None and not product_text:
             photo = renderer.placeholder_photo(v["headline"], 1024, 1024) if resolve_provider("openai")[1] else None
     sign_shots: list[tuple[dict, bytes]] = []
     if a["kind"] == "horoscope" and not hw and "featured" in picks:   # daily and monthly: a free photo that carries the mood
