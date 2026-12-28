@@ -1552,7 +1552,8 @@ def _ai_model(which: str) -> str:
 
 
 def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin: str, alt: str, caption: str, placement: str,
-                 run_id: str, source: dict | None = None, composition: dict | None = None, original: bytes | None = None) -> dict:
+                 run_id: str, source: dict | None = None, composition: dict | None = None, original: bytes | None = None,
+                 person: bool = False) -> dict:
     stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
     path, hsh = storage.save(f"assets/{article_id}/inline-{n + 1}-{stamp}.jpg", data)
     if composition and original is not None:   # the source photo itself stays for „Napravi novu naslovnu“
@@ -1562,11 +1563,14 @@ def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin
            "AI generisano (OpenAI), vlasništvo Cliché" if origin == "ai_generated" else "Probna slika (test režim)")
     credit = images.credit_for(src) if src else ("Cliché / AI" if origin == "ai_generated" else "Cliché")
     return db.one("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin, license, credit, caption,
-                     alt_text, content_hash, run_id, placement, sort, source_url, source_page_url, third_party, composition)
-                     values (%s,'web_inline',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
+                     alt_text, content_hash, run_id, placement, sort, source_url, source_page_url, third_party, composition,
+                     render_report)
+                     values (%s,'web_inline',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning *""",
                   [article_id, w, h, path, origin, lic + (f" {composition['processing_note']}" if composition else ""), credit, caption,
                    alt, hsh, run_id, placement, n, photo_checks.safe_url(src.get("image_url")) or None,
-                   photo_checks.safe_url(src.get("page_url")) or None, bool(src), _j(composition) if composition else None])
+                   photo_checks.safe_url(src.get("page_url")) or None, bool(src), _j(composition) if composition else None,
+                   # reviewer 2026-12-28: Nina saw a person or a campaign shot (never cut or stylized later either)
+                   _j({"person": True}) if person or (source or {}).get("person") else None])
 
 
 def _save_embed(article_id: str, n: int, c: dict, *, alt: str, caption: str, placement: str, run_id: str) -> dict:
@@ -1775,7 +1779,9 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
 PICK_SCHEMA = {"type": "object", "properties": {"picks": {"type": "array", "items": {"type": "object", "properties": {
     "slot": {"type": "string"}, "candidate_id": {"type": "string"}, "reason": {"type": "string"},
     # owner 2026-12-17: a product's photo is used only when the Designer is sure it shows exactly that product
-    "identity": {"type": "string", "enum": ["tacan", "model_tacan", "slican", "nesigurno"]}},
+    "identity": {"type": "string", "enum": ["tacan", "model_tacan", "slican", "nesigurno"]},
+    # reviewer 2026-12-28: a person or campaign shot on a studio backdrop stays as it is; an object alone is a packshot
+    "person": {"type": "boolean"}},
     "required": ["slot", "candidate_id"]}}}, "required": ["picks"]}
 
 
@@ -1831,8 +1837,11 @@ def _first_good(c: dict, s: dict, picks: dict, by_id: dict, per_slot: dict, labe
         if tried >= MAX_FALLBACKS or not c2 or c2 is c or c2.get("kind") != "image" or c2.get("refused_rights") \
                 or c2.get("existing"):
             continue
-        same = (c.get("stock") and c2.get("stock")) or (not c2.get("stock") and c2.get("page_url") and
-                                                        c2.get("page_url") == c.get("page_url") and not product_sources.proven_other(c2))
+        # reviewer 2026-12-28: a page often shows similar products too; only a photo whose own words name exactly
+        # this product ("tacno") may stand in, otherwise the place stays empty with its reason
+        same = (c.get("stock") and c2.get("stock") and not s.get("product_text") and s.get("source") != "product") or \
+            (not c2.get("stock") and c2.get("page_url") and c2.get("page_url") == c.get("page_url")
+             and (c2.get("match") or {}).get("level") == "tacno" and not product_sources.proven_other(c2))
         if not same:
             continue
         tried += 1
@@ -1844,7 +1853,8 @@ def _first_good(c: dict, s: dict, picks: dict, by_id: dict, per_slot: dict, labe
             picks[s["slot"]] = i
             s["why"] = ""
             placed["note"] = (placed["note"] + " " if placed["note"] else "") + \
-                f"„{label}“: izabrana fotografija nije prošla proveru ({first_why}), pa je stavljena sledeća sa iste stranice."
+                f"„{label}“: izabrana fotografija nije prošla proveru ({first_why}), pa je stavljena sledeća sa iste stranice " \
+                "(njen opis navodi baš ovaj proizvod)."
             return c2, placed
     s["why"] = first_why
     return c, None
@@ -1889,7 +1899,7 @@ def _restyle_existing(article_id: str, asset: dict, sort: int, *, theme: str, ke
     page = asset.get("source_page_url") or ""
     rights = cover.source_rights(page, brand) if asset.get("third_party") else {}
     stock = asset.get("origin") == "stock_photo"
-    r = inline_art.prepare_inline(data, {"rights": rights, "stock": stock}, asset.get("alt_text") or "", theme=theme,
+    r = inline_art.prepare_inline(data, {"rights": rights, "stock": stock, "person": bool((asset.get("render_report") or {}).get("person"))}, asset.get("alt_text") or "", theme=theme,
                                   key=f"{asset.get('alt_text')}|{asset.get('content_hash')}", art=key)
     if not r["ok"]:
         return r
@@ -1930,6 +1940,8 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
                          "identity: 'tacan' samo kada si sigurna da je na slici baš taj proizvod, model i varijanta (ili baš "
                          "to mesto), 'model_tacan' isključivo za automobil kada je auto_model_dozvoljen=true, jasno se vidi taj model i generacija, a samo motor ili paket opreme nije moguće videti. "
                          "Ne koristi model_tacan za drugi model, generaciju ili dokazano drugu varijantu. 'slican' je drugi model ili varijanta; 'nesigurno' kada ne možeš da proceniš. "
+                         "Upiši person=true samo kada je na izabranoj fotografiji osoba (model, kampanjski ili modni kadar); "
+                         "predmet sam na pozadini (torba, cipele, nakit, sat, bočica) je person=false. "
                          "Stari idealni opis kadra nije uslov: bitno je da fotografija verno prikazuje stvarni predmet. Dozvolu vlasnica potvrđuje kasnije; ne odbacuj predlog samo zato što još nije upisana. "
                          "Za lokacije biraj stvarni enterijer ili eksterijer baš te lokacije, nikad filmski plakat ili generičku salu."
                          + (" Kandidat koji počinje sa „e“ je fotografija koja već stoji u tekstu: izaberi je kada i dalje odgovara, "
@@ -1970,6 +1982,7 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
         if choice in ids and (choice not in used or s["slot"] == "featured"):
             if model_only:
                 by_id[choice]["model_only"] = True
+            by_id[choice]["person"] = p.get("person") is True
             out[s["slot"]] = choice
             used.add(choice)
         elif ids and not s.get("why"):

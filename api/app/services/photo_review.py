@@ -74,13 +74,14 @@ def _section_gone(placement: str, heads: list[str]) -> bool:
 
 def catalogue(asset: dict, art: str = "") -> bool:
     """A photo of Nina's in the text with the catalogue look (owner 2026-12-28): someone else's photo, not stylized,
-    showing the product alone on a white or plain background. Reads the saved file only (free). A studio shot in a
-    fashion text, or of a person or a campaign, is not a catalogue photo (art = inline_art.category_key)."""
+    showing the product alone on a white or plain background. Reads the saved file only (free). A studio shot of a
+    person or a campaign (as Nina saw it when she placed it, or as its words say) is not a catalogue photo."""
     if asset["format"] != "web_inline" or asset["origin"] not in ("source_image", "stock_photo") or asset.get("composition") \
             or by_owner(asset) or not asset.get("storage_path"):
         return False
     from . import inline_art
-    if inline_art.studio_shot_ok(art, f"{asset.get('alt_text') or ''} {asset.get('caption') or ''}"):
+    if inline_art.studio_shot_ok(art, f"{asset.get('alt_text') or ''} {asset.get('caption') or ''}",
+                                 bool((asset.get("render_report") or {}).get("person"))):
         return False
     try:
         return inline_art.look(storage.read(asset["storage_path"]))["look"] == "katalog"

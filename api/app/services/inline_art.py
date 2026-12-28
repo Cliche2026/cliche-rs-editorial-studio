@@ -187,12 +187,13 @@ def quality(data: bytes, *, stylized: bool = False) -> tuple[bool, list[str]]:
 
 # A studio shot of a person (fashion look, campaign model) is an editorial photo even on a plain backdrop: never cut,
 # never put on a scene, never refused for it (reviewer's probe 2026-12-28).
-_PERSON = r"\b(?:model|modela|modelom|manekenk\w*|kampanj\w*|campaign|lookbook|editorial|portret\w*|portrait)\b"
+_PERSON = r"\b(?:manekenk\w*|kampanj\w*|campaign|lookbook|portret\w*|portrait|na modelu|model nosi|modni editorial)\b"
 
 
-def studio_shot_ok(key: str, text: str = "") -> bool:
-    """A plain-backdrop photo that stays as it is: always in fashion, and wherever its words name a person or a campaign."""
-    return key == "moda" or (key != "auto" and bool(re.search(_PERSON, images._fold(text or ""))))  # "model" of a car is no person
+def studio_shot_ok(key: str, text: str = "", person: bool = False) -> bool:
+    """A plain-backdrop photo that stays as it is: a person or campaign shot, as Nina saw it (person) or as its words
+    say. An object alone (a bag, shoes, a watch), also in fashion, is a packshot; "model" alone proves nothing."""
+    return person or (key != "auto" and bool(re.search(_PERSON, images._fold(text or ""))))
 
 
 def may_process(rights: dict | None) -> tuple[bool, str]:
@@ -229,7 +230,7 @@ def prepare_inline(data: bytes, candidate: dict, label: str, *, theme: str = "",
     {"ok": True, "data", "w", "h", "composition" (None or the stylizing record), "note"} or {"ok": False, "why"}."""
     seen = look(data)
     words = " ".join(str(candidate.get(k) or "") for k in ("alt", "page_title", "caption")) + " " + label
-    if seen["look"] == "katalog" and studio_shot_ok(art or (key if key in DIRECTION else ""), words):
+    if seen["look"] == "katalog" and studio_shot_ok(art or (key if key in DIRECTION else ""), words, bool(candidate.get("person"))):
         good, bad = quality(data, stylized=True)   # size and sharpness only: a studio portrait is not a packshot
         if not good:
             return {"ok": False, "why": "fotografija nije prošla Ninu proveru kvaliteta: " + "; ".join(bad)}

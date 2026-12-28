@@ -68,11 +68,13 @@ def discover_account(handle: str) -> dict:
     r = httpx.get(f"https://graph.facebook.com/{version}/{ig}", params={"fields": FIELDS.format(u=handle), "access_token": token},
                   timeout=20)
     if r.status_code >= 400:
+        code = ""
         try:
-            msg = (r.json().get("error") or {}).get("message") or r.text
+            err = r.json().get("error") or {}
+            msg, code = err.get("message") or r.text, err.get("code") or ""
         except ValueError:
             msg = r.text
-        raise RuntimeError(f"Instagram {r.status_code}: {str(msg)[:160]}")
+        raise RuntimeError(f"Instagram {r.status_code}{f' (code {code})' if code else ''}: {str(msg)[:160]}")
     return r.json().get("business_discovery") or {}
 
 
@@ -192,8 +194,10 @@ def _keep(media: list[dict], products: list[dict], brand: str, brand_id, account
 
 
 def _auth_error(msg: str) -> bool:
+    """The Studio's own token (Graph API error code 190), not a refusal of one account (e.g. "missing permissions"
+    for an account that does not exist or is not a business account)."""
     m = msg.lower()
-    return any(w in m for w in ("access token", "oauthexception", "session has expired", "(#190)", "code 190", "permissions"))
+    return "(code 190)" in m or "error validating access token" in m or "session has expired" in m
 
 
 # ------------------------------------------------------------------------------------------------ for one text

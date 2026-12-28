@@ -422,14 +422,43 @@ def _person(bg=(225, 225, 228)) -> bytes:
     return b.getvalue()
 
 
-def test_a_fashion_or_person_studio_shot_is_never_cut_or_refused():
+def test_a_person_or_campaign_studio_shot_is_never_cut_or_refused():
     d = _person()
     assert inline_art.look(d)["look"] == "katalog"   # a plain backdrop...
-    r = inline_art.prepare_inline(d, {}, "Kaput", theme="Moda kaputi", key="x", art="moda")
-    assert r["ok"] and r["data"] == d and r["composition"] is None, "modni kadar ostaje kakav jeste"
-    r = inline_art.prepare_inline(d, {}, "Model sa maskarom Volume Noir", theme="maskare", key="x", art="beauty")
-    assert r["ok"] and r["composition"] is None, "osoba u kampanji nije katalog"
-    assert inline_art.prepare_inline(packshot(), {}, "Volume Noir maskara", key="x", art="beauty")["composition"]
+    r = inline_art.prepare_inline(d, {"person": True}, "Kaput", theme="Moda kaputi", key="x", art="moda")
+    assert r["ok"] and r["data"] == d and r["composition"] is None, "Nina je videla osobu: kadar ostaje kakav jeste"
+    r = inline_art.prepare_inline(d, {"page_title": "Nova kampanja Lumina"}, "Volume Noir", theme="maskare", key="x", art="beauty")
+    assert r["ok"] and r["composition"] is None, "kampanjski kadar nije katalog"
+
+
+def test_an_object_alone_is_a_packshot_also_in_fashion_and_model_proves_no_person(monkeypatch):
+    assert inline_art.prepare_inline(packshot(), {}, "City torba", key="x", art="moda")["composition"]
+    assert inline_art.prepare_inline(packshot(), {"page_title": "Lumina sat, model 2026"}, "Lumina sat",
+                                     art="lifestyle")["composition"], "reč model nije dokaz osobe"
+    prods = [{"brand": "Lumina", "name": "City torba", "url": "https://lumina.example.com/city"}]
+    aid = _article(prods, "Uvod.\n\n### City torba\n\nLepa.\n\n### Kraj\n\nKraj.", "5 torbi za zimu")
+    db.exec("update articles set category_id = (select id from categories where slug = 'moda') where id = %s", [aid])
+    _found(monkeypatch, {"City torba": [_cand("a", "City torba", packshot())]})
+    h.design(aid, move_state=False)
+    placed = _inline(aid)
+    assert placed and all((x["composition"] or {}).get("kind") == "u_tekstu" for x in placed), "torba na beloj se stilizuje"
+
+
+def test_nina_marks_a_person_in_the_pick_and_the_shot_stays_as_it_is(monkeypatch):
+    aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
+    _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "Volume Noir", _person())]})
+    orig = mock.GENERATORS["designer"]
+
+    def gen(ctx):
+        out = orig(ctx)
+        for p in out.get("picks", []) if ctx.get("pick") else []:
+            p["person"] = True
+        return out
+    monkeypatch.setitem(mock.GENERATORS, "designer", gen)
+    h.design(aid, move_state=False)
+    x = _inline(aid)[0]
+    assert x["composition"] is None and (x["render_report"] or {}).get("person")
+    assert not photo_review.catalogue(x, "beauty"), "revizija ne označava kadar osobe kao katalog"
 
 
 def test_inline_revision_handles_every_catalogue_photo(monkeypatch):
@@ -462,10 +491,31 @@ def test_inline_revision_handles_a_catalogue_photo_outside_the_plan(monkeypatch)
 
 def test_when_the_chosen_photo_fails_the_next_one_from_the_same_page_is_used(monkeypatch):
     aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
-    _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "mala", scene_jpeg(820, 540)), _cand("b", "velika", scene_jpeg(1600, 1067))]})
+    good = _cand("b", "velika", scene_jpeg(1600, 1067))
+    good["match"] = {"level": "tacno", "reason": "opis navodi Volume Noir"}
+    _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "mala", scene_jpeg(820, 540)), good]})
     h.design(aid, move_state=False)
     assert [x["source_url"] for x in _inline(aid)] == ["https://lumina.example.com/b.jpg"]
     assert "sledeća sa iste stranice" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+
+
+@pytest.mark.parametrize("level", ["nepoznato", "delimicno", None])
+def test_a_photo_not_proven_to_be_the_product_never_stands_in(monkeypatch, level):
+    aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
+    other = _cand("b", "Drugi proizvod: Glow ruž", scene_jpeg(1600, 1067))
+    if level:
+        other["match"] = {"level": level, "reason": "x"}
+    _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "mala", scene_jpeg(820, 540)), other]})
+    h.design(aid, move_state=False)
+    assert not _inline(aid), "mesto ostaje prazno"
+    assert "premala" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+
+
+def test_only_the_token_error_stops_the_instagram_search():
+    assert brand_media._auth_error("Instagram 400 (code 190): Error validating access token: Session has expired")
+    assert not brand_media._auth_error("Instagram 400 (code 100): Unsupported get request. Object with ID 'x' does not exist, "
+                                       "cannot be loaded due to missing permissions, or does not support this operation")
+    assert not brand_media._auth_error("Instagram 400 (code 4): (#4) Application request limit reached")
 
 
 def test_a_stylized_photo_is_offered_to_a_new_text_from_its_original(monkeypatch):
