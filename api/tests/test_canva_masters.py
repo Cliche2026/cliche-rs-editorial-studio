@@ -882,6 +882,25 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     assert not db.val("select active from visual_assets where id = %s", [old_tt])
     assert not db.val("select active from visual_assets where id = %s", [old_fb])
 
+    # One TikTok visual is an explicit alternative. No other post or caption is changed.
+    single = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr, json={"tiktok_mode": "single"})
+    assert single.status_code == 200, single.text
+    assert len(single.json()["asset_ids"]) == 1
+    assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok]) == before_tt
+    assert c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr, json={"tiktok_mode": "bad"}).status_code == 400
+
+    # Permission to edit on Facebook without Canva still permits the same master drawn inside Studio.
+    owner_id = db.val("select id from app_users where role = 'owner' limit 1")
+    for x in social_photos.of_article(aid):
+        social_photos.allow(social_photos.of_article(aid), x["sha"], ["facebook"], {"id": owner_id},
+                            evidence="Dozvoljena lokalna obrada", edit_allowed=True, canva_allowed=False)
+    before_canva = len(canva)
+    fb = c.post(f"/api/social/{facebook}/refresh-visuals", headers=hdr)
+    assert fb.status_code == 200, fb.text
+    assert fb.json()["origin"] == "template_render" and len(canva) == before_canva
+    fb_report = db.val("select render_report from visual_assets where id = %s", [fb.json()["asset_ids"][0]])
+    assert fb_report["input"]["local"] and fb_report["input"]["rights"]
+
 
 def test_refresh_keeps_legacy_assets_when_canva_cannot_render(canva, monkeypatch):
     hdr, aid = _owner(), _article("published")
