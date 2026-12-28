@@ -79,3 +79,6 @@ Svi vizuali za mreže prave se iz vlasničinih CLICHÉ master šablona u Canvi (
 - Biraj autentičnu atmosferu, prirodno svetlo, karakter, kompoziciju i suptilnu obradu; izbegavaj generički stock i reklamnu estetiku. Glavni motiv mora preživeti različite kropove.
 - Za tekst o više restorana dovoljno je izabrati jednu upečatljivu stvarnu fotografiju jednog restorana iz teksta: enterijer, arhitektonski detalj ili postavljen sto. Prednost imaju zvanični izvori sa odgovarajućim pravima korišćenja. Ne predstavljaj AI atmosferu kao stvarnu fotografiju konkretnog restorana.
 - Pri zahtevu za zamenu samo naslovne sačuvaj sve već odobrene fotografije u tekstu.
+
+## Obavezno: naslovna fotografija (28.12.2026)
+Jedna sofisticirana fashion/lifestyle editorial fotografija bez teksta, logotipa, kolaža, kataloga ili P3 mozaika. Kad nema jedne dobre autentične scene, ne spajaj fotografije proizvoda; za šminku i parfeme koristi licenciranu stock ili dozvoljenu AI atmosferu bez imenovanog proizvoda (prirodna koža, umerene trepavice, generička nebrendirana bočica). Konkretni automobili i mesta zahtevaju stvarnu fotografiju. Ako nema bezbedne opcije, traži ručni izbor, bez mozaika. Fotografije imenovanih proizvoda ostaju u tekstu.
