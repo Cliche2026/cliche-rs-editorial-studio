@@ -1358,13 +1358,15 @@ def _tiktok_card_plan(items: list, content: dict, version: dict) -> list:
     return plan
 
 
-def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
+def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "carousel") -> dict:
     sp = db.one("select * from social_posts where id = %s", [post_id])
     if not sp:
         raise LookupError("Objava nije pronađena.")
     key = SOCIAL_REFRESH_MASTERS.get(sp["channel"])
     if not key or sp["state"] not in ("draft", "awaiting_approval"):
         raise PermissionError("Osvežavanje je dostupno samo za nacrte društvenih mreža koji čekaju odobrenje.")
+    if tiktok_mode not in ("single", "carousel") or (key != "tiktok_cover" and tiktok_mode != "carousel"):
+        raise ValueError("Izaberi jedan vizual ili karusel samo za TikTok.")
     if not sp["article_id"]:   # a post of an older cliche.rs text
         raise ValueError("Za stariji tekst sa sajta koristi „Fotografije za mreže“ → „Napravi slike objava ponovo“.")
     aid = str(sp["article_id"])
@@ -1374,22 +1376,19 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
     # Use stored article photos, never old flattened social images or a fresh web search. Which of them may be used is
-    # decided per photo and network (services/social_photos): being on the site is not a permission for the networks, and
-    # this button always sends the photos to Canva, so the permission must cover that too.
+    # decided per photo and network (services/social_photos). When editing on a network is permitted but transfer
+    # to Canva is not, use the identical Cliché layout locally without sending the photo outside the Studio.
     need = 2 if key == "ig_carousel" else 1
-    limit = 4 if key == "tiktok_cover" else need
+    limit = 4 if key == "tiktok_cover" and tiktok_mode == "carousel" else need
     platform = social_photos.platform_of(sp["channel"])
     items = social_photos.of_article(aid)
     allowed, _ = social_photos.split(items, platform)
-    picked = [x for x in allowed if x["canva_ok"]][:limit]
+    picked = allowed[:limit]
     if len(picked) < need:
-        why = social_photos.missing_note(items, [platform]) or (
-            "za neke fotografije dozvola ne pokriva Canvu; za njih koristi „Napravi slike objava ponovo“" if len(allowed) >= need else
-            "uz tekst nema dovoljno različitih fotografija")
+        why = social_photos.missing_note(items, [platform]) or "uz tekst nema dovoljno različitih fotografija"
         raise ValueError(f"Vizuali nisu menjani: {why}. Dozvolu upisuješ u kartici „Fotografije za mreže“.")
-    spec = a["design_spec"] or {}
     title = v["headline"]
-    category = cat["name_sr"] if cat else (spec.get("kicker") or "Cliché")
+    category = cat["name_sr"] if cat else "Cliché"
     content = {"title": title, "category": category}
     if key == "ig_carousel":
         slides = sp["slides"] or []
@@ -1405,20 +1404,28 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
     try:
         # TikTok: full-bleed photos plus an intentional excerpt card and final CTA.
         # Facebook uses the approved Feed master for its draft preview; its link publishing mode is unchanged.
-        groups = [(cc, [item] if item else []) for cc, item in _tiktok_card_plan(picked, content, v)] if key == "tiktok_cover" else [(content, picked)]
+        if key == "tiktok_cover":
+            groups = ([(dict(content, tt_role="cover"), picked)] if tiktok_mode == "single"
+                      else [(cc, [item] if item else []) for cc, item in _tiktok_card_plan(picked, content, v)])
+        else:
+            groups = [(content, picked)]
         rendered = []
-        rights = [x["sha"] for x in picked if x["permission"]]
+        rights = {x["sha"] for x in picked if x["permission"]}
+        canva_rights = set()
         for card_content, group in groups:
             photos = {f: x["data"] for f, x in zip(("IMAGE", "IMAGE2"), group)}
             intentional_text = key == "tiktok_cover" and not group and card_content.get("tt_role") in ("excerpt", "cta")
-            tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=not intentional_text)
-            if origin != ("template_render" if intentional_text else "canva") or len(pages) != canva_masters.master_for(key)["pages"]:
-                raise ValueError("Canva nije vratila kompletan novi dizajn; postojeći vizuali nisu menjani.")
+            local = intentional_text or any(not x["canva_ok"] for x in group)
+            tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=not local)
+            if origin != ("template_render" if local else "canva") or len(pages) != canva_masters.master_for(key)["pages"]:
+                raise ValueError("Nije napravljen kompletan novi dizajn; postojeći vizuali nisu menjani.")
+            if not local:
+                canva_rights.update(x["sha"] for x in group if x["permission"])
             paths = {f: x["path"] for f, x in zip(photos, group)}
             for i, data in enumerate(pages):
                 # Carousel middle card is text only. Every TikTok card has its own source and render report.
                 source = social_photos.source_of(group[0] if group and i == 0 else group[1] if key == "ig_carousel" and i == 2 else None) or {}
-                inp = {"template": key, "content": card_content, "photos": paths, "local": intentional_text, "page": i,
+                inp = {"template": key, "content": card_content, "photos": paths, "local": local, "page": i,
                        "rights": [x["sha"] for x in group if x["permission"]]}
                 rendered.append((data, source, inp, rep, i, origin))
         for i, (data, _, _, _, _, _) in enumerate(rendered):
@@ -1433,7 +1440,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str) -> dict:
             still = {x["sha"] for x in social_photos.of_article(aid)}
             if any(x["sha"] not in still for x in picked):
                 raise PermissionError("Fotografija se promenila; vizuali nisu zamenjeni.")
-            if any(not (grant := social_photos.permission(sha, platform, conn=c)) or not grant["edit_allowed"] or not grant["canva_allowed"] for sha in rights):
+            if any(not (grant := social_photos.permission(sha, platform, conn=c)) or not grant["edit_allowed"] or (sha in canva_rights and not grant["canva_allowed"]) for sha in rights):
                 raise PermissionError("Dozvola za fotografiju je u međuvremenu povučena; vizuali nisu zamenjeni.")
             ids = []
             for (path, digest), (_, source, inp, rep, i, origin) in zip(saved, rendered):
@@ -2388,7 +2395,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     main_cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
     cat_names = " ".join(x["name_sr"] for x in (cat, main_cat) if x).lower()
     fashion = any(w in cat_names for w in ("moda", "lepota", "stil"))
-    art = {"headline": v["headline"], "subtitle": v["subtitle"], "category": cat["name_sr"] if cat else "Cliché",
+    art = {"headline": v["headline"], "subtitle": v["subtitle"], "category": main_cat["name_sr"] if main_cat else "Cliché",
            "visual_brief": v["visual_brief"], "body_md": v["body_md"][:6000], "kind": a["kind"],
            "headings": [m.group(2).strip() for m in re.finditer(r"^(#{2,4})\s+(.*)$", v["body_md"] or "", re.M)]}
     level = budget.status()["level"]
@@ -2876,8 +2883,8 @@ def _social_look(a: dict, v: dict, category_name: str | None) -> dict:
     return {"article_id": aid, "kind": a["kind"], "is_test": a["is_test"], "version": v, "headline": headline,
             "subtitle": v.get("subtitle") or "", "intro": v.get("intro") or "",
             "weekly": _weekly_horoscope(a, v), "palette": spec.get("palette"),
-            "kicker": spec.get("kicker") or (category_name.upper() if category_name else "CLICHÉ"),
-            "category": category_name or spec.get("kicker") or "Cliché",
+            "kicker": category_name.upper() if category_name else "CLICHÉ",
+            "category": category_name or "Cliché",
             # owner 2026-12-25 (PR 48): the visuals carry the article's full headline, never a shortened title
             "title": headline if a["kind"] != "horoscope" else spec.get("overlay_title") or headline,
             "carousel_slides": spec.get("carousel_slides") or [],
@@ -3036,11 +3043,10 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
                                                                 social_post_id=sp_id, run_id=run_id, flags=fl)))
     elif len(ig) < 2 and slides and "instagram_carousel" not in skip:
         notes.append("Karusel nije napravljen: za tri kartice trebaju dve fotografije koje smeju na Instagram.")
-    frames = o["instagram_story"]["frames"][:4]
+    # One Story visual, always carrying the final article headline and the actual category.
+    frames = [{"title": title, "text": ""}]
     post("instagram_story", "", [], frames,
-         [("ig_story", {"category": category, "title": title,
-                        "body": f.get("text", ""), "palette": pal}, nth("instagram", i) or nth("instagram", 0))
-          for i, f in enumerate(frames)])
+         [("ig_story", {"category": category, "title": title, "palette": pal}, nth("instagram", 0))])
     # Facebook uses the feed template (PR 48); without a photo it is the plain CLICHÉ card and asks for her confirmation
     post("facebook", o["facebook"]["text"], [], [], [("ig_post", {"category": category, "title": title, "palette": pal}, nth("facebook", 0))])
     # an older agent version without a TikTok part: the carousel slides (or story frames) become the TikTok slides
