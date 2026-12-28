@@ -25,7 +25,7 @@ export default function Approvals() {
       {isLoading ? <Loading /> : !data?.length ? <Empty /> :
         <div className="grid gap-3">{data.map((a: any) => (
           <Link key={a.id} to={`/approvals/${a.id}`} className="card p-4 flex flex-wrap items-center gap-3 hover:border-[var(--color-ink)]">
-            <div className="flex-1 min-w-[220px]"><div className="kicker !text-[10px]">{a.section || a.category} · {a.kind === "horoscope" ? "Horoskop" : "Članak"} · v{a.version_no}</div>
+            <div className="flex-1 min-w-[220px]"><div className="kicker !text-[10px]">{a.category || "Cliché"} · {a.kind === "horoscope" ? "Horoskop" : "Članak"} · v{a.version_no}</div>
               <div className="serif text-xl leading-tight">{a.title}</div></div>
             <div className="flex gap-2 items-center"><TestBadge on={a.is_test} />{a.qc && <span className="badge">QC: {a.qc}</span>}<StateBadge s={a.state} /></div>
             <div className="text-xs text-[var(--color-muted)] w-28 text-right">{dt(a.updated_at)}</div>
@@ -72,7 +72,7 @@ export function ApprovalDetail() {
                         confirm_video_ids: okVideos ? videoReview.map((x: any) => x.id) : [] };
   const extra = v?.extra || {};
   return (
-    <Page kicker={`${art.section || art.category || ""} · v${v?.version_no}`} title={(v?.headline || art.title)}
+    <Page kicker={`${art.category || "Cliché"} · v${v?.version_no}`} title={(v?.headline || art.title)}
       actions={<><Link to="/approvals" className="btn btn-ghost btn-sm">← {t("approvals")}</Link><StateBadge s={art.state} /><TestBadge on={art.is_test} /></>}>
       <ErrorBox error={a.error} />
       {working && <div className="card p-3 mb-4 text-sm border-[var(--color-warn)]">
@@ -85,7 +85,7 @@ export function ApprovalDetail() {
           {tab === "preview" && <article className="card p-5 md:p-8">
             {art.meta?.visual_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Slike:</b> {art.meta.visual_note}</div>}
             {primary && <div className="mb-6"><img src={primary.url} className="w-full rounded-xl border border-[var(--color-line)]" alt={primary.alt_text} /><ThirdPartyNote a={primary} /></div>}
-            <div className="kicker mb-2">{art.section || art.category}</div>
+            <div className="kicker mb-2">{art.category || "Cliché"}</div>
             <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
             {v.subtitle && <div className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.subtitle) }} />}
             {v.intro && <div className="mt-5 text-lg font-medium leading-relaxed prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.intro) }} />}
@@ -398,14 +398,17 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
             onClick={() => act(`/api/visual-assets/${assets[i].id}/regenerate`)}>Napravi ovu sliku ponovo</button>}
         {can(u, "edit_content") && ["draft", "awaiting_approval"].includes(s.state) &&
           ["instagram_feed", "instagram_carousel", "instagram_story", "facebook", "tiktok"].includes(s.channel) && s.article_id && !edit &&
-          <button className="btn btn-ghost btn-sm mt-2" disabled={a.busy}
-            title="Koristi fotografije iz teksta koje smeju na ovu mrežu i u Canvu, bez izmene teksta, copyja ili objavljivanja"
-            onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, {}); setI(0); onChange(); })}>
-            Osveži po novom Canva šablonu
-          </button>}
+          <div className="flex flex-wrap gap-2 mt-2">
+            {(s.channel === "tiktok" ? ["single", "carousel"] : ["carousel"]).map(mode =>
+              <button key={mode} className="btn btn-ghost btn-sm" disabled={a.busy}
+                title="Koristi dozvoljene fotografije iz teksta i Cliché šablon. Bez Canve ako dozvola ne pokriva Canvu. Ne menja copy niti objavljuje."
+                onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, { tiktok_mode: mode }); setI(0); onChange(); })}>
+                {s.channel === "tiktok" ? (mode === "single" ? "TikTok: jedan vizual" : "TikTok: karusel") : "Osveži po Cliché šablonu"}
+              </button>)}
+          </div>}
         {s.channel === "instagram_story" && !edit && <StoryHandoff s={s} assets={assets} i={i} onChange={onChange} />}
         {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}
-        {s.channel === "tiktok" && <div className="text-xs text-[var(--color-muted)] mt-2">TikTok foto objava: slike se listaju, zvuk se bira u TikToku. Link do teksta ide u profil (TikTok ne pravi link u opisu).</div>}
+        {s.channel === "tiktok" && <div className="text-xs text-[var(--color-muted)] mt-2">TikTok foto objava: jedan vizual ili karusel. Zvuk se bira u TikToku. Poziv na čitanje: Ceo tekst na cliche.rs.</div>}
       </div>
     </div>
   );

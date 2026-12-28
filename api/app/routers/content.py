@@ -417,11 +417,15 @@ def regenerate_visual(asset_id: str, body: RegenerateBody | None = None, user: d
         raise HTTPException(400, str(e))
 
 
+class RefreshVisualsBody(BaseModel):
+    tiktok_mode: str = "carousel"
+
+
 @router.post("/social/{post_id}/refresh-visuals")
-def refresh_social_visuals(post_id: str, user: dict = Depends(require("edit_content"))):
-    """Replace only the selected pending Instagram post's visuals with current Canva masters."""
+def refresh_social_visuals(post_id: str, body: RefreshVisualsBody | None = None, user: dict = Depends(require("edit_content"))):
+    """Replace only pending social visuals; do not edit captions or publish."""
     try:
-        return {"ok": True, **h.refresh_social_visuals(post_id, user_id=user["id"])}
+        return {"ok": True, **h.refresh_social_visuals(post_id, user_id=user["id"], tiktok_mode=body.tiktok_mode if body else "carousel")}
     except LookupError as e:
         raise HTTPException(404, str(e))
     except PermissionError as e:
