@@ -1751,7 +1751,8 @@ def _collect(slots: list[dict], o: dict, v: dict, research: bool, problems: list
         if s.get("product_text") and s["slot"] == "featured":
             # PR 33: only photos that fill the featured size (seed web_featured) by cropping, never enlarged
             fits = [i for i in by_id if i.startswith("p") and (by_id[i].get("formats") or {}).get("featured", {}).get("ok", True)
-                    and not product_sources.proven_other(by_id[i]) and not by_id[i].get("refused_rights")]
+                    and not product_sources.proven_other(by_id[i]) and not by_id[i].get("refused_rights")
+                    and by_id[i].get("data") and _single_editorial([(by_id[i]["data"], {})])]
             per_slot["featured"] = list(dict.fromkeys(per_slot["featured"] + fits))
     for s in slots:
         if s["source"] == "product" and per_slot[s["slot"]] and not any(by_id[i].get("preview") for i in per_slot[s["slot"]]):
@@ -1805,7 +1806,7 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
                          "čemu je to mesto (naslov sekcije, opis), u Cliché stilu. Ako nijedna ne odgovara, vrati 'none'. "
                           "Odgovori za svako mesto, uz razlog i kada biraš none. Ne biraj istu sliku dvaput unutar teksta. "
                          "Ne biraj plakate, oglase, kolaže, mutne ili male slike ni slike sa dodatim tekstom ili logom preko slike. "
-                         "Čista zvanična fotografija stvarnog proizvoda na neutralnoj pozadini dobra je u tekstu i prihvatljiva za naslovnu ako nema bolje. Prednost imaju kampanjske i "
+                         "Čista zvanična fotografija stvarnog proizvoda na neutralnoj pozadini dobra je u tekstu, ali ne za naslovnu. Prednost imaju kampanjske i "
                          "editorijalne fotografije sa atmosferom i dobrim svetlom. Naslovna se seče na skoro kvadratni "
                          "isečak sa sredine: glavni motiv mora biti u sredini. Ako nijedna nije dovoljno dobra, 'none' je "
                          "bolji izbor od slabe slike: " + ("tada mesto ostaje prazno i vlasnica dodaje fotografiju (tekst je o "
@@ -2518,7 +2519,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         if photo is None and product_text and not atmosphere:
             fwhy = next((x.get("why") for x in slots if x["slot"] == "featured" and x.get("why")), "")
             notes.append("Naslovna: nije nađena potvrđena fotografija proizvoda ili brenda" + (f" ({fwhy})" if fwhy else "")
-                         + "; potreban je jedan stvaran editorial kadar, bez mozaika. Dodaj fotografiju pre odobravanja.")
+                         + "; AI i besplatne fotografije se za tekstove o proizvodima ne koriste kao zamena za konkretan proizvod. Potreban je jedan stvaran editorial kadar, bez mozaika. Dodaj fotografiju pre odobravanja.")
         elif photo is None and ai_allowed:   # no photo found or none planned: the Designer makes it (owner 14.12.)
             prompt = atmosphere[1] if atmosphere else base_prompt or f"Editorial magazine photograph for the article: {v['headline']}"
             photo, photo_origin = _ai_image(prompt, res.run_id, COVER_SIZE, _ai_quality("featured", level),
