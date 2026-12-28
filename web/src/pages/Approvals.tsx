@@ -7,6 +7,7 @@ import { CHANNEL_LABELS, useT } from "../i18n";
 import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { PhotoCandidates } from "../components/PhotoCandidates";
+import { InstagramMedia } from "../components/InstagramMedia";
 import { PhotoTestButton } from "../components/PhotoTest";
 import { Citations, ProductLinks } from "../components/ProductLinks";
 import { RevisionButton, RevisionNotes } from "../components/Revision";
@@ -99,6 +100,7 @@ export function ApprovalDetail() {
               <div className="mt-3"><InlinePhoto id={id!} body={v.body_md} onDone={refresh} /></div>}
             {can(u, "edit_content") && !["published", "publishing"].includes(art.state) &&
               <PhotoCandidates id={id!} list={data.photo_candidates} onDone={refresh} />}
+            {art.kind === "article" && <InstagramMedia list={data.instagram_media} canDecide={canApprove} onDone={refresh} />}
             {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}

@@ -289,7 +289,7 @@ def test_estimate_is_free_and_lists_the_scopes(api, monkeypatch):
     aid = _package()
     calls = _spy(monkeypatch)
     r = api.get(f"/api/articles/{aid}/revision-estimate").json()
-    assert [x["scope"] for x in r["scopes"]] == ["full", "text", "photos", "social"] and not calls
+    assert [x["scope"] for x in r["scopes"]] == ["full", "text", "photos", "inline", "social"] and not calls
     assert {p["label"] for p in r["scopes"][0]["parts"]} == {"Tekst", "Kontrola", "Fotografije", "Društvene mreže"}
     # with a live provider the upper figure covers the reservation of every run, incl. the one spare round
     from app.agents import providers

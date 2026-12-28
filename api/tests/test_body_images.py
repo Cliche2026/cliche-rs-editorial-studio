@@ -5,6 +5,7 @@ import io
 import psycopg
 from psycopg.types.json import Jsonb
 import pytest
+from photo_fixtures import scene_jpeg
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -33,9 +34,7 @@ c = TestClient(app)
 
 
 def _jpeg(w=1400, h=900, color=(200, 180, 150)) -> bytes:
-    b = io.BytesIO()
-    Image.new("RGB", (w, h), color).save(b, "JPEG")
-    return b.getvalue()
+    return scene_jpeg(w, h, color)   # a photograph, not a flat packshot background (Nina V10)
 
 
 def _article(category="moda", sources=None) -> str:

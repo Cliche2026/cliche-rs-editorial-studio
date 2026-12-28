@@ -151,7 +151,9 @@ def photos_needing_rights(article_id: str, conn=None) -> list[dict]:
     out = []
     for r in rows:
         comp = r["composition"] or {}
-        what = (f"naslovna kompozicija ({len(comp.get('parts') or [])} fotografije)" if comp else
+        what = (f"stilizovana fotografija u tekstu ({r['alt_text'] or '?'}; obrada: {comp.get('processing_note') or 'zamenjena pozadina'})"
+                if comp and comp.get("kind") == "u_tekstu" else
+                f"naslovna kompozicija ({len(comp.get('parts') or [])} fotografije)" if comp else
                 "naslovna fotografija" if r["format"] == "web_featured" else f"fotografija u tekstu ({r['alt_text'] or '?'})")
         out.append({"id": str(r["id"]), "label": f"{what}, {r['credit']}", "source_page_url": r["source_page_url"] or "",
                     "composition": bool(comp)})

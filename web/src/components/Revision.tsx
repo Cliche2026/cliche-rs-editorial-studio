@@ -9,6 +9,7 @@ const WHAT: Record<string, string> = {
   full: "Milica popravlja tekst, Dušan ga proverava, Nina pregleda fotografije, Teodora pravi nove objave. Dobre fotografije ostaju.",
   text: "Milica popravlja tekst i linkove, Dušan ga proverava. Fotografije i objave za mreže ostaju iste.",
   photos: "Nina ponovo traži i bira fotografije u članku. Tekst i objave za mreže ostaju isti.",
+  inline: "Nina menja samo neodgovarajuće fotografije u tekstu (kataloške, mutne, pogrešne). Naslovna, tekst, proizvodi, linkovi i objave za mreže ostaju isti.",
   social: "Teodora i Nina prave nove objave za mreže. Tekst i fotografije u članku ostaju isti.",
 };
 

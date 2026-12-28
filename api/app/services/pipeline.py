@@ -195,14 +195,16 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
                 gone = photo_review.no_longer_shown(aid)
                 out.append(_back_to_owner(aid, "visuals", "Revizija je menjala samo tekst: fotografije i objave za mreže su ostale iste."
                                           + (f" Pažnja: {gone} Pokreni „Samo fotografije“ ili ih ukloni." if gone else "")))
-            elif scope != "photos" and _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
+            elif scope not in ("photos", "inline") and _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
                 db.exec("update articles set state = 'social_prep' where id = %s and state = 'visuals'", [aid])
                 out.append({"step": f"design:{aid}", "ok": True, "result": "vizual već napravljen"})
             else:
                 out.append(_counted(aid, "visuals", _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)))
-        elif a["state"] == "social_prep" and scope == "photos" and _has_posts(aid):   # „Samo fotografije“
-            out.append(_back_to_owner(aid, "social_prep", "Revizija je menjala samo fotografije u članku: objave za mreže su ostale iste. "
-                                      "Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“."))
+        elif a["state"] == "social_prep" and (scope == "inline" or (scope == "photos" and _has_posts(aid))):   # „Samo fotografije (u tekstu)“
+            out.append(_back_to_owner(aid, "social_prep", ("Revizija je menjala samo fotografije u tekstu: naslovna, tekst i objave "
+                                                           "za mreže su ostali isti." if scope == "inline" else
+                                                           "Revizija je menjala samo fotografije u članku: objave za mreže su ostale iste. ")
+                                      + " Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“."))
         elif a["state"] == "social_prep":
             out.append(_counted(aid, "social_prep", _safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id)))
     # owner's rule: once the first draft exists, the designer works in parallel with QC and revisions

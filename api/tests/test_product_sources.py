@@ -32,13 +32,12 @@ def _photo(path: str, w: int = 1600, h: int = 900) -> bytes:
         import hashlib
         seed = hashlib.sha256(path.encode()).digest()
         img = Image.new("RGB", (w, h), (seed[0], seed[1], seed[2]))
-        px = img.load()
+        from PIL import ImageDraw
+        d = ImageDraw.Draw(img)   # Nina V10: a photograph-like scene of blocks, not a flat packshot background
         for by in range(4):
             for bx in range(8):
                 v = seed[(by * 8 + bx) % 32]
-                for y in range(by * h // 4, (by + 1) * h // 4, 4):
-                    for x in range(bx * w // 8, (bx + 1) * w // 8, 4):
-                        px[x, y] = (v, 255 - v, (v * 7) % 256)
+                d.rectangle((bx * w // 8, by * h // 4, (bx + 1) * w // 8 - 1, (by + 1) * h // 4 - 1), fill=(v, 255 - v, (v * 7) % 256))
         b = io.BytesIO()
         img.save(b, "JPEG")
         _PHOTOS[path] = b.getvalue()
