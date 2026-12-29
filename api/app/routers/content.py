@@ -795,6 +795,33 @@ def media_rights(mid: str, body: MediaRights, user: dict = Depends(require("appr
     return {"ok": True, "item": _media_row(_candidate(brand_media.set_rights, mid, body.status, body.note, user))}
 
 
+@router.get("/media-library/status")
+def media_library_status(user: dict = Depends(require("approve"))):
+    """Owner 2026-12-29: does the Instagram library really work on this server? One free Graph API call with the
+    Studio's own connection; the answer names exactly what is missing (mode, account, token, permission)."""
+    return brand_media.connection_status()
+
+
+class PhotoFromUrl(BaseModel):
+    image_url: str                     # the direct address of the photo
+    page_url: str = ""                 # the page it is on (best: the product's page) — the source that is recorded
+    product: str = ""                  # which product of the text it shows (brand and name)
+    placement: str = ""                # the section; empty = the product's section
+    replace_id: str = ""               # the photo of the text it replaces
+    confirm_identity: bool = False     # she confirms it is exactly that product (when the words don't say it)
+
+
+@router.post("/articles/{aid}/inline-photos/from-url")
+def inline_photo_from_url(aid: str, body: PhotoFromUrl, user: dict = Depends(require("edit_content"))):
+    """Owner 2026-12-29: she sends a photo's direct address; Nina downloads it, records the source, checks the product and
+    the look (a packshot is stylized when allowed, never placed as it is) and puts it in the product's section. Free."""
+    try:
+        return h.place_from_url(aid, body.image_url, page_url=body.page_url, product=body.product, placement=body.placement,
+                                replace_id=body.replace_id, confirm_identity=body.confirm_identity, user_id=str(user["id"]))
+    except h.PhotoLinkError as e:
+        raise HTTPException(e.status, str(e)) from e
+
+
 CANVA_DESIGN_RE = r"(?:/design/|^)(D[A-Za-z0-9_-]{10})(?:[/?#]|$)"
 CANVA_IMAGE_RE = r"^(M[A-Za-z0-9_-]{10})$"
 

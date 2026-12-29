@@ -57,9 +57,12 @@ class ImageRejected(Exception):
 
 def _get(url: str, accept: str, limit: int, timeout: float | None = None, *, check_redirect=None,
          stats: dict | None = None) -> tuple[bytes, str, str]:
-    """Public-internet GET like a browser (services/webget), with a size limit. Returns (body, content-type, final url)."""
+    """Public-internet GET like a browser (services/webget), with a size limit. Returns (body, content-type, final url).
+    An HTML page larger than the limit is read up to the limit (owner 2026-12-29: large shop and fashion pages keep
+    their photos and structured data at the top; they were "unreadable" before)."""
     try:
-        page = webget.get(url, accept, limit, timeout=timeout, check_redirect=check_redirect, stats=stats)
+        page = webget.get(url, accept, limit, timeout=timeout, check_redirect=check_redirect, stats=stats,
+                          **({"partial": True} if accept.startswith("text/html") else {}))
     except webget.TooLarge as e:
         raise ImageRejected("datoteka je prevelika") from e
     except webget.Refused as e:

@@ -32,7 +32,9 @@ from . import brand_library, product_match, product_sources, storage
 REFRESH_DAYS = 14
 RETRY_HOURS = 24                   # a failed search (expired token, Instagram refusal) pauses only this long
 MEDIA_LIMIT = 30                   # newest posts read per account (one call)
-MAX_ACCOUNTS = 3                   # accounts looked at for one text
+MAX_ACCOUNTS = 3                   # brands looked at for one text
+HANDLE_SUFFIXES = ("beauty", "parfums", "fragrances")
+MAX_HANDLES = 3                    # handles tried for one brand (each is one free call, never repeated for 14 days)
 MAX_VIDEO_BYTES = 300 * 1024 * 1024
 KIND = {"REELS": "reel", "VIDEO": "video", "IMAGE": "objava", "CAROUSEL_ALBUM": "karusel"}
 HANDLE = re.compile(r"^[A-Za-z0-9_.]{1,30}$")
@@ -60,6 +62,72 @@ def _meta() -> tuple[str, str, str]:
     if not cfg.get("ig_user_id") or not token:
         raise NotConnected("Meta veza nema Instagram nalog ili token")
     return cfg.get("graph_version") or "v24.0", str(cfg["ig_user_id"]), token
+
+
+def connection_status(call=None) -> dict:
+    """Owner 2026-12-29: is the library really connected? {"ok", "mode", "steps": [what is missing], "detail"}. One free
+    Graph API call: Business Discovery of the Studio's own Instagram account (the same call the library makes)."""
+    from ..adapters.base import integration, secret
+    steps, detail, mode = [], "", ""
+    try:
+        i = integration("meta")
+        mode = i.get("mode") or ""
+        cfg = i.get("config") or {}
+    except RuntimeError:
+        return {"ok": False, "mode": "", "steps": ["U Integracijama podesi Meta (Instagram + Facebook) vezu."], "detail": ""}
+    if mode != "live":
+        steps.append("Meta veza je u probnom režimu: u Integracijama je prebaci na „Uživo“ (u probnom se Instagram ne pretražuje).")
+    if not cfg.get("ig_user_id"):
+        steps.append("U Meta vezi nedostaje ID Instagram profesionalnog naloga Cliché (ig_user_id).")
+    try:
+        token = secret("META_PAGE_TOKEN")
+    except Exception:  # noqa: BLE001
+        token = ""
+    if not token:
+        steps.append("Nedostaje tajni ključ META_PAGE_TOKEN (token Facebook stranice povezane sa Instagram nalogom).")
+    if steps:
+        return {"ok": False, "mode": mode, "steps": steps, "detail": ""}
+    own = ""
+    try:
+        version, ig, tok = _meta()
+        r = (call or (lambda: httpx.get(f"https://graph.facebook.com/{version}/{ig}", params={"fields": "username", "access_token": tok},
+                                        timeout=20)))()
+        if r.status_code >= 400:
+            try:
+                err = r.json().get("error") or {}
+            except ValueError:
+                err = {}
+            code, detail = err.get("code"), str(err.get("message") or r.text)[:200]
+            if code == 190:
+                steps.append("Token je istekao ili je opozvan: napravi novi dugotrajni token stranice i upiši ga kao META_PAGE_TOKEN.")
+            elif code in (10, 200, 3) or "permission" in detail.lower():
+                steps.append("Tokenu nedostaju dozvole: instagram_basic, pages_read_engagement i pages_show_list "
+                             "(Business Discovery ih traži), uz odobrenje aplikacije u Meta Developers.")
+            else:
+                steps.append(f"Instagram je odbio poziv (kod {code}).")
+            return {"ok": False, "mode": mode, "steps": steps, "detail": detail}
+        own = (r.json() or {}).get("username") or ""
+        # the same Business Discovery call the library makes, on the Studio's own account (always a business account)
+        test = (call or (lambda: httpx.get(f"https://graph.facebook.com/{version}/{ig}",
+                                           params={"fields": f"business_discovery.username({own}){{username,media_count}}",
+                                                   "access_token": tok}, timeout=20)))()
+        if test.status_code >= 400:
+            try:
+                detail = str((test.json().get("error") or {}).get("message") or test.text)[:200]
+            except ValueError:
+                detail = test.text[:200]
+            steps.append("Nalog je povezan, ali Business Discovery ne radi: proveri dozvole instagram_basic i "
+                         "pages_read_engagement i da je Cliché nalog profesionalni (Business ili Creator).")
+            return {"ok": False, "mode": mode, "steps": steps, "detail": detail, "account": own}
+    except NotConnected as e:
+        return {"ok": False, "mode": mode, "steps": [str(e)], "detail": ""}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "mode": mode, "steps": ["Instagram nije odgovorio (mreža ili privremena greška): pokušaj ponovo."],
+                "detail": str(e)[:200]}
+    found = db.val("select count(*) from brand_media")
+    searched = db.val("select count(*) from brand_media_searches")
+    return {"ok": True, "mode": mode, "steps": [], "account": own, "detail": "",
+            "library": {"posts": found, "accounts_searched": searched}}
 
 
 def discover_account(handle: str) -> dict:
@@ -125,7 +193,10 @@ def _handles(brand: str, row: dict | None) -> list[str]:
     plain = brand_library.norm(brand)
     if plain:
         out.append(plain)
-    return [h for h in dict.fromkeys(out) if HANDLE.match(h)]
+        # owner 2026-12-29: brands often keep their products on a separate official account (tomfordbeauty, …);
+        # each is accepted only when its profile's website is the brand's own site
+        out += [plain + x for x in HANDLE_SUFFIXES]
+    return [h for h in dict.fromkeys(out) if HANDLE.match(h)][:MAX_HANDLES]
 
 
 def _recent(account: str) -> dict | None:

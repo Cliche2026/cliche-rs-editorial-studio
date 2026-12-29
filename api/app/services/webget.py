@@ -33,7 +33,12 @@ FALLBACK_UA = "Mozilla/5.0 (compatible; ClicheEditorialStudio/1.1; +https://clic
 
 
 class TooLarge(Exception):
-    pass
+    """Over the size limit. head = the first `limit` bytes and the content type (owner 2026-12-29: a large page is
+    read up to the limit when the caller allows it)."""
+
+    def __init__(self, msg: str = "datoteka je prevelika", head: bytes = b"", ctype: str = "") -> None:
+        super().__init__(msg)
+        self.head, self.ctype = head, ctype
 
 
 class Refused(Exception):
@@ -69,7 +74,7 @@ def _curl_once(url: str, ip: str, accept: str, limit: int, timeout: float, stats
                 buf += chunk
                 stats["bytes"] = stats.get("bytes", 0) + len(chunk)   # counted as read, also when the transfer fails later
                 if len(buf) > limit:
-                    raise TooLarge("datoteka je prevelika")
+                    raise TooLarge("datoteka je prevelika", bytes(buf[:limit]), r.headers.get("content-type", ""))
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("isteklo vreme za čitanje")   # a page sent byte by byte: stopped at the caller's deadline
             return r.status_code, r.headers.get("content-type", ""), loc, bytes(buf)
@@ -95,14 +100,14 @@ def _httpx_once(url: str, ip: str, accept: str, limit: int, timeout: float, stat
                 buf += chunk
                 stats["bytes"] = stats.get("bytes", 0) + len(chunk)
                 if len(buf) > limit:
-                    raise TooLarge("datoteka je prevelika")
+                    raise TooLarge("datoteka je prevelika", bytes(buf[:limit]), r.headers.get("content-type", ""))
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("isteklo vreme za čitanje")   # a page sent byte by byte: stopped at the caller's deadline
             return r.status_code, r.headers.get("content-type", ""), loc, bytes(buf)
 
 
 def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_redirects: int = 6,
-        check_redirect=None, stats: dict | None = None, deadline: float | None = None) -> Page:
+        check_redirect=None, stats: dict | None = None, deadline: float | None = None, partial: bool = False) -> Page:
     """GET a public URL like a browser. Redirects are followed by hand (each target checked; check_redirect(url) may
     refuse one with a reason, raising Refused). A status >= 400 is returned with an empty body, not raised;
     UnsafeUrl / TooLarge / connection errors are raised. stats["bytes"] counts every byte read, failed attempts
@@ -120,14 +125,23 @@ def get(url: str, accept: str, limit: int, *, timeout: float | None = None, max_
         if curl_requests is not None:
             try:
                 status, ctype, loc, body = _curl_once(url, ip, accept, limit, timeout, stats, **dl)
-            except TooLarge:
+            except TooLarge as e:
+                if partial and e.head:   # an HTML page larger than the limit: its beginning is what is read
+                    stats["partial"] = True
+                    return Page(200, e.ctype or "", e.head, url)
                 raise
             except Exception:  # noqa: BLE001 - curl could not connect: one more try with httpx below
                 status = None
         if status is None:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("isteklo vreme za proveru")   # no second client after the caller's deadline
-            status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout, stats, **dl)
+            try:
+                status, ctype, loc, body = _httpx_once(url, ip, accept, limit, timeout, stats, **dl)
+            except TooLarge as e:
+                if partial and e.head:
+                    stats["partial"] = True
+                    return Page(200, e.ctype or "", e.head, url)
+                raise
         if 300 <= status < 400 and loc:
             url = urljoin(url, loc)
             stats["hops"] = stats.get("hops", 0) + 1

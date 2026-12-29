@@ -150,7 +150,7 @@ def test_uncertain_photos_are_kept_as_suggestions_not_thrown_away(api, monkeypat
     _found(monkeypatch, {"Krem Alfa": [_cand("a", "Alfa"), _cand("b", "Alfa2"),
                                        _cand("c", "Pogresan", match={"level": "pogresno", "reason": "druga linija"})]}, "nesigurno")
     h.design(aid, move_state=False)
-    assert not db.val("select 1 from visual_assets where article_id = %s and format = 'web_inline'", [aid])
+    assert not db.val("select 1 from visual_assets where article_id = %s and format = 'web_inline' and origin = 'source_image'", [aid])
     got = photo_review.listed(aid)
     assert {x["image_url"][-5:] for x in got} == {"a.jpg", "b.jpg"}, "dokazano pogrešan proizvod se ne nudi"
     a = next(x for x in got if x["identity"] == "nesigurno")

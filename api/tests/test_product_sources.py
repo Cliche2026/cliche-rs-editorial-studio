@@ -256,13 +256,18 @@ def test_photo_test_finds_every_category_and_blocks_media(web, monkeypatch):
 
 
 # ------------------------------------------------------------------ production: no stand-ins, no blind picks
+def _illustration(prompt, kw) -> bool:
+    """Cliché's AI editorial illustration of a place in the text: the mood only, no product, never the cover."""
+    return kw.get("role") == "inline" and prompt.startswith("Editorial magazine illustration") and "no object that could be read as a product" in prompt
+
+
 def _research(monkeypatch, identity="tacan", fail=False):
     from app.agents import mock
     monkeypatch.setattr(h, "_research_enabled", lambda: True)
     monkeypatch.setattr(h, "_stock", lambda: ("pixabay", "kljuc"))
     monkeypatch.setattr(images, "stock_search", lambda *a: pytest.fail("Pixabay se ne koristi za tekst o proizvodima"))
-    ai = []
-    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: (ai.append(1), (None, None))[1])
+    ai = []   # owner 2026-12-29: only Cliché's own labelled illustration (no product) may stand in a place, never a product
+    monkeypatch.setattr(h, "_ai_image", lambda prompt, *a, **k: (ai.append(1) if not _illustration(prompt, k) else None, (None, None))[1])
     orig = mock.GENERATORS["designer"]
 
     def gen(ctx):
@@ -492,8 +497,8 @@ def test_product_text_without_research_gets_no_stand_ins(web, monkeypatch):
     monkeypatch.setattr(h, "_research_enabled", lambda: False)
     monkeypatch.setattr(h, "_stock", lambda: ("pixabay", "kljuc"))
     monkeypatch.setattr(images, "stock_search", lambda *a: pytest.fail("Pixabay se ne koristi za tekst o proizvodima"))
-    ai = []
-    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: (ai.append(1), (None, None))[1])
+    ai = []   # owner 2026-12-29: only Cliché's own labelled illustration (no product) may stand in a place, never a product
+    monkeypatch.setattr(h, "_ai_image", lambda prompt, *a, **k: (ai.append(1) if not _illustration(prompt, k) else None, (None, None))[1])
     aid, _ = _article(web, _all_products(web)[:2])
     h.design(aid, move_state=False)
     assert not ai and not SEEN   # no AI image, and no page opened either
