@@ -118,6 +118,15 @@ def _inline(aid):
                      order by sort""", [aid])
 
 
+def _real(aid):
+    """Photos of a source in the text (not Cliché's own AI illustrations)."""
+    return [x for x in _inline(aid) if x["origin"] in ("source_image", "stock_photo")]
+
+
+def _ai_illustrations(aid):
+    return [x for x in _inline(aid) if x["caption"] == inline_art.AI_CAPTION]
+
+
 # ------------------------------------------------------------------------------------------------ looking at photos
 def test_a_white_packshot_is_a_catalogue_look_and_a_scene_is_editorial():
     assert inline_art.look(packshot())["look"] == "katalog" and inline_art.look(packshot())["white"]
@@ -147,7 +156,8 @@ def test_art_direction_follows_the_category():
     assert inline_art.category_key("Lepota", "Parfemi za zimu: topli mirisi") == "parfem"
     assert inline_art.category_key("Moda", "Kaputi sezone") == "moda"
     assert inline_art.category_key("Auto", "Idealan porodični SUV") == "auto"
-    assert inline_art.category_key("Beograd", "Gde na doručak vikendom") == "lifestyle"
+    assert inline_art.category_key("Beograd", "Gde na doručak vikendom") == "gastro"
+    assert inline_art.category_key("Lifestyle", "Jutarnji ritual") == "lifestyle"
     assert "senke i refleksije" in inline_art.pick_rules("parfem") and "teksture" in inline_art.pick_rules("beauty")
     ai = inline_art.ai_prompt("A quiet vanity table", "beauty")
     assert "No real or named product" in ai and "natural window light" in ai
@@ -200,7 +210,8 @@ def test_a_packshot_that_cannot_be_cut_cleanly_is_not_placed_but_kept_as_a_sugge
     im.resize((1500, 750)).save(b, "JPEG")
     _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "Volume Noir", b.getvalue())]})
     h.design(aid, move_state=False)
-    assert not _inline(aid), "kataloška fotografija se ne stavlja u tekst"
+    assert not _real(aid), "kataloška fotografija se ne stavlja u tekst"
+    assert len(_ai_illustrations(aid)) == 1, "mesto dobija označenu Cliché AI ilustraciju"
     assert [c["image_url"] for c in photo_review.listed(aid)] == ["https://lumina.example.com/a.jpg"]
     note = db.val("select meta->>'visual_note' from articles where id = %s", [aid]) or ""
     assert "stilizovanje nije moguće" in note
@@ -212,7 +223,7 @@ def test_a_source_that_limits_editing_is_never_offered_for_the_text(monkeypatch)
            rights={"state": "nepotvrdjeno", "label": "", "source_id": "1", "source_state": "potvrdjeno",
                    "source_label": "izvor ima zabeležena prava", "edit_restrictions": "bez izmena fotografija"})
     h.design(aid, move_state=False)
-    assert not _inline(aid)
+    assert not _real(aid)
     assert [c["rights_state"] for c in photo_review.listed(aid)] == ["zabranjeno"]
 
 
@@ -280,17 +291,37 @@ def test_only_the_photos_in_the_text_scope_keeps_cover_text_and_social(monkeypat
     assert db.val("select meta->'revision'->>'status' from articles where id = %s", [aid]) == "done"
 
 
-def test_a_catalogue_photo_that_cannot_be_stylized_stays_and_the_note_says_why(monkeypatch):
+_REFUSED = {"state": "nepotvrdjeno", "label": "", "source_id": "1", "source_state": "odbijeno",
+            "source_label": "izvor je odbijen", "edit_restrictions": ""}
+
+
+def test_a_catalogue_photo_that_cannot_be_stylized_gets_an_ai_illustration_not_kept_as_done(monkeypatch):
     aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
     cover, cat, good, _ = _package(aid)
     revision.request(aid, _owner(), "", "inline")
-    _found(monkeypatch, {}, rights={"state": "nepotvrdjeno", "label": "", "source_id": "1", "source_state": "odbijeno",
-                                    "source_label": "izvor je odbijen", "edit_restrictions": ""})
+    _found(monkeypatch, {}, rights=_REFUSED)
     h.design(aid)
     active = {str(r["id"]) for r in db.all("select id from visual_assets where article_id = %s and active and social_post_id is null", [aid])}
-    assert {cover, cat, good} <= active
+    assert {cover, good} <= active and cat not in active, "kataloška fotografija ne ostaje kao rešenje"
+    ai = _ai_illustrations(aid)
+    assert len(ai) == 1 and ai[0]["placement"] == "Volume Noir maskara" and not ai[0]["third_party"]
     note = db.val("select meta->>'visual_note' from articles where id = %s", [aid]) or ""
-    assert "i dalje ima kataloški izgled" in note and "izvor je odbijen" in note
+    assert "AI ilustracija" in note and "izvor je odbijen" in note
+    qc = db.val("select meta->'visual_qc' from articles where id = %s", [aid])
+    assert not qc["unresolved"]
+
+
+def test_without_any_option_the_catalogue_place_is_reported_unresolved(monkeypatch):
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    cover, cat, good, _ = _package(aid)
+    revision.request(aid, _owner(), "", "inline")
+    _found(monkeypatch, {}, rights=_REFUSED)
+    monkeypatch.setattr(h, "_ai_ok", lambda level: False)
+    h.design(aid)
+    note = db.val("select meta->>'visual_note' from articles where id = %s", [aid]) or ""
+    assert "NEREŠENO" in note and "ništa nerešeno" not in note
+    qc = db.val("select meta->'visual_qc' from articles where id = %s", [aid])
+    assert any("kataloški" in u["why"] for u in qc["unresolved"]), "neizmenjena kataloška fotografija nije uspešna revizija"
 
 
 def test_a_horoscope_has_no_inline_only_revision():
@@ -401,8 +432,8 @@ def test_an_empty_product_place_gets_the_official_post_embedded(monkeypatch):
 @pytest.mark.parametrize("cat,title,want", [
     ("Lepota", "5 seruma za suvu kožu", "beauty"), ("Lepota", "Suva koža zimi: šta pomaže", "beauty"),
     ("Lepota", "Automatski ajlajner koji traje", "beauty"), ("Kultura", "Autor koji osvaja scenu", "lifestyle"),
-    ("Lifestyle", "Autentični ukusi Beograda", "lifestyle"), ("Putovanja", "Autobusom kroz Srbiju", "lifestyle"),
-    ("Lifestyle", "Suveniri iz Pariza", "lifestyle"), ("Hrana", "Kafa čiji miris budi", "lifestyle"),
+    ("Lifestyle", "Autentični ukusi Beograda", "lifestyle"), ("Putovanja", "Autobusom kroz Srbiju", "putovanja"),
+    ("Lifestyle", "Suveniri iz Pariza", "lifestyle"), ("Hrana", "Kafa čiji miris budi", "gastro"),
     ("Lepota", "5 mirisa za zimske večeri", "parfem"), ("Lepota", "5 parfema za zimu", "parfem"),
     ("Lifestyle", "Novi SUV za porodicu", "auto"), ("Auto", "5 porodičnih automobila", "auto"),
     ("Moda", "Stil koji prkosi zimi", "moda")])
@@ -495,8 +526,8 @@ def test_when_the_chosen_photo_fails_the_next_one_from_the_same_page_is_used(mon
     good["match"] = {"level": "tacno", "reason": "opis navodi Volume Noir"}
     _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "mala", scene_jpeg(820, 540)), good]})
     h.design(aid, move_state=False)
-    assert [x["source_url"] for x in _inline(aid)] == ["https://lumina.example.com/b.jpg"]
-    assert "sledeća sa iste stranice" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
+    assert [x["source_url"] for x in _real(aid)] == ["https://lumina.example.com/b.jpg"]
+    assert "je stavljena sledeća iz izvora" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
 
 
 @pytest.mark.parametrize("level", ["nepoznato", "delimicno", None])
@@ -507,7 +538,7 @@ def test_a_photo_not_proven_to_be_the_product_never_stands_in(monkeypatch, level
         other["match"] = {"level": level, "reason": "x"}
     _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "mala", scene_jpeg(820, 540)), other]})
     h.design(aid, move_state=False)
-    assert not _inline(aid), "mesto ostaje prazno"
+    assert not _real(aid), "nepotvrđena fotografija ne ulazi"
     assert "premala" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
 
 

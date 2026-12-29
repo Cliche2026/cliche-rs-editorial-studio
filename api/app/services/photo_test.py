@@ -201,7 +201,8 @@ def _check_product(prod: dict, slot: dict | None, v: dict, media: set[str], budg
                                                  "source_host", "duplicate_of") if r.get(k)} for r in plain[:MAX_REJECTED]]
     out["rejected_more"] = max(0, len(plain) - MAX_REJECTED)
     out["pages"] = [{"url": x.get("final_url") or x["url"], "role": x["role"], "kind": x.get("kind_label") or "",
-                     "page_kind": x.get("page_kind_label") or "", "ok": x.get("ok"), "result": x.get("result", "")} for x in attempts]
+                     "page_kind": x.get("page_kind_label") or "", "ok": x.get("ok"), "result": x.get("result", ""),
+                     **({"note": x["note"]} if x.get("note") else {})} for x in attempts]
     out["counts"] = {"addresses": sum(x.get("addresses", 0) for x in attempts), "downloaded": sum(x.get("downloaded", 0) for x in attempts),
                      "usable": len(found), "relevant": use["relevant"], "potential": use["potential"], "technical": use["technical"],
                      "limited": len(out["limited"]), "avoided": use["avoided"]}

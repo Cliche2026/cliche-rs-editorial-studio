@@ -56,6 +56,7 @@ a protection page) is reported, never retried or worked around.
 from __future__ import annotations
 
 import base64
+import html as html_lib
 import re
 import threading
 import time
@@ -496,7 +497,9 @@ def media_hosts_for(v: dict) -> set[str]:
     product_hosts = {_host(u) for p in ((v.get("extra") or {}).get("products") or []) if isinstance(p, dict)
                      for u in [p.get("url") or p.get("url_removed") or ""] if u and shop_hint(u) == "prodavnica"}
     cited = {_host(s.get("url")) for s in (v.get("sources") or []) if isinstance(s, dict) and s.get("url")}
-    return images.media_hosts() | {h for h in cited if h and h not in product_hosts and not any(is_brand_host(h, b) for b in brands)}
+    trusted = shop_hosts()
+    return images.media_hosts() | {h for h in cited if h and h not in product_hosts and h not in trusted
+                                   and not any(is_brand_host(h, b) for b in brands)}
 
 
 REMOVED_LINK = re.compile(r"Uklonjen link „([^“]{1,80})“ \((https?://[^)\s]+)\): (.*)$")
@@ -595,9 +598,12 @@ def _gone(why: str) -> bool:
 
 
 # ------------------------------------------------------------------ the search
-def _sitemap_pages(base: str, ident: pm.Identity, attempts: list[dict], budget: Budget) -> list[str]:
+def _sitemap_pages(base: str, ident: pm.Identity, attempts: list[dict], budget: Budget,
+                   images_out: dict | None = None) -> list[str]:
     """Pages of the brand's own sitemap (base = scheme://host) whose address names the model (best first). Every file
-    goes through the budget; only pages on the same site as base are returned."""
+    goes through the budget; only pages on the same site as base are returned. images_out (owner 2026-12-29) receives
+    the photos the sitemap itself lists for those pages (image:loc, Google's image sitemap): when a product page can't
+    be read, its published photos still can."""
     site = images._site(_host(base))
     _, raw, _ = budget.robots(base)
     queue = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", raw)[:3] or [base + "/sitemap.xml"]
@@ -625,6 +631,16 @@ def _sitemap_pages(base: str, ident: pm.Identity, attempts: list[dict], budget: 
             continue
         same = [u for u in locs if images._site(_host(u)) == site]
         scored = [(s, len(u), u) for u in same if (s := _names(u, ident))]
+        if images_out is not None and scored:
+            want = {u for _, _, u in scored}
+            for block in re.finditer(r"<url>(.*?)</url>", text, re.S):
+                loc = re.search(r"<loc>\s*([^<\s]+)\s*</loc>", block.group(1))
+                if not loc or loc.group(1) not in want:
+                    continue
+                pics = [html_lib.unescape(x) for x in re.findall(r"<image:loc>\s*([^<\s]+)\s*</image:loc>", block.group(1))[:8]]
+                title = re.search(r"<image:title>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</image:title>", block.group(1), re.S)
+                if pics:
+                    images_out[loc.group(1)] = {"images": pics, "title": html_lib.unescape(title.group(1) if title else "")[:200]}
         hits += scored
         full = sum(1 for x in scored if x[0] == 2)
         foreign = len(locs) - len(same)
@@ -655,12 +671,57 @@ def candidate_pages(product: dict, v: dict) -> list[tuple[str, str]]:
             pages.append((u, "Miličin uklonjeni link, ponovni pokušaj (sajt nije rekao da stranica ne postoji)"))
         elif not why and is_brand_host(_host(u), brand) and _names(u, ident, text):
             pages.append((u, "drugi link iz teksta na sajtu brenda"))
+    # owner 2026-12-29: after the brand's own pages, a trusted shop's page of exactly this product that the text's
+    # research already found (its name in the address or the link's words); never a search of its own
+    shops_ = shop_hosts()
+    for u, text, why in known_urls(v):
+        if not why and _host(u) in shops_ and _names(u, ident, text) == 2:
+            pages.append((u, "pouzdana prodavnica sa fotografijom tačnog proizvoda (izvor iz istraživanja teksta)"))
     out, seen = [], set()
     for u, role in pages:
         if u not in seen:
             seen.add(u)
             out.append((u, role))
     return out
+
+
+def shop_hosts() -> set[str]:
+    """The owner's trusted shops and distributors (Podešavanja, shops.domestic_shops): their product pages may give
+    photos of the exact product. Trust as a shop says nothing about photo rights."""
+    try:
+        from . import shops
+        return {r["host"].lower().removeprefix("www.") for r in shops.domestic_shops() if r.get("host")}
+    except Exception:  # noqa: BLE001 - without the setting nothing is added
+        return set()
+
+
+COUNTRY_SEG = re.compile(r"^[a-z]{2}(?:[-_][a-z]{2})?$", re.I)
+OTHER_COUNTRIES = (("en",), ("us",), ("gb",))
+OTHER_COUNTRY_LANG = (("ie", "en"), ("gb", "en"))
+
+
+COUNTRY_ROLE = "ista stranica proizvoda u drugoj zemlji sajta brenda"
+
+
+def country_variants(url: str) -> list[str]:
+    """The same page in another country version of the brand's own site (owner 2026-12-29: one country's page that
+    can't be read, or sends to a country chooser, is not the end): /rs/… -> /en/…, /us/…; /rs/sr/… -> /ie/en/….
+    At most two, only when the address has a country segment."""
+    parts = urlsplit(url)
+    segs = [x for x in parts.path.split("/")]
+    body = [x for x in segs if x]
+    if not body or not COUNTRY_SEG.match(body[0]):
+        return []
+    two = len(body) > 2 and COUNTRY_SEG.match(body[1]) and len(body[1]) == 2
+    pick = OTHER_COUNTRY_LANG if two else OTHER_COUNTRIES
+    rest = body[2:] if two else body[1:]
+    out = []
+    for alt in pick:
+        if list(alt) == body[:len(alt)]:
+            continue
+        path = "/" + "/".join(list(alt) + rest) + ("/" if parts.path.endswith("/") else "")
+        out.append(f"{parts.scheme}://{parts.netloc}{path}" + (f"?{parts.query}" if parts.query else ""))
+    return out[:2]
 
 
 def brand_sites(product: dict, v: dict) -> list[str]:
@@ -917,6 +978,10 @@ class ProductSearch:
         else:
             self.queue: list[tuple[str, str, bool]] = [(u, r, True) for u, r in candidate_pages(product, v)]
         self.sitemaps_read = False
+        self.sitemap_images: dict[str, dict] = {}   # owner 2026-12-29: photos the brand's sitemap lists per page
+        self.failed_pages: set[str] = set()          # pages that could not be read (or gave no photo of the product)
+        self.country_tried = False
+        self.shops = shop_hosts()
         self.pending: list[dict] = []           # ranked, not downloaded yet: {"c", "fkind", "role", "page"}
         self.per_page: dict[str, dict] = {}     # page -> {"att", "downloaded", "weak", "usable", "ranked", "addresses"}
         self.stats: dict = {"requests": 0, "bytes": 0, "cache_hits": 0}
@@ -1055,10 +1120,13 @@ class ProductSearch:
                                   "kind_label": "", "library_skip": True,
                                   "result": f"isti proizvod se traži u mapi sajta drugog domena brenda: {alt_why}"})
         try:
-            pages = _sitemap_pages(base, self.ident, self.attempts, self.net)
+            pages = _sitemap_pages(base, self.ident, self.attempts, self.net, self.sitemap_images)
         except UnsafeUrl as e:
             self.attempts.append({"url": base, "role": "mapa sajta brenda", "ok": False, "result": str(e)[:120]})
             return
+        for u in list(self.sitemap_images):   # a page that already failed: the photos its sitemap entry lists
+            if u in self.failed_pages:
+                self._from_sitemap(u)
         role = (f"stranica modela sa zamenskog domena {_host(base)} ({alt_why})" if alt_why
                 else "stranica modela iz mape sajta brenda")
         self.queue += [(u, role, True) for u in pages if u not in self.seen_pages]
@@ -1371,6 +1439,8 @@ class ProductSearch:
         brand, media, net = self.brand, self.media, self.net
         self.seen_pages.add(url)
         kind = classify(url, brand, media, other_brands=self.others)
+        if kind == "nepoznat" and _host(url) in self.shops:
+            kind = "prodavac"   # owner 2026-12-29: a shop she trusts (Podešavanja)
         override = self.memory.kind_override(url, brand) if self.memory is not None else None
         if override and override != "odbijen" and kind not in ("medij", "drugi_brend"):
             kind = override
@@ -1415,10 +1485,13 @@ class ProductSearch:
                 self.opened += 1     # the page was asked for (and refused or missing)
                 self.host_opened[_host(url)] = self.host_opened.get(_host(url), 0) + 1
             att.update(ok=False, result=str(e)[:160])
+            if not str(e).startswith(("preskočeno", GATE_STOP)):
+                self._after_failure(url, kind, str(e))
             return
         except Exception as e:  # noqa: BLE001
             self.opened += 1
             att.update(ok=False, result=f"greška: {str(e)[:120]}")
+            self._after_failure(url, kind, str(e))
             return
         att["final_url"] = final
         self.seen_pages.add(final)
@@ -1428,6 +1501,8 @@ class ProductSearch:
         html = body.decode("utf-8", "replace")
         # where the page really is, after redirects: the photos count only when that is still an allowed source
         fkind = classify(final, brand, media, other_brands=self.others, page=html)
+        if fkind == "nepoznat" and _host(final) in self.shops:
+            fkind = "prodavac"
         if self.memory is not None and fkind not in ("medij", "drugi_brend"):
             fo = self.memory.kind_override(final, brand)
             if fo == "odbijen":   # a redirect never brings back a source the owner rejected (review 18.12., point 7)
@@ -1445,6 +1520,7 @@ class ProductSearch:
         if PROTECTION.search(html[:20000]) and len(html) < 60000:
             att.update(ok=False, result="sajt je pokazao zaštitnu stranicu (CAPTCHA ili provera pregledača) umesto proizvoda: "
                                         "stranica se ne obrađuje i ne pokušava ponovo")
+            self._after_failure(url, kind, "zaštitna stranica")
             return
         if fkind not in USABLE_KINDS or (moved and kind in ("brend", "press") and fkind not in ("brend", "press")):
             where = f"preusmereno na {_host(final)}: " if moved else ""
@@ -1466,11 +1542,65 @@ class ProductSearch:
         queued = {x["c"]["image_url"] for x in self.pending}
         self.pending += [{"c": c, "fkind": fkind, "role": role, "page": final} for c in ranked if c["image_url"] not in queued]
         att.update(ok=True)
+        if len(body) >= images.MAX_PAGE_BYTES:
+            att["partial"] = True
+            att["note"] = f"velika stranica: pročitano prvih {images.MAX_PAGE_BYTES // 1_000_000:g} MB"
+        if not ranked or (not any(_relevant_own(c["match"]) for c in ranked) and page["kind"] != "product"):
+            self._after_failure(url, fkind, "na stranici nema fotografije koja imenuje proizvod", opened=True)
         if may_follow and page["kind"] != "product" and not any(_relevant_own(c["match"]) for c in ranked):
             # a category, collection or campaign page without a photo that names the product: its links to the
             # product's own page are tried next
             for link in follow_links(page, final, self.ident, media, set(self.seen_pages) | {u for u, _, _ in self.queue}):
                 self.queue.insert(0, (link, f"stranica proizvoda sa stranice {_host(url)} (link sa nazivom proizvoda)", False))
+
+    # ------------------------------------------------------------ owner 2026-12-29: one source that fails is not the end
+    def _after_failure(self, url: str, kind: str, why: str, *, opened: bool = False) -> None:
+        """A page that could not be read (or showed no photo of the product): the photos the brand's sitemap lists for
+        it, and — once per product, never after a refusal (401/403/429, a protection page), which is respected — the
+        same page in another country version of the brand's own site."""
+        self.failed_pages.add(url)
+        if url in self.sitemap_images:
+            self._from_sitemap(url)
+        refused = bool(re.search(r"vratio (401|403|429|503)\b|odbija automatsko|zaštitn|robots", why))
+        if refused:
+            # PR 64 review: a refusal is respected on the whole brand site, also for a country variant already queued
+            self.queue = [q for q in self.queue if not (q[1] == COUNTRY_ROLE and _host(q[0]) == _host(url))]
+            return
+        if self.country_tried or kind not in ("brend", "press") or self.ident.empty:
+            return
+        alts = [x for x in country_variants(url) if x not in self.seen_pages][:1]   # one international version, once
+        if alts:
+            self.country_tried = True
+            self.queue.insert(0, (alts[0], COUNTRY_ROLE, False))
+
+    def _from_sitemap(self, page_url: str) -> None:
+        """Candidates from the photos the brand's own sitemap lists for one product page (image:loc), ranked like a
+        page's photos; the page itself is not opened again."""
+        info = self.sitemap_images.pop(page_url, None)
+        if not info or page_url in self.per_page:
+            return
+        recs = []
+        for u in info["images"]:
+            rec = {"url": u, "how": "mapa sajta (image:loc)", "alt": info.get("title") or "", "title": "", "width": 0,
+                   "larger": [], "noscript": False, "placeholder_of": "", "card": "", "card_id": 0, "attrs": "", "zone": ""}
+            rec["dw"], rec["dh"] = page_images.declared_size(u)
+            recs.append(rec)
+        page = {"images": recs, "title": info.get("title") or "", "site_name": _host(page_url), "kind": "product"}
+        product_page = _names(page_url, self.ident, info.get("title") or "") == 2
+        ranked, _ = rank_page(page, page_url, self.ident, self.media, self.tried_imgs, product_page=product_page)
+        fkind = classify(page_url, self.brand, self.media, other_brands=self.others)
+        if fkind == "nepoznat" and _host(page_url) in self.shops:
+            fkind = "prodavac"
+        if fkind not in USABLE_KINDS:
+            return
+        att = {"url": page_url, "role": "fotografije iz mape sajta brenda (stranica nije pročitana)", "kind": fkind,
+               "kind_label": KIND_LABEL[fkind], "ok": True, "page_kind": "product" if product_page else "unknown"}
+        self.attempts.append(att)
+        self.per_page[page_url] = {"att": att, "downloaded": 0, "weak": 0, "usable": 0, "fetched": 0, "ranked": len(ranked),
+                                   "addresses": len(recs), "avoided": 0}
+        queued = {x["c"]["image_url"] for x in self.pending}
+        self.pending += [{"c": c, "fkind": fkind, "role": att["role"], "page": page_url} for c in ranked
+                         if c["image_url"] not in queued]
 
     # ------------------------------------------------------------ result
     def finish(self) -> tuple[list[dict], list[dict], list[dict]]:

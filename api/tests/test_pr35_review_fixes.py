@@ -269,7 +269,7 @@ def test_other_domain_comes_before_the_failing_host_uses_the_four_pages(monkeypa
         def left(self):
             return ""
     s.net = Net()
-    monkeypatch.setattr(ps, "_sitemap_pages", lambda base, ident, attempts, net: [base + "/modeli/q7"])
+    monkeypatch.setattr(ps, "_sitemap_pages", lambda base, ident, attempts, net, *a: [base + "/modeli/q7"])
     s._alternate_before_limit()
     assert s.queue[0][0] == "https://audi.example/modeli/q7" and s.alternates == ["https://audi.example"]
     assert s.opened < ps.MAX_PAGES and ps.MAX_PAGES == 4                    # the limit itself is unchanged

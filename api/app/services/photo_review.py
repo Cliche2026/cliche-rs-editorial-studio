@@ -26,8 +26,13 @@ PHOTO_WORDS = re.compile(r"foto|slik|naslovn|vizual|kadar|kadr|pozadin|ilustraci
 # ------------------------------------------------------------------ what is there already
 def by_owner(asset: dict) -> bool:
     """A photo she put in herself (from her computer or Canva): never judged and never replaced by an agent."""
-    src = ((asset.get("render_report") or {}).get("input") or {}).get("from")
-    return asset["origin"] == "owner_upload" or src in ("računar", "canva", "predlog")
+    rep = asset.get("render_report") or {}
+    src = (rep.get("input") or {}).get("from")
+    # PR 64 review: a photo from a link she sent is hers too (Nina checked it when placing it); never dropped by an audit
+    return asset["origin"] == "owner_upload" or src in ("računar", "canva", "predlog") or rep.get("from") == OWNER_LINK
+
+
+OWNER_LINK = "direktan link vlasnice"
 
 
 def product_labels(v: dict) -> list[tuple[str, str]]:

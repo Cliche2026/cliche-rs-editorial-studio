@@ -12,7 +12,7 @@ from ..adapters import notify
 from ..adapters.base import is_live
 from ..services import (brand_store, budget, canva_masters, checks, cover, cover_art, dedupe, ephemeris, images, master_look,
                        photo_checks, product_match, product_sources, products, renderer, rss, storage)
-from ..services import brand_media, inline_art, photo_review, revision, social_photos
+from ..services import brand_media, inline_art, page_images, photo_review, revision, social_photos, visual_qc
 from .mock import slugify
 from .providers import ProviderError, QuotaExhausted, get_provider, resolve_provider
 from .runtime import (AgentUnavailable, NoCredits, _notify_no_credits, _quota_exhausted,
@@ -1553,7 +1553,7 @@ def _ai_model(which: str) -> str:
 
 def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin: str, alt: str, caption: str, placement: str,
                  run_id: str, source: dict | None = None, composition: dict | None = None, original: bytes | None = None,
-                 person: bool = False) -> dict:
+                 person: bool = False, report: dict | None = None) -> dict:
     stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
     path, hsh = storage.save(f"assets/{article_id}/inline-{n + 1}-{stamp}.jpg", data)
     if composition and original is not None:   # the source photo itself stays for „Napravi novu naslovnu“
@@ -1570,7 +1570,8 @@ def _save_inline(article_id: str, n: int, data: bytes, w: int, h: int, *, origin
                    alt, hsh, run_id, placement, n, photo_checks.safe_url(src.get("image_url")) or None,
                    photo_checks.safe_url(src.get("page_url")) or None, bool(src), _j(composition) if composition else None,
                    # reviewer 2026-12-28: Nina saw a person or a campaign shot (never cut or stylized later either)
-                   _j({"person": True}) if person or (source or {}).get("person") else None])
+                   _j({**(report or {}), **({"person": True} if person or (source or {}).get("person") else {})})
+                   if report or person or (source or {}).get("person") else None])
 
 
 def _save_embed(article_id: str, n: int, c: dict, *, alt: str, caption: str, placement: str, run_id: str) -> dict:
@@ -1782,7 +1783,9 @@ PICK_SCHEMA = {"type": "object", "properties": {"picks": {"type": "array", "item
     "identity": {"type": "string", "enum": ["tacan", "model_tacan", "slican", "nesigurno"]},
     # reviewer 2026-12-28: a person or campaign shot on a studio backdrop stays as it is; an object alone is a packshot
     "person": {"type": "boolean"}},
-    "required": ["slot", "candidate_id"]}}}, "required": ["picks"]}
+    "required": ["slot", "candidate_id"]}},
+    # owner 2026-12-29: every offered photo that shows a person (also one already in the text): never cut or restyled
+    "people": {"type": "array", "items": {"type": "string"}}}, "required": ["picks"]}
 
 
 def _verified_car_model(candidate: dict) -> bool:
@@ -1838,10 +1841,10 @@ def _first_good(c: dict, s: dict, picks: dict, by_id: dict, per_slot: dict, labe
                 or c2.get("existing"):
             continue
         # reviewer 2026-12-28: a page often shows similar products too; only a photo whose own words name exactly
-        # this product ("tacno") may stand in, otherwise the place stays empty with its reason
+        # this product ("tacno") may stand in, otherwise the place stays empty with its reason. Owner 2026-12-29: from
+        # any source of the place (another page, a shop, a photo she approved before), not only the same page
         same = (c.get("stock") and c2.get("stock") and not s.get("product_text") and s.get("source") != "product") or \
-            (not c2.get("stock") and c2.get("page_url") and c2.get("page_url") == c.get("page_url")
-             and (c2.get("match") or {}).get("level") == "tacno" and not product_sources.proven_other(c2))
+            (not c2.get("stock") and (c2.get("match") or {}).get("level") == "tacno" and not product_sources.proven_other(c2))
         if not same:
             continue
         tried += 1
@@ -1853,8 +1856,8 @@ def _first_good(c: dict, s: dict, picks: dict, by_id: dict, per_slot: dict, labe
             picks[s["slot"]] = i
             s["why"] = ""
             placed["note"] = (placed["note"] + " " if placed["note"] else "") + \
-                f"„{label}“: izabrana fotografija nije prošla proveru ({first_why}), pa je stavljena sledeća sa iste stranice " \
-                "(njen opis navodi baš ovaj proizvod)."
+                f"„{label}“: izabrana fotografija nije prošla proveru ({first_why}), pa je stavljena sledeća iz izvora " \
+                f"{c2.get('host') or 'proizvoda'} (njen opis navodi baš ovaj proizvod)."
             return c2, placed
     s["why"] = first_why
     return c, None
@@ -1886,8 +1889,186 @@ def _instagram_embed(article_id: str, sort: int, slot: dict, *, alt: str, captio
                                           "publisher": f"@{m['account']}"}, alt=alt, caption=caption, placement=placement, run_id=run_id)
 
 
+class PhotoLinkError(ValueError):
+    """Why a photo from a link the owner sent is not placed (shown to her as it is)."""
+
+    def __init__(self, msg: str, status: int = 422) -> None:
+        super().__init__(msg)
+        self.status = status
+
+
+def place_from_url(article_id: str, image_url: str, *, page_url: str = "", product: str = "", placement: str = "",
+                   replace_id: str = "", confirm_identity: bool = False, user_id: str | None = None) -> dict:
+    """Owner 2026-12-29: she sends the direct address of a photo (and, best, the page it is on); Nina downloads it the
+    normal way (no protection is bypassed), records the source, checks that it shows exactly the product (the words of
+    the address and of the page; otherwise only with her confirmation), checks it like her own picks (quality, the
+    catalogue look: a packshot is stylized when the source allows editing, never placed as it is) and puts it in the
+    product's section. Free: no AI call. Raises PhotoLinkError with the reason."""
+    from urllib.parse import urlsplit
+    a = db.one("select * from articles where id = %s", [article_id])
+    if not a:
+        raise PhotoLinkError("Članak ne postoji.", 404)
+    if a["state"] in ("publishing", "published"):
+        raise PhotoLinkError("Objavljen tekst se ne menja.", 409)
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    # PR 64 review: the real addresses are opened; the masked ones (no token, signature or key) go into records and messages
+    raw_img, raw_page = image_url.strip(), page_url.strip()
+    img_url, page = photo_checks.safe_url(raw_img), photo_checks.safe_url(raw_page)
+    if not img_url or not raw_img.lower().startswith(("https://", "http://")):
+        raise PhotoLinkError("Upiši ispravnu adresu fotografije (https://…).", 400)
+    if raw_page and (why := photo_checks.source_page_error(raw_page)):
+        raise PhotoLinkError(f"Stranica izvora: {why}.", 400)
+    media = images.media_hosts()
+    for u in (raw_img, raw_page):   # never from a media or photo-agency site (standing rule), also with her confirmation
+        if u and images.is_media(u, media):
+            raise PhotoLinkError(f"{urlsplit(u).hostname} je medijski sajt ili foto-agencija: odatle se fotografije ne uzimaju. "
+                                 "Pošalji fotografiju sa sajta brenda ili pouzdane prodavnice.", 400)
+    prods = [p for p in ((v.get("extra") or {}).get("products") or []) if isinstance(p, dict)]
+    want = images._fold(product or "")
+    prod = next((p for p in prods if want and want in images._fold(f"{p.get('brand') or ''} {p.get('name') or ''}")), None)
+    if product and prod is None:
+        raise PhotoLinkError(f"Proizvod „{product}“ nije među proizvodima teksta.", 400)
+    old = None
+    if replace_id:
+        old = db.one("""select * from visual_assets where id = %s and article_id = %s and social_post_id is null and active
+                        and format in ('web_inline', 'web_embed')""", [replace_id, article_id])
+        if not old:
+            raise PhotoLinkError("Fotografija koju menjaš nije (više) u tekstu.", 404)
+    host = (urlsplit(raw_page or raw_img).hostname or "").removeprefix("www.")
+    rights = cover.source_rights(page or img_url, (prod or {}).get("brand") or "")
+    bad = rights.get("source_state") if rights.get("source_state") in ("odbijeno", "isteklo") else ""
+    if not bad and not prod:   # no brand to match: any refused or expired source on this host and path counts
+        bad = next((st for u in (page or img_url, img_url) if (st := cover.refused_on_host(u))), "")
+    if bad:   # refused before anything is downloaded
+        raise PhotoLinkError(f"Izvor {host}: {cover.SOURCE_TEXT.get(bad, bad)}, pa se njegove fotografije ne koriste. "
+                             "Promeni stanje izvora u Biblioteci brendova ako to više ne važi.", 409)
+    try:
+        data, w, hh = images.download_image(raw_img)
+    except images.ImageRejected as e:
+        refused = re.search(r"\b(401|403|429|503)\b|odbija|zaštit", str(e))
+        raise PhotoLinkError(f"Fotografija nije preuzeta: {e}." + (
+            " Studio ne zaobilazi zaštitu sajta; sačuvaj je sa stranice i dodaj „Sa računara“ kao tuđu fotografiju "
+            "sa adresom izvora." if refused else "")) from e
+    alt_on_page, title = "", ""
+    if page:   # the page's own words about this photo (one normal request; a refusal only means fewer words)
+        try:
+            body, _, final = images._get(raw_page, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
+            pg = page_images.read(body.decode("utf-8", "replace"), final)
+            title = pg.get("title") or ""
+            key = raw_img.split("?")[0]
+            alt_on_page = next((im.get("alt") or im.get("card") or "" for im in pg["images"] if im["url"].split("?")[0] == key), "")
+        except Exception:  # noqa: BLE001
+            pass
+    label = f"{(prod or {}).get('brand') or ''} {(prod or {}).get('name') or ''}".strip()
+    identity, ident_note = "", ""
+    if prod:
+        ident = product_match.Identity(product_match.product_fields(prod))
+        j = product_match.judge(ident, alt_on_page, "", f"{title} {urlsplit(page).path if page else ''}", product_page=bool(page),
+                                file_text=product_sources._file_words(raw_img))
+        if j["level"] == "pogresno":
+            raise PhotoLinkError(f"Fotografija prikazuje drugi proizvod: {j.get('reason') or ''}", 409)
+        if j["level"] == "tacno":
+            identity, ident_note = "tacno", "adresa i stranica navode baš ovaj proizvod"
+        elif confirm_identity:
+            identity, ident_note = "vlasnica", "vlasnica je potvrdila da je na fotografiji baš ovaj proizvod"
+        else:
+            raise PhotoLinkError(f"Iz adrese i stranice se ne vidi da je na fotografiji baš „{label}“ "
+                                 f"({j.get('reason') or 'nema naziva proizvoda'}). Pošalji i stranicu proizvoda, ili potvrdi da je to taj proizvod.", 409)
+    cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else ""
+    art_key = inline_art.category_key(cat or "", v["headline"] or "", prods)
+    r = inline_art.prepare_inline(data, {"rights": rights, "alt": alt_on_page, "page_title": title}, label or v["headline"],
+                                  theme=f"{v['headline']} {cat or ''}", key=f"{img_url}", art=art_key)
+    if not r["ok"]:
+        raise PhotoLinkError(f"Nina je proverila fotografiju i ne stavlja je u tekst: {r['why']}.")
+    where = placement.strip() or (old["placement"] if old else "")
+    if not where and prod:
+        slot = next((x for x in _product_slots(v, photo_review.headings(v.get("body_md"))) if x["alt_text"] == label), None)
+        where = (slot or {}).get("after_heading") or ""
+    if not old and where:
+        there = db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
+                          and format in ('web_inline', 'web_embed') and placement = %s order by sort""", [article_id, where])
+        if any(photo_review.by_owner(x) for x in there):
+            raise PhotoLinkError(f"Na kraju odeljka „{where.removeprefix('¶ ')}“ već je tvoja fotografija: izaberi drugi "
+                                 "odeljak ili prvo ukloni tu fotografiju.", 409)
+        # PR 64 review: her photo takes the place of Nina's there (a catalogue photo, an AI illustration, an embed)
+        old = there[0] if there else None
+        if len(there) > 1:
+            db.exec("update visual_assets set active = false where id = any(%s)", [[x["id"] for x in there[1:]]])
+    sort = old["sort"] if old else (db.val("""select coalesce(max(sort), 0) + 1 from visual_assets where article_id = %s and active
+                                              and social_post_id is null and format in ('web_inline', 'web_embed')""", [article_id]))
+    src = {"image_url": img_url, "page_url": page or img_url, "publisher": host, "host": host}
+    if old and not db.one("update visual_assets set active = false where id = %s and active returning id", [old["id"]]):
+        raise PhotoLinkError("Fotografija koju menjaš je u međuvremenu promenjena.", 409)
+    row = _save_inline(article_id, sort, r["data"], r["w"], r["h"], origin="source_image", alt=label or (v["headline"] or ""),
+                       caption=label, placement=where, run_id=None, source=src, composition=r["composition"],
+                       original=r["original"],
+                       report={"from": photo_review.OWNER_LINK, "identity": identity or "bez_proizvoda", "identity_note": ident_note})
+    db.audit("user" if user_id else "system", str(user_id or "studio"), "inline_photo.from_url", "article", article_id,
+             {"asset_id": str(row["id"]), "image_url": img_url, "identity": identity, "stylized": bool(r["composition"])})
+    qc = visual_qc.check(article_id, v, None, art_key)
+    visual_qc.save(article_id, qc)
+    return {"ok": True, "asset_id": str(row["id"]), "placement": where, "stylized": bool(r["composition"]),
+            "identity": identity, "note": r["note"] or "", "qc": qc["summary"],
+            "replaced_id": str(old["id"]) if old else ""}
+
+
+def _illustrations_made(article_id: str) -> int:
+    """How many of Cliché's illustrations the text already has: the next one gets another view."""
+    return int(db.val("""select count(*) from visual_assets where article_id = %s and active and social_post_id is null
+                         and format = 'web_inline' and caption = %s""", [article_id, inline_art.AI_CAPTION]) or 0)
+
+
+def _kept_illustration(article_id: str, placement: str, taken: set[str]) -> str:
+    """The id of Cliché's AI illustration that already stands in this place (not yet kept for another place), or ""."""
+    rid = db.val("""select id from visual_assets where article_id = %s and active and social_post_id is null and format = 'web_inline'
+                    and caption = %s and coalesce(placement, '') = %s and not (id::text = any(%s)) order by sort limit 1""",
+                 [article_id, inline_art.AI_CAPTION, placement or "", list(taken)])
+    return str(rid) if rid else ""
+
+
+def _ig_first(article_id: str, sort: int, s: dict, c: dict | None, *, alt: str, caption: str, placement: str,
+              run_id) -> dict | None:
+    """Owner 2026-12-29: the brand's own Instagram post of exactly this product (an editorial or campaign photo) comes
+    before a stylized catalogue packshot."""
+    if not c or c.get("kind") != "image" or c.get("person") or s.get("source") != "product" \
+            or (c.get("look") or {}).get("look") != "katalog":
+        return None
+    return _instagram_embed(article_id, sort, s, alt=alt, caption=caption, placement=placement, run_id=run_id)
+
+
+def _place_fallback(article_id: str, sort: int, *, product: dict | None, alt: str, placement: str, run_id, level: str,
+                    art_key: str, palette, notes: list[str], status: dict, why: str) -> dict | None:
+    """Owner 2026-12-29: a place in the text without a good photo, in this order: the brand's official Instagram post
+    of exactly that product, then Cliché's own AI editorial illustration of the topic (marked as such, no product,
+    needs no third-party permission), then an unresolved place, reported as such."""
+    place = alt or placement or "fotografija u tekstu"
+    if product:
+        emb = _instagram_embed(article_id, sort, {"source": "product", "product": product}, alt=alt, caption="",
+                               placement=placement, run_id=run_id)
+        if emb:
+            notes.append(f"Za „{place}“ je ugrađena objava sa zvaničnog Instagram naloga brenda (ostaje na Instagramu).")
+            status["ok"].append({"place": place, "how": "Instagram objava brenda"})
+            return emb
+    if _ai_ok(level):
+        data, origin = _ai_image(inline_art.illustration_prompt(art_key, _illustrations_made(article_id)), run_id, INLINE_SIZE, _ai_quality("inline", level),
+                                 model=_ai_model("inline"), palette=palette, style=None, role="inline")
+        if data is not None:
+            data, w, h = images.normalize(data)
+            d = inline_art.direction(art_key)
+            row = _save_inline(article_id, sort, data, w, h, origin=origin or "placeholder",
+                               alt=f"AI ilustracija ({d['kategorija']})", caption=inline_art.AI_CAPTION, placement=placement,
+                               run_id=run_id)
+            notes.append(f"Za „{place}“ nije bilo odgovarajuće fotografije ({why}): stavljena je Cliché AI ilustracija teme, "
+                         "označena kao AI, bez konkretnog proizvoda.")
+            status["ok"].append({"place": place, "how": "AI ilustracija (Cliché)"})
+            return row
+    status["unresolved"].append({"place": place, "why": why or "nije nađena odgovarajuća fotografija",
+                                 **({"product": f"{product.get('brand') or ''} {product.get('name') or ''}".strip()} if product else {})})
+    return None
+
+
 def _restyle_existing(article_id: str, asset: dict, sort: int, *, theme: str, key: str, run_id: str | None,
-                      brand: str = "") -> dict:
+                      brand: str = "", person: bool = False) -> dict:
     """A catalogue photo that already stands in the text, stylized from its own saved file (free: no download, no AI).
     Only a photo of Nina's, from a source whose recorded terms allow editing. {"ok", "note"} or {"ok": False, "why"}."""
     if photo_review.by_owner(asset) or not asset.get("storage_path") or asset.get("composition"):
@@ -1899,7 +2080,13 @@ def _restyle_existing(article_id: str, asset: dict, sort: int, *, theme: str, ke
     page = asset.get("source_page_url") or ""
     rights = cover.source_rights(page, brand) if asset.get("third_party") else {}
     stock = asset.get("origin") == "stock_photo"
-    r = inline_art.prepare_inline(data, {"rights": rights, "stock": stock, "person": bool((asset.get("render_report") or {}).get("person"))}, asset.get("alt_text") or "", theme=theme,
+    person = person or bool((asset.get("render_report") or {}).get("person"))
+    if person:   # owner 2026-12-29: a campaign photo of a person stays as it is, never cut onto a new scene
+        if not (asset.get("render_report") or {}).get("person"):   # remembered, so later checks don't call it a catalogue photo
+            db.exec("""update visual_assets set render_report = coalesce(render_report, '{}'::jsonb) || '{"person": true}'::jsonb
+                       where id = %s""", [asset["id"]])
+        return {"ok": False, "person": True, "why": "na fotografiji je osoba (kampanjski kadar): ostaje kakva jeste"}
+    r = inline_art.prepare_inline(data, {"rights": rights, "stock": stock, "person": person}, asset.get("alt_text") or "", theme=theme,
                                   key=f"{asset.get('alt_text')}|{asset.get('content_hash')}", art=key)
     if not r["ok"]:
         return r
@@ -1912,9 +2099,10 @@ def _restyle_existing(article_id: str, asset: dict, sort: int, *, theme: str, ke
 
 
 def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger: str, user_id: str | None,
-          execution_id: str | None, problems: list[str], remark: str = "") -> dict[str, str]:
-    """The Designer looks at the previews and picks a photo per slot (or none). One small call with low-detail images."""
-    offered = sorted({i for ids in per_slot.values() for i in ids if by_id[i]["kind"] == "image"})
+          execution_id: str | None, problems: list[str], remark: str = "", looks: list[str] | None = None) -> dict[str, str]:
+    """The Designer looks at the previews and picks a photo per slot (or none). One small call with low-detail images.
+    looks (owner 2026-12-29): photos already in the text that only need her look (is it a person?), in the same call."""
+    offered = sorted({i for ids in per_slot.values() for i in ids if by_id[i]["kind"] == "image"} | set(looks or []))
     if not offered:
         return {}
     product_text = any(s["source"] == "product" or s.get("product_text") for s in slots)
@@ -1942,6 +2130,8 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
                          "Ne koristi model_tacan za drugi model, generaciju ili dokazano drugu varijantu. 'slican' je drugi model ili varijanta; 'nesigurno' kada ne možeš da proceniš. "
                          "Upiši person=true samo kada je na izabranoj fotografiji osoba (model, kampanjski ili modni kadar); "
                          "predmet sam na pozadini (torba, cipele, nakit, sat, bočica) je person=false. "
+                         "U listu people upiši candidate_id SVIH ponuđenih fotografija na kojima je osoba (model, kampanjski "
+                         "ili modni kadar), i onih koje nisi izabrala. "
                          "Stari idealni opis kadra nije uslov: bitno je da fotografija verno prikazuje stvarni predmet. Dozvolu vlasnica potvrđuje kasnije; ne odbacuj predlog samo zato što još nije upisana. "
                          "Za lokacije biraj stvarni enterijer ili eksterijer baš te lokacije, nikad filmski plakat ili generičku salu."
                          + (" Kandidat koji počinje sa „e“ je fotografija koja već stoji u tekstu: izaberi je kada i dalje odgovara, "
@@ -1955,6 +2145,9 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
                         images=[(i, by_id[i]["preview"]) for i in offered], schema_override=PICK_SCHEMA,
                         mock_context={"pick": True, "per_slot": per_slot, "offered": offered}, workflow_execution_id=execution_id)
         raw = res.output.get("picks", [])
+        for i in res.output.get("people") or []:
+            if isinstance(i, str) and i in by_id:
+                by_id[i]["person"] = True
     except Exception as e:  # noqa: BLE001 - owner 2026-12-17: without a look nothing is taken (never "the first one")
         problems.append(f"izbor fotografija nije uspeo, nijedna fotografija nije uzeta: {str(e)[:120]}")
         for s in slots:
@@ -2404,11 +2597,53 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
         old = found["cover"] if s["slot"] == "featured" and not found["cover_drop"] else (s.get("replaces") or {}).get("asset")
         if old and not (s["slot"] == "featured" and (old.get("composition") or {}).get("style") in ("p1", "p2", "p3")):
             _existing_candidate(s, old, by_id, per_slot)
+    # owner 2026-12-29: a catalogue photo she asked about that has no place of its own in this round is looked at in
+    # the same call (is it a person's campaign photo?) before anything is done with it
+    handled = {str(s["replaces"]["asset"]["id"]) for s in slots if s.get("replaces")}
+    leftovers, looks = [], []
+    for n, f in enumerate(fl for fl in flagged if fl.get("catalogue") and not fl["drop"] and str(fl["asset"]["id"]) not in handled):
+        cid = f"k{n + 1}"
+        try:
+            data = storage.read(f["asset"]["storage_path"])
+            by_id[cid] = {"id": cid, "kind": "image", "existing": True, "preview": images.thumbnail(data),
+                          "alt": f["asset"].get("alt_text") or "", "look": inline_art.look(data),
+                          "publisher": "fotografija koja već stoji u tekstu"}
+            looks.append(cid)
+        except Exception:  # noqa: BLE001 - a file that can't be read is handled without a look
+            cid = ""
+        leftovers.append((f, cid))
+    # PR 62 review nit: an older catalogue-looking photo with nothing new to compare it with is looked at too, so a
+    # person's campaign shot from before Nina marked people is never cut out by the restyle
+    for s_ in slots:
+        f = s_.get("replaces")
+        cid = f"e{s_['slot']}"
+        if f and f.get("catalogue") and not f["drop"] and cid not in by_id and f["asset"].get("storage_path"):
+            try:
+                data = storage.read(f["asset"]["storage_path"])
+                by_id[cid] = {"id": cid, "kind": "image", "existing": True, "preview": images.thumbnail(data),
+                              "alt": f["asset"].get("alt_text") or "", "look": inline_art.look(data),
+                              "publisher": "fotografija koja već stoji u tekstu"}
+                looks.append(cid)
+            except Exception:  # noqa: BLE001
+                pass
     picks = _pick(slots, by_id, per_slot, art, trigger=trigger, user_id=user_id, execution_id=execution_id, problems=problems,
-                  remark=remark)
+                  remark=remark, looks=looks)
     off = [f["asset"] for f in flagged if f["drop"]]
     top = max([x["sort"] for x in keep + [f["asset"] for f in flagged]] or [0])
     added = stayed = 0
+    status: dict = {"ok": [], "unresolved": []}
+    products = (v.get("extra") or {}).get("products") or []
+
+    def product_of(label: str) -> dict:
+        return next((p for p in products if isinstance(p, dict) and label
+                     and label == f"{p.get('brand') or ''} {p.get('name') or ''}".strip()), {})
+
+    kept_ai: set[str] = set()
+
+    def fallback(sort: int, *, product: dict | None, alt: str, placement: str, why: str) -> bool:
+        return _place_fallback(article_id, sort, product=product or None, alt=alt, placement=placement, run_id=run_id,
+                               level=level, art_key=art_key, palette=o.get("palette"), notes=notes, status=status,
+                               why=why) is not None
     for s in slots:
         if s["slot"] == "featured":
             continue
@@ -2417,11 +2652,16 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
         c = by_id.get(picks.get(s["slot"], ""))
         alt, caption = _photo_label(c, alt, caption)
         sort = f["asset"]["sort"] if f else top + 1 + s["n"]
+        place = alt or heading
         if c and not c.get("existing"):
             try:
                 if c["kind"] == "instagram":
                     _save_embed(article_id, sort, c, alt=alt, caption=caption, placement=heading, run_id=run_id)
-                    placed = {"note": ""}
+                    placed = {"note": "", "how": "Instagram objava"}
+                elif _ig_first(article_id, sort, s, c, alt=alt, caption=caption, placement=heading, run_id=run_id):
+                    placed = {"note": f"Za „{place}“ je zvanična Instagram objava brenda imala prednost pred kataloškom "
+                                      "fotografijom (kataloška ostaje među predlozima).", "how": "Instagram objava brenda"}
+                    picks.pop(s["slot"], None)
                 else:
                     c, placed = _first_good(c, s, picks, by_id, per_slot, alt or c.get("alt", ""), theme=theme, key=art_key)
                     if placed:
@@ -2429,9 +2669,11 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
                                      origin="stock_photo" if c.get("stock") else "source_image", alt=alt or c.get("alt", ""),
                                      caption=caption, placement=heading, run_id=run_id, source=c, composition=placed["composition"],
                                      original=placed["original"])
+                        placed["how"] = "stilizovana fotografija proizvoda" if placed["composition"] else "editorial fotografija"
                 if placed:
                     if placed["note"]:
                         notes.append(placed["note"])
+                    status["ok"].append({"place": place, "how": placed["how"]})
                     added += 1
                     if f:
                         off.append(f["asset"])
@@ -2439,17 +2681,33 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
                 c = None
             except Exception as e:  # noqa: BLE001
                 problems.append(f"{c.get('host')}: {str(e)[:100]}")
-        # owner 2026-12-28: a catalogue photo already in the text with nothing better found is stylized itself, when its
-        # source allows editing (the product is not changed); otherwise it stays, and the note says why
+        if c and c.get("existing") and f and not f.get("catalogue"):
+            stayed += 1   # she keeps the photo that is there: it is the better one
+            continue
+        # owner 2026-12-28/29: a catalogue photo already in the text with nothing better found is stylized itself, when its
+        # source allows editing (the product is not changed); otherwise another source, the brand's Instagram post or
+        # Cliché's AI illustration takes the place; an unchanged catalogue photo is never a finished revision
         if f and f.get("catalogue"):
-            if (made := _restyle_existing(article_id, f["asset"], sort, theme=theme, key=art_key, run_id=run_id,
-                                           brand=(s.get("product") or {}).get("brand") or "")) and made.get("ok"):
+            ecand = by_id.get(f"e{s['slot']}") or {}
+            made = _restyle_existing(article_id, f["asset"], sort, theme=theme, key=art_key, run_id=run_id,
+                                     brand=(s.get("product") or {}).get("brand") or "", person=bool(ecand.get("person")))
+            if made.get("ok"):
                 notes.append(made["note"])
+                status["ok"].append({"place": place, "how": "stilizovana fotografija proizvoda"})
                 added += 1
                 off.append(f["asset"])
                 continue
-            notes.append(f"„{f['asset']['alt_text']}“ i dalje ima kataloški izgled: {(made or {}).get('why') or 'nije moguće stilizovati'}; "
-                         "pogledaj predloge ili dodaj editorial fotografiju.")
+            if made.get("person"):
+                status["ok"].append({"place": place, "how": "kampanjski kadar osobe (ostaje)"})
+                stayed += 1
+                continue
+            why = (made or {}).get("why") or s.get("why") or "nije moguće stilizovati"
+            if fallback(sort, product=s.get("product") if product_text else None, alt=alt, placement=heading, why=why):
+                added += 1
+                off.append(f["asset"])
+                continue
+            notes.append(f"NEREŠENO: „{f['asset']['alt_text']}“ i dalje ima kataloški izgled ({why}); fotografija privremeno ostaje, "
+                         "a mesto nije rešeno: dodaj editorial fotografiju (i preko direktnog linka) ili je ukloni.")
             stayed += 1
             continue
         # nothing better was found, or she prefers the one that is there. A new AI picture replaces an AI picture only
@@ -2458,16 +2716,23 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
         if f and not again:
             stayed += 1
             continue
-        if product_text and _instagram_embed(article_id, sort, s, alt=alt, caption=caption, placement=heading, run_id=run_id):
-            notes.append(f"Za „{alt}“ je ugrađena objava sa zvaničnog Instagram naloga brenda (ostaje na Instagramu).")
-            added += 1
-            if f:
-                off.append(f["asset"])
+        if product_text and not f and not remark and (kept := _kept_illustration(article_id, heading, kept_ai)):
+            # PR 64 review: Cliché's illustration already stands there and nothing real was found: it stays (no new paid
+            # picture with the same prompt); a new one only when she writes what is wrong with it
+            kept_ai.add(kept)
+            status["ok"].append({"place": place, "how": "AI ilustracija (Cliché), ostaje dok se ne nađe stvarna fotografija"})
+            stayed += 1
             continue
         if product_text:
-            why = s.get("why") or ("dizajnerka nije našla dovoljno dobru među ponuđenim" if per_slot.get(s["slot"]) else "")
-            notes.append(f"Za „{alt}“ nije nađena potvrđena fotografija" + (f" ({why})" if why else "")
-                         + "; pogledaj predloge ili je dodaj pre odobravanja.")
+            why = s.get("why") or ("dizajnerka nije našla dovoljno dobru među ponuđenim" if per_slot.get(s["slot"]) else
+                                   "nije nađena potvrđena fotografija proizvoda")
+            if fallback(sort, product=s.get("product"), alt=alt, placement=heading, why=why):
+                added += 1
+                if f:
+                    off.append(f["asset"])
+                continue
+            notes.append(f"NEREŠENO: za „{alt}“ nije nađena potvrđena fotografija ({why}); pogledaj predloge ili je dodaj "
+                         "(i preko direktnog linka) pre odobravanja.")
             continue
         if _ai_ok(level) and bi.get("image_prompt"):
             prompt = inline_art.ai_prompt(bi["image_prompt"], art_key)
@@ -2479,34 +2744,40 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
             if data is not None:
                 data, w, h = images.normalize(data)
                 _save_inline(article_id, sort, data, w, h, origin=origin or "placeholder", alt=alt, caption=caption, placement=heading, run_id=run_id)
+                status["ok"].append({"place": place, "how": "AI fotografija (Cliché)"})
                 added += 1
                 if f:
                     off.append(f["asset"])
                 continue
         if f:
             stayed += 1
-    # reviewer 2026-12-28: every catalogue photo she asked about is handled, also one that had no place of its own in
-    # this round (a second photo of a product that already has a good one, or a photo outside the plan): it is stylized
-    # from its own file when its source allows it, or it stays and the note names it
-    handled = {str((s.get("replaces") or {}).get("asset", {}).get("id")) for s in slots if s.get("replaces")}
-    for f in flagged:
-        if not f.get("catalogue") or f["drop"] or str(f["asset"]["id"]) in handled:
-            continue
-        prod = next((p for p in ((v.get("extra") or {}).get("products") or []) if isinstance(p, dict)
-                     and f["product"] and f["product"] == f"{p.get('brand') or ''} {p.get('name') or ''}".strip()), {})
+        else:
+            status["unresolved"].append({"place": place, "why": "nije napravljena (budžet ili AI nije uspeo)"})
+    # every catalogue photo she asked about is handled, also one that had no place of its own in this round
+    for f, cid in leftovers:
+        prod = product_of(f["product"])
+        place = f["asset"]["alt_text"] or f["asset"]["placement"] or "fotografija u tekstu"
         made = _restyle_existing(article_id, f["asset"], f["asset"]["sort"], theme=theme, key=art_key, run_id=run_id,
-                                 brand=prod.get("brand") or "")
+                                 brand=prod.get("brand") or "", person=bool((by_id.get(cid) or {}).get("person")))
         if made.get("ok"):
             notes.append(made["note"])
+            status["ok"].append({"place": place, "how": "stilizovana fotografija proizvoda"})
+            added += 1
+            off.append(f["asset"])
+        elif made.get("person"):
+            status["ok"].append({"place": place, "how": "kampanjski kadar osobe (ostaje)"})
+            stayed += 1
+        elif fallback(f["asset"]["sort"], product=prod or None, alt=f["asset"]["alt_text"] or "",
+                      placement=f["asset"]["placement"] or "", why=made.get("why") or "nije moguće stilizovati"):
             added += 1
             off.append(f["asset"])
         else:
-            notes.append(f"„{f['asset']['alt_text']}“ i dalje ima kataloški izgled: {made.get('why') or 'nije moguće stilizovati'}; "
-                         "pogledaj predloge ili dodaj editorial fotografiju.")
+            notes.append(f"NEREŠENO: „{place}“ i dalje ima kataloški izgled ({made.get('why') or 'nije moguće stilizovati'}); "
+                         "fotografija privremeno ostaje: dodaj editorial fotografiju ili je ukloni.")
             stayed += 1
     # a product text whose AI or general pictures now have real photos beside them no longer needs them
     if product_text and added:
-        off += [f["asset"] for f in flagged if not f["product"] and not f["drop"]]
+        off += [f["asset"] for f in flagged if not f["product"] and not f["drop"] and str(f["asset"]["id"]) not in kept_ai]
     if off:
         db.exec("update visual_assets set active = false where id = any(%s)", [list({x["id"] for x in off})])
     cover_note, cover_changed = _improve_cover(a, v, art, found, need_cover, slots, picks, by_id, o, run_id, level, cat_names, notes, problems)
@@ -2527,6 +2798,9 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
             "products_searched": found["products"], "image_research_problems": [photo_checks.scrub_text(x) for x in problems[:8]]}
     if run_id and spec_old.get("palette") and not cover_changed:   # the kept cover keeps its look on the social cards too
         spec["palette"] = spec_old["palette"]
+    qc = visual_qc.check(article_id, v, status, art_key)   # owner 2026-12-29: Nina checks before the owner sees it
+    notes.insert(1, qc["summary"])
+    visual_qc.save(article_id, qc)
     _finish_design(article_id, spec, " ".join(notes), move_state, cover_note)
     return {"run_id": run_id, "kept": kept, "added": added, "cover_changed": cover_changed}
 
@@ -2749,6 +3023,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         notes.append(NO_COVER_NOTE)
 
     inline: list[dict] = []
+    status: dict = {"ok": [], "unresolved": []}
     for s in slots:
         if s["slot"] == "featured":
             continue
@@ -2756,8 +3031,16 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         heading, alt, caption = (bi.get("after_heading") or "").strip(), bi.get("alt_text") or "", (bi.get("caption") or "")[:200]
         c = by_id.get(picks.get(s["slot"], ""))
         alt, caption = _photo_label(c, alt, caption)
+        place = alt or heading
         if c and c["kind"] == "instagram":
             inline.append(_save_embed(article_id, n, c, alt=alt, caption=caption, placement=heading, run_id=res.run_id))
+            status["ok"].append({"place": place, "how": "Instagram objava"})
+            continue
+        if c and (emb := _ig_first(article_id, n, s, c, alt=alt, caption=caption, placement=heading, run_id=res.run_id)):
+            inline.append(emb)   # owner 2026-12-29: the brand's own post before a stylized catalogue packshot
+            picks.pop(s["slot"], None)
+            notes.append(f"Za „{place}“ je zvanična Instagram objava brenda imala prednost pred kataloškom fotografijom.")
+            status["ok"].append({"place": place, "how": "Instagram objava brenda"})
             continue
         if c:
             try:
@@ -2769,18 +3052,21 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
                                                composition=placed["composition"], original=placed["original"]))
                     if placed["note"]:
                         notes.append(placed["note"])
+                    status["ok"].append({"place": place, "how": "stilizovana fotografija proizvoda" if placed["composition"]
+                                         else "editorial fotografija"})
                     continue
             except Exception as e:  # noqa: BLE001
                 problems.append(f"{c.get('host')}: {str(e)[:100]}")
-        if bi.get("source") == "product" and (emb := _instagram_embed(article_id, n, s, alt=alt, caption=caption, placement=heading,
-                                                                      run_id=res.run_id)):
-            inline.append(emb)
-            notes.append(f"Za „{alt}“ je ugrađena objava sa zvaničnog Instagram naloga brenda (ostaje na Instagramu).")
-            continue
-        if bi.get("source") == "product":   # AI never draws a brand's product: the place stays for the owner's photo
-            why = s.get("why") or ("dizajnerka nije našla dovoljno dobru među ponuđenim" if per_slot.get(s["slot"]) else "")
-            notes.append(f"Za „{alt}“ nije nađena dobra fotografija na stranici proizvoda"
-                         + (f" ({why})" if why else "") + "; dodaj je pre odobravanja.")
+        if bi.get("source") == "product":   # AI never draws a brand's product: Instagram, an AI illustration of the topic, or unresolved
+            why = s.get("why") or ("dizajnerka nije našla dovoljno dobru među ponuđenim" if per_slot.get(s["slot"]) else
+                                   "nije nađena potvrđena fotografija proizvoda")
+            row = _place_fallback(article_id, n, product=s.get("product"), alt=alt, placement=heading, run_id=res.run_id,
+                                  level=level, art_key=art_key, palette=o.get("palette"), notes=notes, status=status, why=why)
+            if row is not None:
+                inline.append(row)
+            else:
+                notes.append(f"NEREŠENO: za „{alt}“ nije nađena dobra fotografija ({why}); dodaj je (i preko direktnog linka) "
+                             "pre odobravanja.")
             continue
         # nothing fitting from the brand or the free library: AI, last
         if not _ai_ok(level):
@@ -2800,6 +3086,7 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
         data, w, h = images.normalize(data)
         inline.append(_save_inline(article_id, n, data, w, h, origin=origin or "placeholder", alt=alt, caption=caption,
                                    placement=heading, run_id=res.run_id))
+        status["ok"].append({"place": place, "how": "AI fotografija (Cliché)"})
 
     if hw:
         inline += _save_sign_shots(article_id, hw, sign_shots, res.run_id)
@@ -2812,6 +3099,10 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
             "picks": picks, "image_research_problems": [photo_checks.scrub_text(x) for x in problems[:8]],
             "cover_missing": asset is None, "products_searched": [x for x, _ in photo_review.product_labels(v)] if a["kind"] == "article" else []}
     photo_review.save(article_id, slots, by_id, per_slot, picks, res.run_id)
+    if a["kind"] == "article":   # owner 2026-12-29: Nina checks the visuals before the owner sees them
+        qc = visual_qc.check(article_id, v, status, art_key)
+        notes.insert(0, qc["summary"])
+        visual_qc.save(article_id, qc)
     _finish_design(article_id, spec, " ".join(notes), move_state)
     if not mine:
         _keep_social_photo(article_id, photo if asset is not None else None, photo_source)

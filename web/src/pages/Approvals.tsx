@@ -8,6 +8,7 @@ import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { PhotoCandidates } from "../components/PhotoCandidates";
 import { InstagramMedia } from "../components/InstagramMedia";
+import { InstagramStatus, PhotoFromLink, VisualQc } from "../components/NinaVisuals";
 import { PhotoTestButton } from "../components/PhotoTest";
 import { Citations, ProductLinks } from "../components/ProductLinks";
 import { RevisionButton, RevisionNotes } from "../components/Revision";
@@ -85,6 +86,7 @@ export function ApprovalDetail() {
             ["qc", t("qc")], ["versions", `${t("versions")} (${data.versions.length})`], ["log", "Istorija"]]} />
           {tab === "preview" && <article className="card p-5 md:p-8">
             {art.meta?.visual_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Slike:</b> {art.meta.visual_note}</div>}
+            {art.kind === "article" && <VisualQc qc={art.meta?.visual_qc} />}
             {primary && <div className="mb-6"><img src={primary.url} className="w-full rounded-xl border border-[var(--color-line)]" alt={primary.alt_text} /><ThirdPartyNote a={primary} /></div>}
             <div className="kicker mb-2">{art.category || "Cliché"}</div>
             <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
@@ -97,10 +99,13 @@ export function ApprovalDetail() {
               replace={can(u, "edit_content") && !["published", "publishing"].includes(art.state)
                 ? (assetId) => <InlinePhoto id={id!} body={v.body_md} replaceId={assetId} onDone={refresh} /> : undefined} /></div>
             {can(u, "edit_content") && !["published", "publishing"].includes(art.state) &&
-              <div className="mt-3"><InlinePhoto id={id!} body={v.body_md} onDone={refresh} /></div>}
+              <div className="mt-3 flex flex-wrap gap-2 items-start"><InlinePhoto id={id!} body={v.body_md} onDone={refresh} />
+                {art.kind === "article" && <PhotoFromLink id={id!} products={extra.products || []}
+                  heads={(v.body_md || "").split("\n").filter((l: string) => /^#{2,4}\s/.test(l)).map((l: string) => l.replace(/^#{2,4}\s+/, "").trim())} onDone={refresh} />}</div>}
             {can(u, "edit_content") && !["published", "publishing"].includes(art.state) &&
               <PhotoCandidates id={id!} list={data.photo_candidates} onDone={refresh} />}
             {art.kind === "article" && <InstagramMedia list={data.instagram_media} canDecide={canApprove} onDone={refresh} />}
+            {art.kind === "article" && canApprove && <InstagramStatus />}
             {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
