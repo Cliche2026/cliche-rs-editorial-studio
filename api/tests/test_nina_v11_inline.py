@@ -239,13 +239,38 @@ def test_her_photo_without_a_product_is_never_dropped_by_the_next_revision(monke
     assert not any(x["drop"] for x in photo_review.audit(a, v)["flagged"])
 
 
-def test_a_section_with_a_photo_is_not_doubled(monkeypatch):
+def test_her_link_takes_the_place_of_ninas_catalogue_photo_or_illustration_but_not_of_her_own(api, monkeypatch):
+    """Review round 2, A: the section with Nina's failed catalogue photo (or AI illustration) is exactly where her photo
+    is needed: it replaces it. A photo she put in herself is never replaced this way."""
     aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
-    _asset(aid, "Lumina Volume Noir maskara", scene_jpeg(1600, 1067, (120, 60, 70)), placement="Volume Noir maskara")
-    _link(monkeypatch, scene_jpeg(1600, 1067))
+    cat = _asset(aid, "Lumina Volume Noir maskara", packshot(), placement="Volume Noir maskara")
+    ill = _asset(aid, "AI ilustracija (beauty)", scene_jpeg(1600, 1067, (60, 90, 60)), origin="ai_generated", placement="Curl Lift maskara")
+    _link(monkeypatch, scene_jpeg(1600, 1067, (110, 50, 60)))
+    r = api.post(f"/api/articles/{aid}/inline-photos/from-url", json={"image_url": IMG, "page_url": PAGE,
+                                                                       "product": "Lumina Volume Noir maskara"})
+    assert r.status_code == 200, r.text
+    assert r.json()["replaced_id"] == cat
+    r = h.place_from_url(aid, IMG, page_url=PAGE, placement="Curl Lift maskara")
+    assert r["replaced_id"] == ill
+    active = {str(x["id"]) for x in _inline(aid)}
+    assert cat not in active and ill not in active and len(active) == 2
+    own = r["asset_id"]   # now hers: a second link to that section does not push it out
     with pytest.raises(h.PhotoLinkError) as e:
-        h.place_from_url(aid, IMG, page_url=PAGE, product="Lumina Volume Noir maskara")
-    assert e.value.status == 409 and "Zameni sliku" in str(e.value)
+        h.place_from_url(aid, IMG, page_url=PAGE, placement="Curl Lift maskara")
+    assert e.value.status == 409 and "tvoja fotografija" in str(e.value) and own in {str(x["id"]) for x in _inline(aid)}
+
+
+def test_without_a_product_a_refused_source_on_that_host_still_counts(monkeypatch):
+    """Review round 2, B: a real refused row in the brand library, no product chosen."""
+    from psycopg.types.json import Jsonb as _J
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    b = db.val("insert into brands(name, norm_name) values ('Lumina V11', 'luminav11') returning id")
+    db.exec("""insert into brand_sources(brand_id, host, path_prefix, rights_status, rights, url)
+               values (%s, 'refused-v11.example.com', '', 'odbijeno', %s, 'https://refused-v11.example.com/')""", [b, _J({})])
+    monkeypatch.setattr(images, "download_image", lambda url: pytest.fail("ne preuzima se"))
+    with pytest.raises(h.PhotoLinkError) as e:
+        h.place_from_url(aid, "https://refused-v11.example.com/m/a.jpg", page_url="https://refused-v11.example.com/a", placement="Kraj")
+    assert e.value.status == 409 and "odbijen" in str(e.value)
 
 
 def test_a_photo_that_is_too_small_does_not_talk_about_protection(monkeypatch):
@@ -259,12 +284,12 @@ def test_a_photo_that_is_too_small_does_not_talk_about_protection(monkeypatch):
 def test_the_instagram_check_never_shows_the_token(monkeypatch):
     """Point 2: Meta's message or an exception may carry the token; the real value and token-looking text are masked."""
     from app.adapters import base
-    tok = "EAAGm0PX4ZCpsBAKexampletoken1234567890"
+    tok = "EAAGm0PX4ZCpsBAK" + "x9_-Zq" * 26   # longer than 40, with characters the EA… rule does not cover
     monkeypatch.setattr(base, "integration", lambda name: {"mode": "live", "config": {"ig_user_id": "17841"}})
     monkeypatch.setattr(base, "secret", lambda name: tok)
     monkeypatch.setattr(brand_media, "_meta", lambda: ("v24.0", "17841", tok))
     r = brand_media.connection_status(call=lambda: _R(400, {"error": {"code": 190, "message": f"Malformed access token {tok}"}}))
-    assert tok not in str(r) and tok[:12] not in str(r)
+    assert tok not in str(r) and tok[:12] not in str(r) and tok[40:80] not in str(r)
 
     def boom():
         raise RuntimeError(f"failed https://graph.facebook.com/v24.0/1?fields=username&access_token={tok}")
@@ -272,7 +297,7 @@ def test_the_instagram_check_never_shows_the_token(monkeypatch):
     assert tok not in str(r) and "access_token=…" in r["detail"]
     answers = iter([_R(200, {"username": "cliche.rs"}), _R(400, {"error": {"message": f"Invalid token {tok[:30]}"}})])
     r = brand_media.connection_status(call=lambda: next(answers))
-    assert tok[:30] not in str(r)
+    assert tok[:30] not in str(r) and tok[30:] not in str(r)
 
 
 def test_an_ai_illustration_is_not_paid_again_in_the_next_revision(monkeypatch):

@@ -69,9 +69,13 @@ def _clean_detail(text: str, tok: str) -> str:
     first, then anything that looks like an access token or a secret parameter), cut after cleaning."""
     from . import photo_checks
     text = text or ""
-    for t in {tok, (tok or "")[:40]} - {""}:
-        if len(t) >= 8:
-            text = text.replace(t, "…")
+    if tok and len(tok) >= 8:   # the whole token first, then any long piece of it (a message may cut it)
+        text = text.replace(tok, "…")
+        for n in (40, 24, 16):
+            for i in range(0, max(1, len(tok) - n + 1)):
+                piece = tok[i:i + n]
+                if len(piece) == n and piece in text:
+                    text = text.replace(piece, "…")
     text = re.sub(r"\bEA[A-Za-z0-9]{12,}", "…", text)
     text = re.sub(r"(?i)(access_token|token|client_secret|appsecret_proof)=[^&\s\"']+", r"\1=…", text)
     return photo_checks.scrub_text(text)[:200]

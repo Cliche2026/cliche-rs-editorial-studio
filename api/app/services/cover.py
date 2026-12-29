@@ -32,6 +32,21 @@ SOURCE_TEXT = {"potvrdjeno": "izvor ima zabeležena prava", "uskoro_istice": "iz
                "isteklo": "prava izvora su istekla", "odbijeno": "izvor je odbijen"}
 
 
+def refused_on_host(page_url: str) -> str:
+    """PR 64 review: without a product (no brand to match) a photo from a host where ANY recorded source covering this
+    path is refused or expired is not used either. Returns that state ("odbijeno"/"isteklo") or ""."""
+    host = brand_library.host_of(page_url)
+    if not host:
+        return ""
+    path = urlsplit(page_url or "").path or "/"
+    for r in db.all("select path_prefix, rights_status, rights from brand_sources where host = %s", [host]):
+        if not r["path_prefix"] or path.startswith(r["path_prefix"]):
+            st = brand_library.rights_state(r["rights_status"], r["rights"] or {})
+            if st in ("odbijeno", "isteklo"):
+                return st
+    return ""
+
+
 def source_rights(page_url: str, brand: str = "", conn=None) -> dict:
     """A part's rights: ALWAYS not confirmed (see PART_STATE). Added as information: what the owner recorded for the
     source of this page in the brand library — the source of the product's own brand with the longest matching path on

@@ -1936,9 +1936,12 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
             raise PhotoLinkError("Fotografija koju menjaš nije (više) u tekstu.", 404)
     host = (urlsplit(raw_page or raw_img).hostname or "").removeprefix("www.")
     rights = cover.source_rights(page or img_url, (prod or {}).get("brand") or "")
-    if rights.get("source_state") in ("odbijeno", "isteklo"):   # refused before anything is downloaded
-        raise PhotoLinkError(f"Izvor {host}: {rights.get('source_label') or rights['source_state']}, pa se njegove "
-                             "fotografije ne koriste. Promeni stanje izvora u Biblioteci brendova ako to više ne važi.", 409)
+    bad = rights.get("source_state") if rights.get("source_state") in ("odbijeno", "isteklo") else ""
+    if not bad and not prod:   # no brand to match: any refused or expired source on this host and path counts
+        bad = next((st for u in (page or img_url, img_url) if (st := cover.refused_on_host(u))), "")
+    if bad:   # refused before anything is downloaded
+        raise PhotoLinkError(f"Izvor {host}: {cover.SOURCE_TEXT.get(bad, bad)}, pa se njegove fotografije ne koriste. "
+                             "Promeni stanje izvora u Biblioteci brendova ako to više ne važi.", 409)
     try:
         data, w, hh = images.download_image(raw_img)
     except images.ImageRejected as e:
@@ -1981,10 +1984,16 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
     if not where and prod:
         slot = next((x for x in _product_slots(v, photo_review.headings(v.get("body_md"))) if x["alt_text"] == label), None)
         where = (slot or {}).get("after_heading") or ""
-    if not old and where and db.val("""select 1 from visual_assets where article_id = %s and active and social_post_id is null
-                                        and format in ('web_inline', 'web_embed') and placement = %s""", [article_id, where]):
-        raise PhotoLinkError(f"Na kraju odeljka „{where.removeprefix('¶ ')}“ već je fotografija: izaberi drugi odeljak ili "
-                             "„Zameni sliku“ na toj fotografiji.", 409)
+    if not old and where:
+        there = db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
+                          and format in ('web_inline', 'web_embed') and placement = %s order by sort""", [article_id, where])
+        if any(photo_review.by_owner(x) for x in there):
+            raise PhotoLinkError(f"Na kraju odeljka „{where.removeprefix('¶ ')}“ već je tvoja fotografija: izaberi drugi "
+                                 "odeljak ili prvo ukloni tu fotografiju.", 409)
+        # PR 64 review: her photo takes the place of Nina's there (a catalogue photo, an AI illustration, an embed)
+        old = there[0] if there else None
+        if len(there) > 1:
+            db.exec("update visual_assets set active = false where id = any(%s)", [[x["id"] for x in there[1:]]])
     sort = old["sort"] if old else (db.val("""select coalesce(max(sort), 0) + 1 from visual_assets where article_id = %s and active
                                               and social_post_id is null and format in ('web_inline', 'web_embed')""", [article_id]))
     src = {"image_url": img_url, "page_url": page or img_url, "publisher": host, "host": host}
@@ -1999,7 +2008,8 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
     qc = visual_qc.check(article_id, v, None, art_key)
     visual_qc.save(article_id, qc)
     return {"ok": True, "asset_id": str(row["id"]), "placement": where, "stylized": bool(r["composition"]),
-            "identity": identity, "note": r["note"] or "", "qc": qc["summary"]}
+            "identity": identity, "note": r["note"] or "", "qc": qc["summary"],
+            "replaced_id": str(old["id"]) if old else ""}
 
 
 def _illustrations_made(article_id: str) -> int:

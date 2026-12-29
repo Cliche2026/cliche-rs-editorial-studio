@@ -827,6 +827,8 @@ def inline_photo_from_url(aid: str, body: PhotoFromUrl, user: dict = Depends(req
                                replace_id=body.replace_id, confirm_identity=body.confirm_identity, user_id=str(user["id"]))
     except h.PhotoLinkError as e:
         raise HTTPException(e.status, str(e)) from e
+    if not old_path and out.get("replaced_id"):   # Nina's photo in that section was replaced by hers
+        old_path = db.val("select storage_path from visual_assets where id = %s", [out["replaced_id"]])
     if old_path:   # like the other replacement (PR 42): social posts made with the old photo are withdrawn
         with db.tx() as c:
             out["withdrawn_posts"] = _withdraw_posts_with_photo(c, aid, old_path)
