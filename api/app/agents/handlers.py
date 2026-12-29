@@ -1911,11 +1911,18 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
     if a["state"] in ("publishing", "published"):
         raise PhotoLinkError("Objavljen tekst se ne menja.", 409)
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
-    img_url, page = photo_checks.safe_url(image_url.strip()), photo_checks.safe_url(page_url.strip())
-    if not img_url or not img_url.startswith(("https://", "http://")):
+    # PR 64 review: the real addresses are opened; the masked ones (no token, signature or key) go into records and messages
+    raw_img, raw_page = image_url.strip(), page_url.strip()
+    img_url, page = photo_checks.safe_url(raw_img), photo_checks.safe_url(raw_page)
+    if not img_url or not raw_img.lower().startswith(("https://", "http://")):
         raise PhotoLinkError("Upiši ispravnu adresu fotografije (https://…).", 400)
-    if page and (why := photo_checks.source_page_error(page)):
+    if raw_page and (why := photo_checks.source_page_error(raw_page)):
         raise PhotoLinkError(f"Stranica izvora: {why}.", 400)
+    media = images.media_hosts()
+    for u in (raw_img, raw_page):   # never from a media or photo-agency site (standing rule), also with her confirmation
+        if u and images.is_media(u, media):
+            raise PhotoLinkError(f"{urlsplit(u).hostname} je medijski sajt ili foto-agencija: odatle se fotografije ne uzimaju. "
+                                 "Pošalji fotografiju sa sajta brenda ili pouzdane prodavnice.", 400)
     prods = [p for p in ((v.get("extra") or {}).get("products") or []) if isinstance(p, dict)]
     want = images._fold(product or "")
     prod = next((p for p in prods if want and want in images._fold(f"{p.get('brand') or ''} {p.get('name') or ''}")), None)
@@ -1927,18 +1934,25 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
                         and format in ('web_inline', 'web_embed')""", [replace_id, article_id])
         if not old:
             raise PhotoLinkError("Fotografija koju menjaš nije (više) u tekstu.", 404)
+    host = (urlsplit(raw_page or raw_img).hostname or "").removeprefix("www.")
+    rights = cover.source_rights(page or img_url, (prod or {}).get("brand") or "")
+    if rights.get("source_state") in ("odbijeno", "isteklo"):   # refused before anything is downloaded
+        raise PhotoLinkError(f"Izvor {host}: {rights.get('source_label') or rights['source_state']}, pa se njegove "
+                             "fotografije ne koriste. Promeni stanje izvora u Biblioteci brendova ako to više ne važi.", 409)
     try:
-        data, w, hh = images.download_image(img_url)
+        data, w, hh = images.download_image(raw_img)
     except images.ImageRejected as e:
-        raise PhotoLinkError(f"Fotografija nije preuzeta: {e}. Studio ne zaobilazi zaštitu sajta; sačuvaj je sa "
-                             "stranice i dodaj „Sa računara“ kao tuđu fotografiju sa adresom izvora.") from e
+        refused = re.search(r"\b(401|403|429|503)\b|odbija|zaštit", str(e))
+        raise PhotoLinkError(f"Fotografija nije preuzeta: {e}." + (
+            " Studio ne zaobilazi zaštitu sajta; sačuvaj je sa stranice i dodaj „Sa računara“ kao tuđu fotografiju "
+            "sa adresom izvora." if refused else "")) from e
     alt_on_page, title = "", ""
     if page:   # the page's own words about this photo (one normal request; a refusal only means fewer words)
         try:
-            body, _, final = images._get(page, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
+            body, _, final = images._get(raw_page, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
             pg = page_images.read(body.decode("utf-8", "replace"), final)
             title = pg.get("title") or ""
-            key = img_url.split("?")[0]
+            key = raw_img.split("?")[0]
             alt_on_page = next((im.get("alt") or im.get("card") or "" for im in pg["images"] if im["url"].split("?")[0] == key), "")
         except Exception:  # noqa: BLE001
             pass
@@ -1947,7 +1961,7 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
     if prod:
         ident = product_match.Identity(product_match.product_fields(prod))
         j = product_match.judge(ident, alt_on_page, "", f"{title} {urlsplit(page).path if page else ''}", product_page=bool(page),
-                                file_text=product_sources._file_words(img_url))
+                                file_text=product_sources._file_words(raw_img))
         if j["level"] == "pogresno":
             raise PhotoLinkError(f"Fotografija prikazuje drugi proizvod: {j.get('reason') or ''}", 409)
         if j["level"] == "tacno":
@@ -1957,8 +1971,6 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
         else:
             raise PhotoLinkError(f"Iz adrese i stranice se ne vidi da je na fotografiji baš „{label}“ "
                                  f"({j.get('reason') or 'nema naziva proizvoda'}). Pošalji i stranicu proizvoda, ili potvrdi da je to taj proizvod.", 409)
-    host = (urlsplit(page or img_url).hostname or "").removeprefix("www.")
-    rights = cover.source_rights(page or img_url, (prod or {}).get("brand") or "")
     cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a.get("category_id") else ""
     art_key = inline_art.category_key(cat or "", v["headline"] or "", prods)
     r = inline_art.prepare_inline(data, {"rights": rights, "alt": alt_on_page, "page_title": title}, label or v["headline"],
@@ -1969,21 +1981,39 @@ def place_from_url(article_id: str, image_url: str, *, page_url: str = "", produ
     if not where and prod:
         slot = next((x for x in _product_slots(v, photo_review.headings(v.get("body_md"))) if x["alt_text"] == label), None)
         where = (slot or {}).get("after_heading") or ""
+    if not old and where and db.val("""select 1 from visual_assets where article_id = %s and active and social_post_id is null
+                                        and format in ('web_inline', 'web_embed') and placement = %s""", [article_id, where]):
+        raise PhotoLinkError(f"Na kraju odeljka „{where.removeprefix('¶ ')}“ već je fotografija: izaberi drugi odeljak ili "
+                             "„Zameni sliku“ na toj fotografiji.", 409)
     sort = old["sort"] if old else (db.val("""select coalesce(max(sort), 0) + 1 from visual_assets where article_id = %s and active
                                               and social_post_id is null and format in ('web_inline', 'web_embed')""", [article_id]))
     src = {"image_url": img_url, "page_url": page or img_url, "publisher": host, "host": host}
-    if old:
-        db.exec("update visual_assets set active = false where id = %s", [old["id"]])
+    if old and not db.one("update visual_assets set active = false where id = %s and active returning id", [old["id"]]):
+        raise PhotoLinkError("Fotografija koju menjaš je u međuvremenu promenjena.", 409)
     row = _save_inline(article_id, sort, r["data"], r["w"], r["h"], origin="source_image", alt=label or (v["headline"] or ""),
                        caption=label, placement=where, run_id=None, source=src, composition=r["composition"],
                        original=r["original"],
-                       report={"from": "direktan link vlasnice", "identity": identity or "bez_proizvoda", "identity_note": ident_note})
+                       report={"from": photo_review.OWNER_LINK, "identity": identity or "bez_proizvoda", "identity_note": ident_note})
     db.audit("user" if user_id else "system", str(user_id or "studio"), "inline_photo.from_url", "article", article_id,
              {"asset_id": str(row["id"]), "image_url": img_url, "identity": identity, "stylized": bool(r["composition"])})
     qc = visual_qc.check(article_id, v, None, art_key)
     visual_qc.save(article_id, qc)
     return {"ok": True, "asset_id": str(row["id"]), "placement": where, "stylized": bool(r["composition"]),
             "identity": identity, "note": r["note"] or "", "qc": qc["summary"]}
+
+
+def _illustrations_made(article_id: str) -> int:
+    """How many of Cliché's illustrations the text already has: the next one gets another view."""
+    return int(db.val("""select count(*) from visual_assets where article_id = %s and active and social_post_id is null
+                         and format = 'web_inline' and caption = %s""", [article_id, inline_art.AI_CAPTION]) or 0)
+
+
+def _kept_illustration(article_id: str, placement: str, taken: set[str]) -> str:
+    """The id of Cliché's AI illustration that already stands in this place (not yet kept for another place), or ""."""
+    rid = db.val("""select id from visual_assets where article_id = %s and active and social_post_id is null and format = 'web_inline'
+                    and caption = %s and coalesce(placement, '') = %s and not (id::text = any(%s)) order by sort limit 1""",
+                 [article_id, inline_art.AI_CAPTION, placement or "", list(taken)])
+    return str(rid) if rid else ""
 
 
 def _ig_first(article_id: str, sort: int, s: dict, c: dict | None, *, alt: str, caption: str, placement: str,
@@ -2010,7 +2040,7 @@ def _place_fallback(article_id: str, sort: int, *, product: dict | None, alt: st
             status["ok"].append({"place": place, "how": "Instagram objava brenda"})
             return emb
     if _ai_ok(level):
-        data, origin = _ai_image(inline_art.illustration_prompt(art_key), run_id, INLINE_SIZE, _ai_quality("inline", level),
+        data, origin = _ai_image(inline_art.illustration_prompt(art_key, _illustrations_made(article_id)), run_id, INLINE_SIZE, _ai_quality("inline", level),
                                  model=_ai_model("inline"), palette=palette, style=None, role="inline")
         if data is not None:
             data, w, h = images.normalize(data)
@@ -2598,6 +2628,8 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
         return next((p for p in products if isinstance(p, dict) and label
                      and label == f"{p.get('brand') or ''} {p.get('name') or ''}".strip()), {})
 
+    kept_ai: set[str] = set()
+
     def fallback(sort: int, *, product: dict | None, alt: str, placement: str, why: str) -> bool:
         return _place_fallback(article_id, sort, product=product or None, alt=alt, placement=placement, run_id=run_id,
                                level=level, art_key=art_key, palette=o.get("palette"), notes=notes, status=status,
@@ -2674,6 +2706,13 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
         if f and not again:
             stayed += 1
             continue
+        if product_text and not f and not remark and (kept := _kept_illustration(article_id, heading, kept_ai)):
+            # PR 64 review: Cliché's illustration already stands there and nothing real was found: it stays (no new paid
+            # picture with the same prompt); a new one only when she writes what is wrong with it
+            kept_ai.add(kept)
+            status["ok"].append({"place": place, "how": "AI ilustracija (Cliché), ostaje dok se ne nađe stvarna fotografija"})
+            stayed += 1
+            continue
         if product_text:
             why = s.get("why") or ("dizajnerka nije našla dovoljno dobru među ponuđenim" if per_slot.get(s["slot"]) else
                                    "nije nađena potvrđena fotografija proizvoda")
@@ -2728,7 +2767,7 @@ def _improve_visuals(a: dict, v: dict, art: dict, found: dict, rev: dict | None,
             stayed += 1
     # a product text whose AI or general pictures now have real photos beside them no longer needs them
     if product_text and added:
-        off += [f["asset"] for f in flagged if not f["product"] and not f["drop"]]
+        off += [f["asset"] for f in flagged if not f["product"] and not f["drop"] and str(f["asset"]["id"]) not in kept_ai]
     if off:
         db.exec("update visual_assets set active = false where id = any(%s)", [list({x["id"] for x in off})])
     cover_note, cover_changed = _improve_cover(a, v, art, found, need_cover, slots, picks, by_id, o, run_id, level, cat_names, notes, problems)

@@ -56,6 +56,7 @@ a protection page) is reported, never retried or worked around.
 from __future__ import annotations
 
 import base64
+import html as html_lib
 import re
 import threading
 import time
@@ -636,10 +637,10 @@ def _sitemap_pages(base: str, ident: pm.Identity, attempts: list[dict], budget: 
                 loc = re.search(r"<loc>\s*([^<\s]+)\s*</loc>", block.group(1))
                 if not loc or loc.group(1) not in want:
                     continue
-                pics = re.findall(r"<image:loc>\s*([^<\s]+)\s*</image:loc>", block.group(1))[:8]
+                pics = [html_lib.unescape(x) for x in re.findall(r"<image:loc>\s*([^<\s]+)\s*</image:loc>", block.group(1))[:8]]
                 title = re.search(r"<image:title>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</image:title>", block.group(1), re.S)
                 if pics:
-                    images_out[loc.group(1)] = {"images": pics, "title": (title.group(1) if title else "")[:200]}
+                    images_out[loc.group(1)] = {"images": pics, "title": html_lib.unescape(title.group(1) if title else "")[:200]}
         hits += scored
         full = sum(1 for x in scored if x[0] == 2)
         foreign = len(locs) - len(same)
@@ -697,6 +698,9 @@ def shop_hosts() -> set[str]:
 COUNTRY_SEG = re.compile(r"^[a-z]{2}(?:[-_][a-z]{2})?$", re.I)
 OTHER_COUNTRIES = (("en",), ("us",), ("gb",))
 OTHER_COUNTRY_LANG = (("ie", "en"), ("gb", "en"))
+
+
+COUNTRY_ROLE = "ista stranica proizvoda u drugoj zemlji sajta brenda"
 
 
 def country_variants(url: str) -> list[str]:
@@ -1557,14 +1561,17 @@ class ProductSearch:
         self.failed_pages.add(url)
         if url in self.sitemap_images:
             self._from_sitemap(url)
-        refused = bool(re.search(r"vratio (401|403|429)\b|zaštitn|robots", why))
-        if refused or self.country_tried or kind not in ("brend", "press") or self.ident.empty:
+        refused = bool(re.search(r"vratio (401|403|429|503)\b|odbija automatsko|zaštitn|robots", why))
+        if refused:
+            # PR 64 review: a refusal is respected on the whole brand site, also for a country variant already queued
+            self.queue = [q for q in self.queue if not (q[1] == COUNTRY_ROLE and _host(q[0]) == _host(url))]
             return
-        alts = [x for x in country_variants(url) if x not in self.seen_pages]
+        if self.country_tried or kind not in ("brend", "press") or self.ident.empty:
+            return
+        alts = [x for x in country_variants(url) if x not in self.seen_pages][:1]   # one international version, once
         if alts:
             self.country_tried = True
-            for x in reversed(alts):
-                self.queue.insert(0, (x, "ista stranica proizvoda u drugoj zemlji sajta brenda", False))
+            self.queue.insert(0, (alts[0], COUNTRY_ROLE, False))
 
     def _from_sitemap(self, page_url: str) -> None:
         """Candidates from the photos the brand's own sitemap lists for one product page (image:loc), ranked like a

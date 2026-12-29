@@ -98,3 +98,45 @@ def test_a_trusted_shop_page_from_the_research_gives_the_exact_products_photo(we
     p = photo_test.run(aid)["products"][0]
     assert p["candidates"] and p["candidates"][0]["page_url"] == shop
     assert any("pouzdana prodavnica" in x["role"] for x in p["pages"])
+
+
+# ------------------------------------------------------------------------------------------------ review of 85d65cd
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("second", [(403, "text/html", b"Access Denied"),
+                                    (200, "text/html", b"<html><title>Just a moment...</title><body>captcha cf-challenge</body></html>")])
+def test_a_refused_country_version_ends_the_country_search(web, second):
+    """Point 1: after 404 only ONE international version is tried; if it refuses, no other country is opened."""
+    u = web
+    SITES["massimodutti.test"] = {"/mt/1985-l01": (404, "text/html", b""), "/en/1985-l01": second,
+                                  "/us/1985-l01": html_(_page("Massimo Dutti 1985", "/m/us.jpg"))}
+    aid, v = _article(u, [{"brand": "Massimo Dutti", "name": "1985", "url": u("massimodutti.test", "/mt/1985-l01"), "link_ok": True}],
+                      body="Massimo Dutti 1985.")
+    p = photo_test.run(aid)["products"][0]
+    assert not p["candidates"]
+    assert not any(s.startswith("massimodutti.test/us/") for s in SEEN)
+
+
+def test_a_503_counts_as_a_refusal(web):
+    u = web
+    SITES["massimodutti.test"] = {"/mt/1985-l01": (503, "text/html", b""),
+                                  "/en/1985-l01": html_(_page("Massimo Dutti 1985", "/m/en.jpg"))}
+    aid, v = _article(u, [{"brand": "Massimo Dutti", "name": "1985", "url": u("massimodutti.test", "/mt/1985-l01"), "link_ok": True}],
+                      body="Massimo Dutti 1985.")
+    photo_test.run(aid)
+    assert not any(s.startswith("massimodutti.test/en/") for s in SEEN)
+
+
+def test_sitemap_image_addresses_are_decoded(web):
+    u = web
+    page = u("tomford.test", "/us/noir/T1.html")
+    SITES["tomford.test"] = {
+        "/us/noir/T1.html": (403, "text/html", b""),
+        "/robots.txt": (200, "text/plain", f"Sitemap: {u('tomford.test', '/sm.xml')}\n".encode()),
+        "/sm.xml": (200, "application/xml", (f"<urlset><url><loc>{page}</loc><image:image><image:loc>"
+                                             f"{u('tomford.test', '/m/noir-extreme.jpg')}?w=1600&amp;h=900</image:loc>"
+                                             "<image:title>Noir Extreme</image:title></image:image></url></urlset>").encode())}
+    aid, v = _article(u, [{"brand": "Tom Ford", "name": "Noir Extreme", "url": page, "link_ok": True}], body="Tom Ford Noir Extreme.")
+    photo_test.run(aid)
+    assert "tomford.test/m/noir-extreme.jpg?w=1600&h=900" in SEEN and not any("&amp;" in x for x in SEEN)

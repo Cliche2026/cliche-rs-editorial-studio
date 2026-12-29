@@ -186,3 +186,117 @@ def test_instagram_status_with_an_expired_token_and_when_it_works(monkeypatch):
 def test_instagram_handles_include_the_brands_beauty_account():
     hs = brand_media._handles("Tom Ford", "")
     assert "tomford" in hs and "tomfordbeauty" in hs and len(hs) <= brand_media.MAX_HANDLES
+
+
+# ------------------------------------------------------------------------------------------------ review of 85d65cd
+def test_the_real_address_is_downloaded_and_only_the_masked_one_recorded(monkeypatch):
+    """Point 3: a hashed file name or a signed link is downloaded as it is; records keep the masked address."""
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    signed = "https://cdn.lumina.example.com/i/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b.jpg?token=abc123secret&w=1600"
+    got = []
+    monkeypatch.setattr(images, "download_image", lambda url: (got.append(url), images.normalize(scene_jpeg(1600, 1067)))[1])
+    monkeypatch.setattr(images, "_get", lambda url, *a, **k: (got.append(url), (b"<html><title>Lumina</title></html>", "text/html", url))[1])
+    h.place_from_url(aid, signed, page_url=PAGE + "?sig=zzz999", product="Lumina Volume Noir maskara", confirm_identity=True)
+    assert signed in got and PAGE + "?sig=zzz999" in got
+    x = _inline(aid)[0]
+    assert "abc123secret" not in str(x["source_url"]) and "zzz999" not in str(x["source_page_url"])
+    assert "abc123secret" not in str(db.val("select details::text from audit_logs where entity_id = %s and action = 'inline_photo.from_url'", [aid]))
+
+
+@pytest.mark.parametrize("state", ["odbijeno", "isteklo"])
+def test_a_refused_or_expired_source_is_refused_before_download(monkeypatch, state):
+    """Point 4: also an editorial photo; nothing is downloaded."""
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    monkeypatch.setattr(h.cover, "source_rights", lambda *a, **k: {"state": "nepotvrdjeno", "source_state": state,
+                                                                  "source_label": "izvor je odbijen", "edit_restrictions": ""})
+    monkeypatch.setattr(images, "download_image", lambda url: pytest.fail("ne preuzima se"))
+    with pytest.raises(h.PhotoLinkError) as e:
+        h.place_from_url(aid, IMG, page_url=PAGE, product="Lumina Volume Noir maskara")
+    assert e.value.status == 409 and not _inline(aid)
+
+
+@pytest.mark.parametrize("img,page", [("https://www.alamy.com/x/volume-noir-maskara.jpg", ""),
+                                      (IMG, "https://www.vogue.com/article/maskare")])
+def test_a_media_site_is_refused_even_with_her_confirmation(monkeypatch, img, page):
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    monkeypatch.setattr(images, "download_image", lambda url: pytest.fail("ne preuzima se"))
+    with pytest.raises(h.PhotoLinkError) as e:
+        h.place_from_url(aid, img, page_url=page, product="Lumina Volume Noir maskara", confirm_identity=True)
+    assert "medijski sajt" in str(e.value)
+
+
+def test_her_photo_without_a_product_is_never_dropped_by_the_next_revision(monkeypatch):
+    """Point 5."""
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    _asset(aid, "Naslovna", scene_jpeg(1800, 1200, (90, 40, 50)), fmt="web_featured", origin="ai_generated")
+    _link(monkeypatch, scene_jpeg(1600, 1067))
+    r = h.place_from_url(aid, IMG, placement="Kraj")
+    a = db.one("select * from articles where id = %s", [aid])
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    found = photo_review.audit(a, v, asked=True, inline_only=True)
+    assert not any(str(f["asset"]["id"]) == r["asset_id"] for f in found["flagged"])
+    db.exec("update articles set design_spec = coalesce(design_spec, '{}'::jsonb) || '{\"products_searched\": []}'::jsonb where id = %s", [aid])
+    assert not any(x["drop"] for x in photo_review.audit(a, v)["flagged"])
+
+
+def test_a_section_with_a_photo_is_not_doubled(monkeypatch):
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    _asset(aid, "Lumina Volume Noir maskara", scene_jpeg(1600, 1067, (120, 60, 70)), placement="Volume Noir maskara")
+    _link(monkeypatch, scene_jpeg(1600, 1067))
+    with pytest.raises(h.PhotoLinkError) as e:
+        h.place_from_url(aid, IMG, page_url=PAGE, product="Lumina Volume Noir maskara")
+    assert e.value.status == 409 and "Zameni sliku" in str(e.value)
+
+
+def test_a_photo_that_is_too_small_does_not_talk_about_protection(monkeypatch):
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    _link(monkeypatch, b"", refuse="slika je premala (700x500); najmanje 800 px širine")
+    with pytest.raises(h.PhotoLinkError) as e:
+        h.place_from_url(aid, IMG, page_url=PAGE, product="Lumina Volume Noir maskara")
+    assert "premala" in str(e.value) and "zaštit" not in str(e.value)
+
+
+def test_the_instagram_check_never_shows_the_token(monkeypatch):
+    """Point 2: Meta's message or an exception may carry the token; the real value and token-looking text are masked."""
+    from app.adapters import base
+    tok = "EAAGm0PX4ZCpsBAKexampletoken1234567890"
+    monkeypatch.setattr(base, "integration", lambda name: {"mode": "live", "config": {"ig_user_id": "17841"}})
+    monkeypatch.setattr(base, "secret", lambda name: tok)
+    monkeypatch.setattr(brand_media, "_meta", lambda: ("v24.0", "17841", tok))
+    r = brand_media.connection_status(call=lambda: _R(400, {"error": {"code": 190, "message": f"Malformed access token {tok}"}}))
+    assert tok not in str(r) and tok[:12] not in str(r)
+
+    def boom():
+        raise RuntimeError(f"failed https://graph.facebook.com/v24.0/1?fields=username&access_token={tok}")
+    r = brand_media.connection_status(call=boom)
+    assert tok not in str(r) and "access_token=…" in r["detail"]
+    answers = iter([_R(200, {"username": "cliche.rs"}), _R(400, {"error": {"message": f"Invalid token {tok[:30]}"}})])
+    r = brand_media.connection_status(call=lambda: next(answers))
+    assert tok[:30] not in str(r)
+
+
+def test_an_ai_illustration_is_not_paid_again_in_the_next_revision(monkeypatch):
+    """Point 6: the same place keeps Cliché's illustration while nothing real is found and she wrote no remark."""
+    from PIL import Image
+    import io as _io
+    aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
+    _asset(aid, "Naslovna", scene_jpeg(1800, 1200, (90, 40, 50)), fmt="web_featured", origin="source_image")
+    im = Image.open(_io.BytesIO(packshot())).crop((0, 300, 1200, 900))
+    b = _io.BytesIO()
+    im.resize((1500, 750)).save(b, "JPEG")
+    for m in MASCARAS:
+        _asset(aid, f"{m['brand']} {m['name']}", b.getvalue(), placement=m["name"])
+    calls = []
+    monkeypatch.setattr(h, "_ai_image", lambda prompt, *a, **k: (calls.append(prompt),
+                                                                   (scene_jpeg(1536, 1024, (60 + len(calls) * 40, 90, 60)), "ai_generated"))[1])
+    _found(monkeypatch, {})
+    revision.request(aid, _owner(), "", "inline")
+    h.design(aid)
+    first = len(calls)
+    assert first == 2 and len(set(calls)) == 2, "dve ilustracije, različit kadar"
+    db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+    revision.finish(aid)
+    revision.request(aid, _owner(), "", "inline")
+    h.design(aid)
+    assert len(calls) == first, "postojeća ilustracija ostaje, nova se ne plaća"
+    assert len([x for x in _inline(aid) if x["caption"] == inline_art.AI_CAPTION]) == 2

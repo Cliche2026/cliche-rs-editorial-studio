@@ -64,6 +64,19 @@ def _meta() -> tuple[str, str, str]:
     return cfg.get("graph_version") or "v24.0", str(cfg["ig_user_id"]), token
 
 
+def _clean_detail(text: str, tok: str) -> str:
+    """PR 64 review: Meta's or the network's message as shown to the owner, never with the token in it (the real value
+    first, then anything that looks like an access token or a secret parameter), cut after cleaning."""
+    from . import photo_checks
+    text = text or ""
+    for t in {tok, (tok or "")[:40]} - {""}:
+        if len(t) >= 8:
+            text = text.replace(t, "…")
+    text = re.sub(r"\bEA[A-Za-z0-9]{12,}", "…", text)
+    text = re.sub(r"(?i)(access_token|token|client_secret|appsecret_proof)=[^&\s\"']+", r"\1=…", text)
+    return photo_checks.scrub_text(text)[:200]
+
+
 def connection_status(call=None) -> dict:
     """Owner 2026-12-29: is the library really connected? {"ok", "mode", "steps": [what is missing], "detail"}. One free
     Graph API call: Business Discovery of the Studio's own Instagram account (the same call the library makes)."""
@@ -87,7 +100,7 @@ def connection_status(call=None) -> dict:
         steps.append("Nedostaje tajni ključ META_PAGE_TOKEN (token Facebook stranice povezane sa Instagram nalogom).")
     if steps:
         return {"ok": False, "mode": mode, "steps": steps, "detail": ""}
-    own = ""
+    own, tok = "", token
     try:
         version, ig, tok = _meta()
         r = (call or (lambda: httpx.get(f"https://graph.facebook.com/{version}/{ig}", params={"fields": "username", "access_token": tok},
@@ -97,7 +110,7 @@ def connection_status(call=None) -> dict:
                 err = r.json().get("error") or {}
             except ValueError:
                 err = {}
-            code, detail = err.get("code"), str(err.get("message") or r.text)[:200]
+            code, detail = err.get("code"), _clean_detail(str(err.get("message") or r.text), tok)
             if code == 190:
                 steps.append("Token je istekao ili je opozvan: napravi novi dugotrajni token stranice i upiši ga kao META_PAGE_TOKEN.")
             elif code in (10, 200, 3) or "permission" in detail.lower():
@@ -113,9 +126,9 @@ def connection_status(call=None) -> dict:
                                                    "access_token": tok}, timeout=20)))()
         if test.status_code >= 400:
             try:
-                detail = str((test.json().get("error") or {}).get("message") or test.text)[:200]
+                detail = _clean_detail(str((test.json().get("error") or {}).get("message") or test.text), tok)
             except ValueError:
-                detail = test.text[:200]
+                detail = _clean_detail(test.text, tok)
             steps.append("Nalog je povezan, ali Business Discovery ne radi: proveri dozvole instagram_basic i "
                          "pages_read_engagement i da je Cliché nalog profesionalni (Business ili Creator).")
             return {"ok": False, "mode": mode, "steps": steps, "detail": detail, "account": own}
@@ -123,7 +136,7 @@ def connection_status(call=None) -> dict:
         return {"ok": False, "mode": mode, "steps": [str(e)], "detail": ""}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "mode": mode, "steps": ["Instagram nije odgovorio (mreža ili privremena greška): pokušaj ponovo."],
-                "detail": str(e)[:200]}
+                "detail": _clean_detail(str(e), tok)}
     found = db.val("select count(*) from brand_media")
     searched = db.val("select count(*) from brand_media_searches")
     return {"ok": True, "mode": mode, "steps": [], "account": own, "detail": "",

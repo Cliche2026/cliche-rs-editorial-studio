@@ -73,11 +73,11 @@ _WORDS = [
     ("beauty", r"\b(?:lepot\w*|nega|negu|nege|kozmet\w*|serum\w*|krem\w*|smink\w*|maskar\w*|ruz|ruzev\w*|ajlajner\w*|"
                r"puder\w*|karmin\w*|trepavic\w*|kos[ae]|koz[aeu]|beauty|makeup|derm\w*)\b"),
     ("moda", r"\b(?:mod[aeiu]|modn\w*|fashion|stil|torb\w*|cipel\w*|kaput\w*|haljin\w*|kolekcij\w*|trend\w*)\b"),
-    ("gastro", r"\b(?:gastro\w*|hran[aeiu]|restoran\w*|jel[aoui]|recept\w*|kuhinj\w*|bistro\w*|vin[aoui]|kafan\w*|dezert\w*|"
+    ("gastro", r"\b(?:gastro\w*|hran[aeiu]|restoran\w*|recept\w*|kuhinj\w*|bistro\w*|vin[aoui]|kafan\w*|dezert\w*|"
                r"pic[aeu]|kolac\w*|dorucak|rucak|vecer[aeu])\b"),
-    ("putovanja", r"\b(?:putovanj\w*|putuj\w*|destinacij\w*|turizam|turist\w*|hotel\w*|odmor\w*|vikend\s+u|"
+    ("putovanja", r"\b(?:putovanj\w*|putuj\w*|destinacij\w*|turizam|turist\w*|hotel\w*|godisnj\w* odmor\w*|vikend\s+u|"
                   r"plaz\w*|planin\w*|travel)\b"),
-    ("enterijer", r"\b(?:enterijer\w*|dizajn\s+enterijer\w*|stan[aou]?\b|dnevn\w* sob\w*|namestaj\w*|dekoracij\w*|interior)\b"),
+    ("enterijer", r"\b(?:enterijer\w*|dizajn\s+enterijer\w*|uredjenj\w* stan\w*|dnevn\w* sob\w*|namestaj\w*|dekoracij\w*|interior)\b"),
 ]
 # "miris" is a perfume word only inside a beauty text or next to a perfume product ("miris kafe" is food).
 _SCENT = r"\b(?:miris\w*|mirisn\w*)\b"
@@ -125,12 +125,19 @@ def pick_rules(key: str) -> str:
 AI_CAPTION = "AI ilustracija (Cliché): atmosfera teme, ne prikazuje konkretan proizvod."
 
 
-def illustration_prompt(key: str) -> str:
+ILLUSTRATION_VIEWS = ("a close detail of materials and texture in soft light",
+                      "a wider calm composition with depth and negative space",
+                      "an overhead arrangement of natural materials and shadows")
+
+
+def illustration_prompt(key: str, n: int = 0) -> str:
     """Cliché's own AI editorial illustration for a place whose product photo could not be found (owner 2026-12-29):
-    the mood of the category's story, never a product, a brand, a package or a label."""
+    the mood of the category's story, never a product, a brand, a package or a label. n varies the view, so two places
+    of one text never get the same picture."""
     d = direction(key)
-    return ai_prompt(f"Editorial magazine illustration evoking the mood of a {d['kategorija']} story: {d['ai_style']}; "
-                     "abstract still life of materials, light and texture only, no object that could be read as a product", key)
+    view = ILLUSTRATION_VIEWS[n % len(ILLUSTRATION_VIEWS)]
+    return ai_prompt(f"Editorial magazine illustration evoking the mood of a {d['kategorija']} story: {view}; "
+                     "atmosphere of light, materials and setting only, no object that could be read as a product", key)
 
 
 def ai_prompt(prompt: str, key: str) -> str:

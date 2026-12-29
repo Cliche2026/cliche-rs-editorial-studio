@@ -815,11 +815,22 @@ class PhotoFromUrl(BaseModel):
 def inline_photo_from_url(aid: str, body: PhotoFromUrl, user: dict = Depends(require("edit_content"))):
     """Owner 2026-12-29: she sends a photo's direct address; Nina downloads it, records the source, checks the product and
     the look (a packshot is stylized when allowed, never placed as it is) and puts it in the product's section. Free."""
+    import uuid
     try:
-        return h.place_from_url(aid, body.image_url, page_url=body.page_url, product=body.product, placement=body.placement,
-                                replace_id=body.replace_id, confirm_identity=body.confirm_identity, user_id=str(user["id"]))
+        _ = uuid.UUID(body.replace_id) if body.replace_id else None
+    except ValueError:
+        raise HTTPException(404, "Fotografija koju menjaš nije (više) u tekstu.") from None
+    old_path = db.val("select storage_path from visual_assets where id = %s and article_id = %s",
+                      [body.replace_id, aid]) if body.replace_id else None
+    try:
+        out = h.place_from_url(aid, body.image_url, page_url=body.page_url, product=body.product, placement=body.placement,
+                               replace_id=body.replace_id, confirm_identity=body.confirm_identity, user_id=str(user["id"]))
     except h.PhotoLinkError as e:
         raise HTTPException(e.status, str(e)) from e
+    if old_path:   # like the other replacement (PR 42): social posts made with the old photo are withdrawn
+        with db.tx() as c:
+            out["withdrawn_posts"] = _withdraw_posts_with_photo(c, aid, old_path)
+    return out
 
 
 CANVA_DESIGN_RE = r"(?:/design/|^)(D[A-Za-z0-9_-]{10})(?:[/?#]|$)"
