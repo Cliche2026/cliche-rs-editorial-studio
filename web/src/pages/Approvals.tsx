@@ -8,7 +8,7 @@ import { can, useUser } from "../auth";
 import { BodyWithImages, ThirdPartyNote } from "../components/BodyWithImages";
 import { PhotoCandidates } from "../components/PhotoCandidates";
 import { InstagramMedia } from "../components/InstagramMedia";
-import { InstagramStatus, PhotoFromLink, VisualQc } from "../components/NinaVisuals";
+import { InstagramStatus, PhotoEdits, PhotoFromLink, VisualQc } from "../components/NinaVisuals";
 import { PhotoTestButton } from "../components/PhotoTest";
 import { Citations, ProductLinks } from "../components/ProductLinks";
 import { RevisionButton, RevisionNotes } from "../components/Revision";
@@ -105,6 +105,7 @@ export function ApprovalDetail() {
             {can(u, "edit_content") && !["published", "publishing"].includes(art.state) &&
               <PhotoCandidates id={id!} list={data.photo_candidates} onDone={refresh} />}
             {art.kind === "article" && <InstagramMedia list={data.instagram_media} canDecide={canApprove} onDone={refresh} />}
+            {art.kind === "article" && canApprove && !["published", "publishing"].includes(art.state) && <PhotoEdits id={id!} onDone={refresh} />}
             {art.kind === "article" && canApprove && <InstagramStatus />}
             {art.kind === "article" && <ProductLinks art={art} v={v} canCheck={can(u, "edit_content")} onDone={refresh} />}
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}

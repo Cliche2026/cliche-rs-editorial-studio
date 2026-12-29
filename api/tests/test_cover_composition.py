@@ -693,7 +693,14 @@ def test_new_cover_endpoint(web, monkeypatch):
 
 @pytest.mark.parametrize("headline", ["Maskara za dugo veče", "Parfem na poklon"])
 def test_product_roundup_cover_is_atmospheric(headline):
-    query, prompt = h._atmosphere_cover({"headline": headline})
+    # V12 (owner 2026-12-29): no generic AI cover for a product text unless she turns it on
+    assert h._atmosphere_cover({"headline": headline}) is None
+    old = db.setting("production", {}) or {}
+    db.set_setting("production", {**old, "atmosphere_cover": True}, None)
+    try:
+        query, prompt = h._atmosphere_cover({"headline": headline})
+    finally:
+        db.set_setting("production", old, None)
     assert query and "collage" in prompt and "logos" in prompt
     assert h._atmosphere_cover({"headline": "Pet porodičnih SUV-ova"}) is None
 

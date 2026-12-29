@@ -260,9 +260,13 @@ def stylize(data: bytes, label: str, *, theme: str = "", key: str = "") -> tuple
                         "menjan. Dozvolu za ovu obradu potvrđuješ pri odobravanju.")}
 
 
-def prepare_inline(data: bytes, candidate: dict, label: str, *, theme: str = "", key: str = "", art: str = "") -> dict:
+def prepare_inline(data: bytes, candidate: dict, label: str, *, theme: str = "", key: str = "", art: str = "",
+                   edits: bool = False, local_fallback: bool = False) -> dict:
     """What goes into the text from a chosen photo, after Nina's own check. key seeds the stylizing; art is the
     category's art direction (category_key): a fashion or person studio shot is never stylized or refused for its backdrop.
+    edits (owner 2026-12-29, V12): a catalogue packshot whose source allows processing is planned for Nina's editorial
+    processing (OpenAI Image Edits): nothing is paid here, the answer carries the plan ({"ok": False, "pending": True,
+    "plan"}); the old cut-out on a drawn backdrop only when local_fallback.
     {"ok": True, "data", "w", "h", "composition" (None or the stylizing record), "note"} or {"ok": False, "why"}."""
     seen = look(data)
     words = " ".join(str(candidate.get(k) or "") for k in ("alt", "page_title", "caption")) + " " + label
@@ -281,6 +285,19 @@ def prepare_inline(data: bytes, candidate: dict, label: str, *, theme: str = "",
         good, bad = quality(data, stylized=True)   # the source itself: big and sharp enough
         if not good:
             return {"ok": False, "why": "kataloška fotografija nije prošla Ninu proveru kvaliteta: " + "; ".join(bad)}
+        if edits:
+            # owner 2026-12-29 (V12): the main processing is an editorial edit of the original photo (OpenAI Image Edits,
+            # product protected by a mask and its original pixels); the old cut-out on a drawn backdrop is no longer
+            # the main mechanism and is used only where the setting allows it
+            from . import editorial_edit
+            try:
+                pl = editorial_edit.plan(data, label, art_key=art or key, theme=theme,
+                                         scene=str(candidate.get("scene") or ""), key=key)
+                return {"ok": False, "pending": True, "plan": pl,
+                        "why": "kataloška fotografija čeka Ninu editorial obradu (tvoje odobrenje troška)"}
+            except editorial_edit.NotProcessable as e:
+                if not local_fallback:
+                    return {"ok": False, "why": f"samo kataloška fotografija, a editorial obrada nije moguća ({e}); bez troška"}
         try:
             out, rec = stylize(data, label, theme=theme, key=key)
         except ValueError as e:

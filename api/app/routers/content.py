@@ -802,6 +802,47 @@ def media_library_status(user: dict = Depends(require("approve"))):
     return brand_media.connection_status()
 
 
+class PhotoEditRun(BaseModel):
+    ids: list[str] | None = None        # the photos to process (None = every one waiting)
+    confirm_eur: float                  # the estimate she saw and confirms
+
+
+def _edit_items(info: dict) -> dict:
+    for i in info["items"]:
+        i["original_url"] = media_url(i.pop("original_path")) if i.get("original_path") else None
+        i["result_url"] = media_url(i.pop("result_path")) if i.get("result_path") else None
+    return info
+
+
+@router.get("/articles/{aid}/photo-edits")
+def photo_edits_list(aid: str, user: dict = Depends(require("approve"))):
+    """Owner 2026-12-29 (V12): Nina's planned and done editorial processings of the text, with the estimate (free)."""
+    return _edit_items(h.estimate_photo_edits(aid))
+
+
+@router.post("/articles/{aid}/photo-edits/run")
+def photo_edits_run(aid: str, body: PhotoEditRun, user: dict = Depends(require("approve"))):
+    """Only after she saw the estimate: each chosen photo gets ONE paid OpenAI Image Edits call, within the article's
+    maximum (Podešavanja → photo_edit). A failed processing is reported and never retried automatically."""
+    try:
+        return h.run_photo_edits(aid, body.ids, confirm_eur=body.confirm_eur, user_id=str(user["id"]))
+    except h.EditRunError as e:
+        raise HTTPException(e.status, str(e)) from e
+
+
+@router.post("/articles/{aid}/photo-edits/{eid}/dismiss")
+def photo_edits_dismiss(aid: str, eid: str, user: dict = Depends(require("approve"))):
+    import uuid
+    try:
+        uuid.UUID(eid)
+    except ValueError:
+        raise HTTPException(404, "Nema te obrade.") from None
+    if not db.one("""update photo_edits set state = 'odbaceno', updated_at = now() where id = %s and article_id = %s
+                     and state = 'ceka' returning id""", [eid, aid]):
+        raise HTTPException(409, "Ta fotografija više ne čeka obradu.")
+    return {"ok": True}
+
+
 class PhotoFromUrl(BaseModel):
     image_url: str                     # the direct address of the photo
     page_url: str = ""                 # the page it is on (best: the product's page) — the source that is recorded

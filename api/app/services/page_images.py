@@ -163,6 +163,7 @@ class _Reader(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.base = base
         self.meta: dict[str, str] = {}
+        self.more_og: list[str] = []
         self.title = ""
         self.imgs: list[dict] = []
         self.links: list[tuple[str, str]] = []
@@ -268,8 +269,20 @@ class _Reader(HTMLParser):
         a = {k.lower(): (v or "") for k, v in attrs}
         if tag == "meta":
             k = (a.get("property") or a.get("name") or a.get("itemprop") or "").lower()
-            if k and a.get("content") and k not in self.meta:
+            if k == "product:image" and a.get("content") and len(self.more_og) < 8:
+                self.more_og.append(a["content"].strip())   # a shop's product photos (Open Graph product)
+            elif k and a.get("content") and k not in self.meta:
                 self.meta[k] = a["content"].strip()
+            elif k in ("og:image", "og:image:secure_url", "product:image") and a.get("content") and len(self.more_og) < 8:
+                self.more_og.append(a["content"].strip())   # owner 2026-12-29: a product gallery often lists several
+            return
+        if tag == "link":   # the page's own preloaded hero photo (often the product's gallery's first photo)
+            rel = (a.get("rel") or "").lower()
+            if ("preload" in rel and a.get("as", "").lower() == "image") or "image_src" in rel:
+                srcs = parse_srcset(a.get("imagesrcset", ""))
+                u = max(srcs, key=lambda x: x[1])[0] if srcs else a.get("href", "")
+                if u and not is_placeholder(self._abs(u)):
+                    self._add(self._abs(u), "preload slika", a)
             return
         if tag == "title":
             self._in_title = True
@@ -511,6 +524,9 @@ def read(html: str, final_url: str) -> dict:
         if r.meta.get(k) and not is_placeholder(r.meta[k]):
             add(plain(r.meta[k], "og:image" if k.startswith("og") else k, alt=r.meta.get("og:image:alt", "")))
             break
+    for u in r.more_og:   # the other photos of the page's gallery that it names for sharing
+        if not is_placeholder(u) and key(urljoin(final_url, u)) not in by_url:
+            add(plain(u, "og:image"))
     for p in data["products"]:      # the product's own photos, from its structured data
         for u in p["images"]:
             if not is_placeholder(u):

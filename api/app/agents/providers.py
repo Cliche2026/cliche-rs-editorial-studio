@@ -195,6 +195,21 @@ class OpenAIProvider:
             usage.update(data.get("usage") or {})
         return base64.b64decode(data["data"][0]["b64_json"])
 
+    def edit_image(self, image_png: bytes, prompt: str, *, mask_png: bytes | None = None, size: str = "1536x1024",
+                   model: str = "gpt-image-2.6-sunburst", quality: str = "medium", usage: dict | None = None) -> bytes:
+        """Owner 2026-12-29 (V12): processing of an EXISTING photo, POST /v1/images/edits (OpenAI API reference, Images →
+        Create image edit): the original as the image input, Nina's prompt, an optional mask (transparent = may be
+        painted), one output (n=1), not stored at OpenAI (store=false). Usage tokens go to the Budget like a generation."""
+        b64 = lambda b: "data:image/png;base64," + base64.b64encode(b).decode()  # noqa: E731
+        body = {"model": model, "prompt": prompt, "images": [{"image_url": b64(image_png)}], "size": size,
+                "quality": quality, "n": 1, "output_format": "jpeg", "store": False}
+        if mask_png is not None:
+            body["mask"] = {"image_url": b64(mask_png)}
+        data = self._post("/images/edits", body)
+        if usage is not None:
+            usage.update(data.get("usage") or {})
+        return base64.b64decode(data["data"][0]["b64_json"])
+
     def embed(self, texts: list[str], model: str = "text-embedding-3-small") -> tuple[list[list[float]], int]:
         data = self._post("/embeddings", {"model": model, "input": texts})
         return [d["embedding"] for d in data["data"]], data.get("usage", {}).get("total_tokens", 0)
@@ -255,6 +270,33 @@ class MockProvider:
         from ..services.renderer import placeholder_photo
         w, h = (int(x) for x in size.split("x"))
         return placeholder_photo(prompt, w, h)
+
+    def edit_image(self, image_png: bytes, prompt: str, *, mask_png: bytes | None = None, size: str = "1536x1024",
+                   **_: Any) -> bytes:
+        """Test stand-in of an image edit: paints a deterministic textured scene where the mask allows, keeps the rest.
+        No network, no cost."""
+        import hashlib
+        import io as _io
+        from PIL import Image, ImageDraw, ImageFilter
+        src = Image.open(_io.BytesIO(image_png)).convert("RGB")
+        w, h = src.size
+        seed = int(hashlib.md5(prompt.encode()).hexdigest()[:6], 16)
+        top, bot = ((seed >> 16) & 255, 120 + (seed >> 8) % 80, 90 + seed % 90), (60 + seed % 60, 45, 40)
+        scene = Image.new("RGB", (w, h))
+        d = ImageDraw.Draw(scene)
+        for y in range(h):
+            t = y / max(1, h - 1)
+            d.line([(0, y), (w, y)], fill=tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)))
+        for i in range(60):   # surfaces and soft shapes: a scene, not a plain backdrop
+            x0, y0 = (seed * (i + 3) * 7919) % w, (seed * (i + 5) * 104729) % h
+            d.ellipse([x0, y0, x0 + 40 + i * 9, y0 + 30 + i * 5], fill=((i * 37) % 255, (i * 59) % 255, (i * 83) % 255))
+        scene = scene.filter(ImageFilter.GaussianBlur(3))
+        if mask_png is not None:
+            keep = Image.open(_io.BytesIO(mask_png)).convert("RGBA").getchannel("A")
+            scene.paste(src, (0, 0), keep)
+        buf = _io.BytesIO()
+        scene.save(buf, "JPEG", quality=90)
+        return buf.getvalue()
 
     def embed(self, texts: list[str], **_: Any) -> tuple[list[list[float]], int]:
         import hashlib

@@ -23,6 +23,7 @@ before approval. Nothing here decides that a photo may be published. Pillow only
 from __future__ import annotations
 
 import hashlib
+import re
 import io
 from dataclasses import dataclass, field
 
@@ -127,6 +128,10 @@ def _area(mask: Image.Image) -> int:
 
 
 COMP_SIDE = 320               # components are found on a small copy of the mask
+MULTI_PART = re.compile(r"(?i)maskar|mascara|ruž|ruz\b|karmin|lipstick|lip ?gloss|sjaj za usne|ajlajner|eyeliner|olovk|pencil|"
+                        r"četkic|cetkic|brush|aplikator|applicator|puder sa|kompakt|olovka za")
+PART_MIN_SHARE = 0.08        # a separate piece of a multi-part product is at least this share of the largest piece
+MAX_PARTS_CUT = 4            # at most this many pieces (the product's parts), never a scattered set
 SPECK_SHARE = 0.0015         # separate pixels below this share of the foreground (and SEPARATE_MIN_PX) are JPEG noise
 SEPARATE_MIN_PX = 60
 
@@ -170,7 +175,14 @@ def try_cut(p: Part) -> None:
         p.cut_refused = "na fotografiji nije nađen proizvod"
         return
     labels, comps = _components(lo)
-    kept = labels.point(lambda v: 255 if v == comps[0][0] else 0).filter(ImageFilter.MaxFilter(3))
+    keep_ids = {comps[0][0]}
+    if MULTI_PART.search(p.label or "") and len(comps) > 1:
+        # owner 2026-12-29 (V12): a product made of separate physical pieces (a mascara and its wand, a lipstick and its
+        # cap) is cut whole: every piece of real size is kept together; specks, letters of a mark or a small badge still
+        # stop the cut (they are far smaller than a part of the product)
+        big = [c for c in comps[1:MAX_PARTS_CUT] if c[1] >= comps[0][1] * PART_MIN_SHARE]
+        keep_ids |= {c[0] for c in big}
+    kept = labels.point(lambda v: 255 if v in keep_ids else 0).filter(ImageFilter.MaxFilter(3))
     kept = kept.resize(p.img.size, Image.NEAREST).filter(ImageFilter.MaxFilter(9))
     # everything of the foreground away from the product, at full size (small letters of a watermark count too)
     outside = _area(ImageChops.subtract(lo, kept))

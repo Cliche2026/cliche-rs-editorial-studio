@@ -42,6 +42,8 @@ def no_daily_limits():
     for r in old:
         db.exec("update agents set daily_task_limit = %s where id = %s", [r["daily_task_limit"], r["id"]])
     db.exec("update agent_runs set created_at = created_at - interval '2 days' where created_at >= %s", [start])
+    # V12: a processed photo is reused by every later text of the same product; each test starts with an empty library
+    db.exec("update photo_edits set state = 'odbaceno' where created_at >= %s", [start])
 
 
 def _owner():
@@ -111,6 +113,11 @@ def _found(monkeypatch, cands, identity="tacan", rights=None):
 def _cand(n, name, data, page="https://lumina.example.com/volume-noir"):
     return {"kind": "image", "image_url": f"https://lumina.example.com/{n}.jpg", "page_url": page, "host": "lumina.example.com",
             "publisher": "Lumina", "alt": name, "page_title": name, "data": data, "w": 1200, "h": 1200, "preview": images.thumbnail(data)}
+
+
+def _edit_all(aid, ids=None):
+    """Owner 2026-12-29 (V12): she starts Nina's processing after seeing the estimate (mock provider: no credit)."""
+    return h.run_photo_edits(aid, ids, confirm_eur=h.estimate_photo_edits(aid, ids)["total_eur"])
 
 
 def _inline(aid):
@@ -189,18 +196,19 @@ def test_a_mascara_packshot_is_stylized_when_editing_is_allowed_and_checked_at_a
     aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
     _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "Volume Noir", packshot())]})
     h.design(aid, move_state=False)
+    assert not _inline(aid), "V12: kataloška fotografija ne ulazi u tekst dok je Nina ne obradi"
+    _edit_all(aid)
     got = _inline(aid)
     assert len(got) == 1
     x = got[0]
-    assert (x["width"], x["height"]) == (1600, 900) and x["third_party"] and x["source_url"] == "https://lumina.example.com/a.jpg"
+    assert (x["width"], x["height"]) == (1536, 1024) and x["third_party"] and x["source_url"] == "https://lumina.example.com/a.jpg"
     comp = x["composition"]
-    assert comp["kind"] == "u_tekstu" and comp["parts"][0]["processing"]["product_changed"] is False
-    assert comp["parts"][0]["processing"]["background_removed"] and "nisu menjani" in comp["processing_note"]
+    assert comp["kind"] == "u_tekstu" and comp["method"] == "openai_images_edits" and comp["checks"]["product_pixels_unchanged"]
+    assert "pikseli originala" in comp["processing_note"]
     assert inline_art.look(storage.read(x["storage_path"]))["look"] == "editorial", "stilizovana fotografija nema kataloški izgled"
     need = [n for n in publishing.photos_needing_rights(aid) if n["id"] == str(x["id"])]
     assert need and "stilizovana fotografija u tekstu" in need[0]["label"], "dozvolu za obradu potvrđuje vlasnica"
-    note = db.val("select meta->>'visual_note' from articles where id = %s", [aid]) or ""
-    assert "stilizovana" in note
+
 
 
 def test_a_packshot_that_cannot_be_cut_cleanly_is_not_placed_but_kept_as_a_suggestion(monkeypatch):
@@ -211,10 +219,11 @@ def test_a_packshot_that_cannot_be_cut_cleanly_is_not_placed_but_kept_as_a_sugge
     _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "Volume Noir", b.getvalue())]})
     h.design(aid, move_state=False)
     assert not _real(aid), "kataloška fotografija se ne stavlja u tekst"
-    assert len(_ai_illustrations(aid)) == 1, "mesto dobija označenu Cliché AI ilustraciju"
+    assert not _ai_illustrations(aid), "V12: AI ilustracija nije zamena za proizvod"
     assert [c["image_url"] for c in photo_review.listed(aid)] == ["https://lumina.example.com/a.jpg"]
+    assert not db.val("select count(*) from photo_edits where article_id = %s", [aid]), "bez maske nema obrade ni troška"
     note = db.val("select meta->>'visual_note' from articles where id = %s", [aid]) or ""
-    assert "stilizovanje nije moguće" in note
+    assert "editorial obrada nije moguća" in note
 
 
 def test_a_source_that_limits_editing_is_never_offered_for_the_text(monkeypatch):
@@ -232,8 +241,11 @@ def test_a_perfume_packshot_gets_a_warm_studio_still_life(monkeypatch):
     _found(monkeypatch, {"Ambre Nuit parfem": [_cand("a", "Ambre Nuit", packshot(color=(90, 40, 15)),
                                                      page="https://aurelle.example.com/ambre-nuit")]})
     h.design(aid, move_state=False)
+    e = db.one("select * from photo_edits where article_id = %s", [aid])
+    assert e["family"] == "parfem" and any(w in e["prompt"] for w in ("travertine", "walnut", "marble", "satin"))
+    _edit_all(aid)
     x = _inline(aid)[0]
-    assert x["composition"]["kind"] == "u_tekstu" and "topla" in x["composition"]["palette"]
+    assert x["composition"]["kind"] == "u_tekstu" and x["composition"]["family"] == "parfem"
 
 
 def test_cliche_ai_visual_in_the_text_needs_no_third_party_permission():
@@ -270,6 +282,8 @@ def test_only_the_photos_in_the_text_scope_keeps_cover_text_and_social(monkeypat
     _found(monkeypatch, {})   # nothing new found: the catalogue photo itself is stylized
     monkeypatch.setattr(h, "_ai_image", lambda *a, **k: pytest.fail("AI se ne poziva za ciljanu reviziju fotografija u tekstu"))
     h.design(aid)
+    assert cat in {str(x["id"]) for x in _inline(aid)}, "ostaje dok je obrada ne zameni"
+    _edit_all(aid)
     active = {str(r["id"]) for r in db.all("select id from visual_assets where article_id = %s and active and social_post_id is null", [aid])}
     assert cover in active and good in active and cat not in active
     new = [x for x in _inline(aid) if str(x["id"]) not in (good,)]
@@ -295,20 +309,18 @@ _REFUSED = {"state": "nepotvrdjeno", "label": "", "source_id": "1", "source_stat
             "source_label": "izvor je odbijen", "edit_restrictions": ""}
 
 
-def test_a_catalogue_photo_that_cannot_be_stylized_gets_an_ai_illustration_not_kept_as_done(monkeypatch):
+def test_a_catalogue_photo_that_cannot_be_processed_is_unresolved_and_gets_no_ai_illustration(monkeypatch):
     aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
     cover, cat, good, _ = _package(aid)
     revision.request(aid, _owner(), "", "inline")
     _found(monkeypatch, {}, rights=_REFUSED)
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: pytest.fail("V12: nema AI ilustracije umesto proizvoda"))
     h.design(aid)
-    active = {str(r["id"]) for r in db.all("select id from visual_assets where article_id = %s and active and social_post_id is null", [aid])}
-    assert {cover, good} <= active and cat not in active, "kataloška fotografija ne ostaje kao rešenje"
-    ai = _ai_illustrations(aid)
-    assert len(ai) == 1 and ai[0]["placement"] == "Volume Noir maskara" and not ai[0]["third_party"]
+    assert not _ai_illustrations(aid) and not db.val("select count(*) from photo_edits where article_id = %s", [aid])
     note = db.val("select meta->>'visual_note' from articles where id = %s", [aid]) or ""
-    assert "AI ilustracija" in note and "izvor je odbijen" in note
+    assert "NEREŠENO" in note and "izvor je odbijen" in note
     qc = db.val("select meta->'visual_qc' from articles where id = %s", [aid])
-    assert not qc["unresolved"]
+    assert qc["unresolved"] and "sve rešeno" not in qc["summary"]
 
 
 def test_without_any_option_the_catalogue_place_is_reported_unresolved(monkeypatch):
@@ -463,16 +475,18 @@ def test_a_person_or_campaign_studio_shot_is_never_cut_or_refused():
 
 
 def test_an_object_alone_is_a_packshot_also_in_fashion_and_model_proves_no_person(monkeypatch):
-    assert inline_art.prepare_inline(packshot(), {}, "City torba", key="x", art="moda")["composition"]
+    assert inline_art.prepare_inline(packshot(), {}, "City torba", key="x", art="moda", edits=True)["pending"]
     assert inline_art.prepare_inline(packshot(), {"page_title": "Lumina sat, model 2026"}, "Lumina sat",
-                                     art="lifestyle")["composition"], "reč model nije dokaz osobe"
+                                     art="lifestyle", edits=True)["pending"], "reč model nije dokaz osobe"
     prods = [{"brand": "Lumina", "name": "City torba", "url": "https://lumina.example.com/city"}]
     aid = _article(prods, "Uvod.\n\n### City torba\n\nLepa.\n\n### Kraj\n\nKraj.", "5 torbi za zimu")
     db.exec("update articles set category_id = (select id from categories where slug = 'moda') where id = %s", [aid])
     _found(monkeypatch, {"City torba": [_cand("a", "City torba", packshot())]})
     h.design(aid, move_state=False)
+    assert db.one("select family from photo_edits where article_id = %s", [aid])["family"] == "fashion"
+    _edit_all(aid)
     placed = _inline(aid)
-    assert placed and all((x["composition"] or {}).get("kind") == "u_tekstu" for x in placed), "torba na beloj se stilizuje"
+    assert placed and all((x["composition"] or {}).get("kind") == "u_tekstu" for x in placed), "torba na beloj se obrađuje"
 
 
 def test_nina_marks_a_person_in_the_pick_and_the_shot_stays_as_it_is(monkeypatch):
@@ -501,6 +515,7 @@ def test_inline_revision_handles_every_catalogue_photo(monkeypatch):
     revision.request(aid, _owner(), "", "inline")
     _found(monkeypatch, {})
     h.design(aid)
+    _edit_all(aid)
     now = {x["alt_text"]: x for x in _inline(aid)}
     assert now["Lumina Volume Noir maskara"]["composition"] is None
     assert (now["Lumina Volume Noir maskara detalj"]["composition"] or {}).get("kind") == "u_tekstu"
@@ -516,6 +531,7 @@ def test_inline_revision_handles_a_catalogue_photo_outside_the_plan(monkeypatch)
     _found(monkeypatch, {})
     monkeypatch.setattr(h, "_ai_image", lambda *a, **k: pytest.fail("bez AI slike"))
     h.design(aid)
+    _edit_all(aid)
     assert not any(photo_review.catalogue(x) for x in _inline(aid))
     assert "Lampa" in db.val("select meta->>'visual_note' from articles where id = %s", [aid])
 
@@ -553,6 +569,7 @@ def test_a_stylized_photo_is_offered_to_a_new_text_from_its_original(monkeypatch
     aid = _article(MASCARAS[:1], BODY_M, "5 maskara za zimske večeri")
     _found(monkeypatch, {"Volume Noir maskara": [_cand("a", "Volume Noir", packshot())]})
     h.design(aid, move_state=False)
+    _edit_all(aid)
     st = _inline(aid)[0]
     assert (st["composition"] or {}).get("kind") == "u_tekstu"
     db.exec("alter table articles disable trigger articles_state_guard_t")
