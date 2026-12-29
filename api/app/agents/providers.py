@@ -100,6 +100,9 @@ class OpenAIProvider:
             raise ProviderError(f"openai: {e}") from e
 
     def _post(self, path: str, body: dict) -> dict:
+        return self._post_raw(path, body).json()
+
+    def _post_raw(self, path: str, body: dict) -> httpx.Response:
         try:
             # long articles from a reasoning model can take a few minutes
             r = httpx.post(f"{self.base}{path}", json=body, timeout=max(get_settings().http_timeout * 5, 300),
@@ -118,7 +121,7 @@ class OpenAIProvider:
             if r.status_code == 429 and (code == "insufficient_quota" or "credits" in msg.lower() or "quota" in msg.lower()):
                 raise QuotaExhausted(f"openai {r.status_code}: {msg[:400]}")
             raise ProviderError(f"openai {r.status_code}: {msg[:400]}", retryable=r.status_code in (429, 500, 502, 503))
-        return r.json()
+        return r
 
     def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
                  max_tokens: int, images: list[tuple[str, bytes]] | None = None, web_search: dict | None = None,
@@ -205,10 +208,14 @@ class OpenAIProvider:
                 "quality": quality, "n": 1, "output_format": "jpeg", "store": False}
         if mask_png is not None:
             body["mask"] = {"image_url": b64(mask_png)}
-        data = self._post("/images/edits", body)
-        if usage is not None:
-            usage.update(data.get("usage") or {})
-        return base64.b64decode(data["data"][0]["b64_json"])
+        r = self._post_raw("/images/edits", body)
+        try:   # an answer 200 is billed even when it carries no picture: never treated as an unpaid call
+            data = r.json()
+            if usage is not None:
+                usage.update(data.get("usage") or {})
+            return base64.b64decode(data["data"][0]["b64_json"], validate=True)
+        except Exception as e:  # noqa: BLE001
+            raise ProviderError(f"openai images/edits: odgovor bez slike ({type(e).__name__})", billed_unknown=True) from e
 
     def embed(self, texts: list[str], model: str = "text-embedding-3-small") -> tuple[list[list[float]], int]:
         data = self._post("/embeddings", {"model": model, "input": texts})

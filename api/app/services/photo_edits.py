@@ -3,8 +3,8 @@
 * Nina plans a processing (original found, product protectable by a mask, source allows processing): a row 'ceka'
   with the original, its source, the product's identity, her prompt, model and settings and the estimate. Nothing paid.
 * The owner sees the estimate per photo and for the article and starts the processing of the photos she picks (or,
-  once she turns it on, Nina does it herself within the per-article maximum): one paid call per photo, never repeated
-  automatically; a photo of a product that was processed before (any text) is reused, free.
+  once she turns it on, Nina does it herself within the per-article maximum): one paid call per photo and place (the
+  text and the cover are two formats, so two calls when both use the same photo), never repeated automatically; a photo of a product that was processed before (any text) is reused, free.
 * Costs are counted from the tokens OpenAI reports, separately for text input, image input and image output.
 
 Settings (Podešavanja → photo_edit, changeable without a new release):
@@ -92,12 +92,13 @@ def queue(article_id: str, *, product: str, placement: str, sort: int, data: byt
     """The planned processing of one photo (free). Returns {"row", "state": "ceka" | "obradjeno" (reuse) | "neuspelo"}:
     a photo of a product processed before is never paid again, one whose processing failed is not tried again."""
     h = hashlib.sha256(data).hexdigest()
-    old = db.one("""select * from photo_edits where source_hash = %s and lower(product) = lower(%s) and target = %s
-                    and state in ('obradjeno', 'neuspelo', 'u_obradi') order by created_at desc limit 1""", [h, product, target])
+    # reviewer 2026-12-29: one paid try per PHOTO (and place: text or cover), whatever the product is called
+    old = db.one("""select * from photo_edits where source_hash = %s and target = %s
+                    and state in ('obradjeno', 'neuspelo', 'u_obradi') order by created_at desc limit 1""", [h, target])
     if old:
         return {"row": old, "state": old["state"]}
-    wait = db.one("""select * from photo_edits where article_id = %s and source_hash = %s and lower(product) = lower(%s)
-                     and target = %s and state = 'ceka'""", [article_id, h, product, target])
+    wait = db.one("""select * from photo_edits where article_id = %s and source_hash = %s and target = %s and state = 'ceka'
+                     order by created_at limit 1""", [article_id, h, target])
     s = settings()
     est = estimate_eur(s["model"], s["quality"])
     if wait:
@@ -117,6 +118,19 @@ def queue(article_id: str, *, product: str, placement: str, sort: int, data: byt
     return {"row": row, "state": "ceka"}
 
 
+STALE_MINUTES = 20
+
+
+def recover_stale() -> int:
+    """A processing left 'u_obradi' (server restart, crash after the call): marked failed with its estimate as cost,
+    never put back to wait (it may well have been paid) and never tried again by itself (reviewer 2026-12-29)."""
+    return db.exec("""update photo_edits set state = 'neuspelo', cost_eur = coalesce(cost_eur, est_eur), done_at = now(),
+                      updated_at = now(), qc = coalesce(qc, '{}'::jsonb) || jsonb_build_object('why', jsonb_build_array(
+                        'obrada je prekinuta (restart servera ili greška posle poziva); da li je plaćena nije poznato, '
+                        || 'računa se po proceni i ne ponavlja se automatski'))
+                      where state = 'u_obradi' and updated_at < now() - make_interval(mins => %s)""", [STALE_MINUTES]) or 0
+
+
 def waiting(article_id: str, product: str = "", target: str | None = None) -> list[dict]:
     q = "select * from photo_edits where article_id = %s and state = 'ceka'"
     args: list = [article_id]
@@ -132,6 +146,7 @@ def waiting(article_id: str, product: str = "", target: str | None = None) -> li
 def listed(article_id: str) -> dict:
     """What the Studio shows: every planned or done processing of the text, the estimate and the article's limit."""
     s = settings()
+    recover_stale()
     rows = db.all("select * from photo_edits where article_id = %s and state <> 'odbaceno' order by target desc, sort, created_at",
                   [article_id])
     est_now = estimate_eur(s["model"], s["quality"])

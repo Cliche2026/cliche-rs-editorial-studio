@@ -837,8 +837,7 @@ def photo_edits_dismiss(aid: str, eid: str, user: dict = Depends(require("approv
         uuid.UUID(eid)
     except ValueError:
         raise HTTPException(404, "Nema te obrade.") from None
-    if not db.one("""update photo_edits set state = 'odbaceno', updated_at = now() where id = %s and article_id = %s
-                     and state = 'ceka' returning id""", [eid, aid]):
+    if not h.dismiss_photo_edit(aid, eid):   # also refreshes Nina's report
         raise HTTPException(409, "Ta fotografija više ne čeka obradu.")
     return {"ok": True}
 

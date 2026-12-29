@@ -13,7 +13,7 @@ from ..adapters import notify
 from ..adapters.base import is_live
 from ..services import (brand_store, budget, canva_masters, checks, cover, cover_art, dedupe, ephemeris, images, master_look,
                        photo_checks, product_match, product_sources, products, renderer, rss, storage)
-from ..services import (brand_media, editorial_edit, inline_art, page_images, photo_edits, photo_review, revision,
+from ..services import (brand_library, brand_media, editorial_edit, inline_art, page_images, photo_edits, photo_review, revision,
                         social_photos, visual_qc)
 from .mock import slugify
 from .providers import ProviderError, QuotaExhausted, get_provider, resolve_provider
@@ -1848,8 +1848,11 @@ def photo_review_state(state: str) -> str:
             "u_obradi": "obrada je u toku"}.get(state, photo_edits.STATE_LABEL.get(state, state))
 
 
-def _reuse_edit(row: dict) -> dict | None:
-    """A processed photo from the library (photo_edits), as _checked_inline's answer: no new cost."""
+def _reuse_edit(row: dict, v: dict | None = None) -> dict | None:
+    """A processed photo from the library (photo_edits), as _checked_inline's answer: no new cost. Never when the
+    source's rights no longer allow the processing (reviewer 2026-12-29)."""
+    if not _rights_now(row, v)[0]:
+        return None
     try:
         data = storage.read(row["result_path"])
         orig = storage.read(row["original_path"])
@@ -3128,7 +3131,10 @@ def design(article_id: str, *, trigger: str = "workflow", user_id: str | None = 
     try:
         out = _design(article_id, trigger=trigger, user_id=user_id, execution_id=execution_id, move_state=move_state)
         if photo_edits.settings()["auto"]:   # only once she turned it on: Nina processes within the article's maximum
-            out["edits"] = run_photo_edits(article_id, None, auto=True)
+            try:
+                out["edits"] = run_photo_edits(article_id, None, auto=True)
+            except EditRunError as e:   # reviewer 2026-12-29: the design is done; the processing just waits for her
+                out["edits"] = {"done": [], "failed": [], "skipped": [], "cost_eur": 0.0, "note": str(e)}
         return out
     finally:
         _EDITING.reset(tok)
@@ -3605,9 +3611,21 @@ def _ai_edit(image_png: bytes, mask_png: bytes | None, prompt: str, size: str, *
         out["error"] = "OpenAI nalog nema kredita"
         return None
     except Exception as e:  # noqa: BLE001
-        budget.release(res_id)
         out["error"] = str(e)[:300]
-        out["billed_unknown"] = bool(getattr(e, "billed_unknown", False))
+        if not getattr(e, "billed_unknown", False):
+            budget.release(res_id)   # OpenAI refused the request: nothing was billed
+            return None
+        # reviewer 2026-12-29: a lost connection or an answer without a picture may well be billed: it counts as paid
+        # at the estimate (as runtime.py does for texts), in the monthly budget, and is never tried again by itself
+        out.update({"called": True, "billed_unknown": True, "est": est, "cost": est, "simulated": simulated})
+        try:
+            budget.record_cost(run_id=run_id, agent_key="designer", provider="openai" if not simulated else "mock",
+                               model=f"{model}:{quality}", kind="image",
+                               units={"images": 1, "size": size, "quality": quality, "edit": True, "billed_unknown": True},
+                               est=est, cost=est, is_test=simulated)
+        except Exception as e2:  # noqa: BLE001
+            notify.send("Trošak obrade fotografije nije upisan", str(e2)[:300], "warning", "/budget")
+        budget.settle(res_id)
         return None
     cost, parts = photo_edits.cost_eur(model, usage, est)
     cost = 0.0 if simulated else cost
@@ -3626,6 +3644,9 @@ def _ai_edit(image_png: bytes, mask_png: bytes | None, prompt: str, size: str, *
 def _queue_edit(article_id: str, sort: int, data: bytes, label: str, placement: str, source: dict, plan: dict, *,
                 rights: dict, identity: str, replaces: str | None = None, target: str = "u_tekstu") -> dict:
     """Nina's planned processing of one photo (free). A product photo processed before is placed again for free."""
+    a = db.one("select current_version_id from articles where id = %s", [article_id])
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]]) if a and a["current_version_id"] else None
+    rights = {**(rights or {}), "brand": (rights or {}).get("brand") or _product_brand(v, label)}
     q = photo_edits.queue(article_id, product=label, placement=placement, sort=sort, data=data, plan=plan, source=source,
                           identity=identity, rights=rights, target=target, replaces=replaces)
     return q
@@ -3646,106 +3667,261 @@ def estimate_photo_edits(article_id: str, ids: list[str] | None = None) -> dict:
             "fits": total <= info["left_eur"] + 1e-9 and info["estimate_one_eur"] is not None}
 
 
+def _product_brand(v: dict | None, label: str) -> str:
+    fl = images._fold(label or "")
+    for p in ((v or {}).get("extra") or {}).get("products") or []:
+        if isinstance(p, dict) and p.get("brand") and images._fold(p["brand"]) in fl:
+            return p["brand"]
+    return ""
+
+
+def _rights_now(row: dict, v: dict | None = None) -> tuple[bool, str]:
+    """Reviewer 2026-12-29: the source's rights as they are NOW (she may have refused the source after Nina planned the
+    processing), checked right before a paid call and before any reuse of a processed photo."""
+    r = row.get("rights") or {}
+    brand = r.get("brand") or _product_brand(v, row.get("product") or "")
+    now = cover.source_rights(row.get("page_url") or row.get("image_url") or "", brand)
+    if r.get("source_id") and now.get("source_id") != r.get("source_id"):
+        src = db.one("select rights_status, rights from brand_sources where id = %s", [r["source_id"]])
+        if src:
+            st = brand_library.rights_state(src["rights_status"], src["rights"] or {})
+            if st in ("odbijeno", "isteklo"):
+                now = {**now, "source_state": st, "source_label": cover.SOURCE_TEXT.get(st, st)}
+    return inline_art.may_process(now)
+
+
+def _in_text(v: dict, product: str) -> bool:
+    """Is the product still in the current version of the text (its heading, body or product list)?"""
+    fp = images._fold(product or "")
+    if not fp:
+        return True
+    text = images._fold(" ".join([v.get("headline") or "", v.get("body_md") or ""]))
+    if fp in text:
+        return True
+    for p in ((v.get("extra") or {}).get("products") or []):
+        if isinstance(p, dict) and p.get("name"):
+            fn = images._fold(p["name"])
+            if fn and (fn in fp or fp in fn) and fn in text:
+                return True
+    return False
+
+
+def _ever_approved(article_id: str) -> bool:
+    return bool(db.val("select exists(select 1 from approvals where article_id = %s and content_type = 'article')", [article_id]))
+
+
+def _edit_not_needed(a: dict, v: dict, row: dict) -> str:
+    """Reviewer 2026-12-29: before anything is paid, does this place still need the processing? '' = yes; otherwise the
+    reason it is dropped (free)."""
+    article_id = str(a["id"])
+    ok, why = _rights_now(row, v)
+    if not ok:
+        return f"izvor fotografije sada ne dozvoljava obradu ({why})"
+    if not row["replaces_asset_id"] and not _in_text(v, row["product"]):   # a photo already in the text stands for itself
+        return "proizvod više nije u tekstu"
+    if row["target"] == "naslovna":
+        cur = db.one("""select * from visual_assets where article_id = %s and active and is_primary and format = 'web_featured'
+                        and social_post_id is null""", [article_id])
+        if cur and (photo_review.kept_by_owner(cur) or cur["origin"] not in ("ai_generated", "placeholder")):
+            return "tekst već ima naslovnu (tvoju ili od originalne fotografije)"
+        if cur and _ever_approved(article_id):
+            return "naslovnu ovog teksta si već odobrila: obrada je ne menja"
+        return ""
+    if row["replaces_asset_id"] and not db.val("select active from visual_assets where id = %s", [row["replaces_asset_id"]]):
+        return "fotografija koju je trebalo obraditi više nije u tekstu (zamenjena ili uklonjena)"
+    fp, fpl = images._fold(row["product"] or ""), images._fold(row["placement"] or "")
+    for x in db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
+                       and format in ('web_inline', 'web_embed')""", [article_id]):
+        if row["replaces_asset_id"] and str(x["id"]) == str(row["replaces_asset_id"]):
+            continue
+        same_place = bool(fpl) and images._fold(x["placement"] or "") == fpl
+        same_product = bool(fp) and fp in images._fold(" ".join([x["alt_text"] or "", x["caption"] or ""]))
+        if (same_place and photo_review.by_owner(x)) or (same_product and (same_place or not fpl)):
+            return "to mesto u tekstu već ima fotografiju ovog proizvoda"
+    return ""
+
+
+def _claim_edit(article_id: str, row: dict, s: dict, est1: float, user_id: str | None, cap: float) -> tuple[dict | None, str]:
+    """Takes one waiting photo for processing under a per-article lock (two runs at once never pass the maximum):
+    (row, "") or (None, reason)."""
+    with db.tx() as c:
+        db.one("select pg_advisory_xact_lock(hashtext('photo_edits:' || %s))", [article_id], conn=c)
+        spent = float(db.val("""select coalesce(sum(coalesce(cost_eur, est_eur)), 0) from photo_edits where article_id = %s
+                                and state in ('u_obradi', 'obradjeno', 'neuspelo')""", [article_id], conn=c) or 0)
+        if spent + est1 > cap + 1e-9:
+            return None, f"maksimum po članku ({cap:.2f} €) bi bio pređen"
+        got = db.one("""update photo_edits set state = 'u_obradi', model = %s, quality = %s, est_eur = %s, requested_by = %s,
+                        updated_at = now() where id = %s and state = 'ceka' returning *""",
+                     [s["model"], s["quality"], est1, user_id, row["id"]], conn=c)
+        return got, "" if got else "već je u obradi ili obrađena"
+
+
+def _drop_edit(row_id, why: str) -> None:
+    db.exec("""update photo_edits set state = 'odbaceno', qc = coalesce(qc, '{}'::jsonb) || %s, updated_at = now()
+               where id = %s and state = 'ceka'""", [_j({"dropped": why}), row_id])
+
+
 def run_photo_edits(article_id: str, ids: list[str] | None, *, confirm_eur: float | None = None, auto: bool = False,
                     user_id: str | None = None) -> dict:
     """Owner 2026-12-29 (V12): Nina's editorial processing of the photos waiting for it (ids, or all), each ONE paid call
     (OpenAI Image Edits), after the owner confirmed the estimate (confirm_eur ≥ the estimate) and within the article's
     maximum; auto: only as many as the maximum allows, no confirmation (setting photo_edit.auto). A processing that does
-    not pass Nina's comparison is not shown as done and is not tried again automatically."""
+    not pass Nina's comparison is not shown as done and is not tried again automatically.
+    Reviewer 2026-12-29: before paying, each place is checked again (rights now, product still in the text, her own
+    photo or an approved cover there); the paid result and its cost are written at once, before it is placed."""
     a = db.one("select * from articles where id = %s", [article_id])
     if not a:
         raise EditRunError("Članak ne postoji.", 404)
     if a["state"] in ("publishing", "published"):
         raise EditRunError("Objavljen tekst se ne menja.")
+    if a["state"] in ("approved", "scheduled"):
+        raise EditRunError("Tekst je odobren: obrada fotografija bi poništila tvoje odobrenje. Pokreni je pre odobravanja.")
+    photo_edits.recover_stale()
     s = photo_edits.settings()
     rows = photo_edits.waiting(article_id)
     if ids is not None:
         rows = [r for r in rows if str(r["id"]) in set(ids)]
         if not rows:
             raise EditRunError("Izabrane fotografije ne čekaju obradu (već su obrađene ili odbačene).")
+    empty = {"done": [], "failed": [], "skipped": [], "dropped": [], "cost_eur": 0.0}
     if not rows:
-        return {"done": [], "failed": [], "skipped": [], "cost_eur": 0.0}
+        return empty
     prov, simulated = resolve_provider("openai")
     est1 = photo_edits.estimate_eur(s["model"], s["quality"])
     if est1 is None and not simulated:
-        raise EditRunError(f"Cena za {s['model']}:{s['quality']} nije uneta u Budžet → Cene modela: bez cene nema plaćenog poziva.")
+        msg = f"Cena za {s['model']}:{s['quality']} nije uneta u Budžet → Cene modela: bez cene nema plaćenog poziva."
+        if auto:
+            return {**empty, "note": msg}
+        raise EditRunError(msg)
     est1 = float(est1 or 0)
-    left = s["article_max_eur"] - photo_edits.spent_eur(article_id)
-    skipped = []
-    if auto:
-        n = len(rows) if est1 <= 0 else max(0, int((left + 1e-9) // est1))
-        skipped = [str(r["id"]) for r in rows[n:]]
-        rows = rows[:n]
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    dropped, keep = [], []
+    for r in rows:
+        why = _edit_not_needed(a, v, r)
+        if why:
+            _drop_edit(r["id"], why)
+            dropped.append({"id": str(r["id"]), "product": r["product"], "why": why})
+        else:
+            keep.append(r)
+    rows = keep
+    cap = s["article_max_eur"]
+    if auto and est1 > 0:   # only as many as the maximum allows (the lock below holds it when runs overlap)
+        n = max(0, int((cap - photo_edits.spent_eur(article_id) + 1e-9) // est1))
+        rows, over = rows[:n], rows[n:]
+        skipped_auto = [str(r["id"]) for r in over]
     else:
+        skipped_auto = []
+    if not auto and rows:
         total = est1 * len(rows)
+        left = cap - photo_edits.spent_eur(article_id)
         if confirm_eur is None or float(confirm_eur) + 1e-9 < total:
             raise EditRunError(f"Procena troška je {total:.2f} € za {len(rows)} fotografija: potvrdi je pre pokretanja.")
         if total > left + 1e-9:
-            raise EditRunError(f"Procena {total:.2f} € prelazi maksimum po članku ({s['article_max_eur']:.2f} €, ostalo {max(0, left):.2f} €).")
-    done, failed, spent = [], [], 0.0
-    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+            raise EditRunError(f"Procena {total:.2f} € prelazi maksimum po članku ({cap:.2f} €, ostalo {max(0, left):.2f} €).")
+    done, failed, skipped, spent = [], [], list(skipped_auto), 0.0
     for r in rows:
-        try:
-            claimed = db.one("""update photo_edits set state = 'u_obradi', model = %s, quality = %s, est_eur = %s, requested_by = %s,
-                                updated_at = now() where id = %s and state = 'ceka' returning *""",
-                             [s["model"], s["quality"], est1, user_id, r["id"]])
-        except Exception:  # noqa: BLE001 - the same photo of the product is being or was processed: never paid twice
-            db.exec("update photo_edits set state = 'odbaceno', updated_at = now() where id = %s", [r["id"]])
-            skipped.append(str(r["id"]))
+        prior = db.one("""select * from photo_edits where source_hash = %s and target = %s and id <> %s
+                          and state in ('obradjeno', 'neuspelo', 'u_obradi') order by done_at desc nulls last limit 1""",
+                       [r["source_hash"], r["target"], r["id"]])
+        if prior:   # this very photo was (or is being) processed in another text: never paid twice
+            if prior["state"] == "obradjeno" and (got := _reuse_edit(prior, v)):
+                comp = {**got["composition"], "edit_id": str(prior["id"]), "cost_eur": 0.0}
+                asset_id = _place_edit(a, v, r, got, comp)
+                _drop_edit(r["id"], f"upotrebljena ranija obrada iste fotografije ({prior['id']}), bez troška")
+                done.append({"id": str(r["id"]), "product": r["product"], "asset_id": asset_id, "cost_eur": 0.0, "reused": True})
+            elif prior["state"] == "neuspelo":
+                _drop_edit(r["id"], "obrada iste fotografije ranije nije prošla Ninu proveru (ne ponavlja se)")
+                dropped.append({"id": str(r["id"]), "product": r["product"], "why": "ranija obrada nije prošla proveru"})
+            else:
+                skipped.append(str(r["id"]))
             continue
+        try:
+            claimed, why = _claim_edit(article_id, r, s, est1, user_id, cap)
+        except Exception:  # noqa: BLE001 - the same photo is being processed right now: never paid twice
+            claimed, why = None, "ista fotografija je upravo u obradi"
         if not claimed:
             skipped.append(str(r["id"]))
             continue
         out: dict = {}
+        pl = (claimed["qc"] or {}).get("plan") or {}
         try:
             data = storage.read(claimed["original_path"])
-            pl = (claimed["qc"] or {}).get("plan") or {}
             res = editorial_edit.execute(data, claimed["product"], {**pl, "prompt": claimed["prompt"], "size": claimed["size"]},
                                          lambda img, m, pr, sz: _ai_edit(img, m, pr, sz, model=s["model"], quality=s["quality"],
                                                                          run_id=None, out=out))
         except Exception as e:  # noqa: BLE001
-            res = {"ok": False, "spent": bool(out.get("cost") is not None), "why": f"greška obrade ({str(e)[:120]})"}
+            res = {"ok": False, "why": f"greška obrade ({str(e)[:120]})"}
         cost = out.get("cost")
-        if not res["ok"] and not res.get("spent") and not out.get("called") and not out.get("billed_unknown"):
-            # nothing was paid (no price, budget, network before the call): it waits again, nothing is lost
+        if not out.get("called"):
+            # nothing was paid (no price, budget, OpenAI refused the request): it waits again, nothing is lost
             db.exec("update photo_edits set state = 'ceka', updated_at = now() where id = %s", [claimed["id"]])
             failed.append({"id": str(claimed["id"]), "product": claimed["product"], "why": out.get("error") or res["why"], "paid": False})
             continue
         spent += float(cost or 0)
-        qc = {"plan": pl, "composition": res.get("composition") or {}, "why": [] if res["ok"] else [res["why"]],
+        # paid: the cost is written at once, whatever happens next
+        db.exec("update photo_edits set cost_eur = %s, usage = %s, updated_at = now() where id = %s",
+                [cost, _j(out.get("usage") or {}), claimed["id"]])
+        why_fail = "" if res["ok"] else (res["why"] if not out.get("billed_unknown") else
+                                         f"OpenAI nije vratio obrađenu fotografiju ({out.get('error') or 'veza prekinuta'}); "
+                                         "poziv se računa kao plaćen po proceni i ne ponavlja se")
+        qc = {"plan": pl, "composition": res.get("composition") or {}, "why": [why_fail] if why_fail else [],
               "checks": (res.get("composition") or {}).get("checks") or {}}
         if not res["ok"]:
-            db.exec("""update photo_edits set state = 'neuspelo', qc = %s, cost_eur = %s, usage = %s, done_at = now(), updated_at = now()
-                       where id = %s""", [_j(qc), cost, _j(out.get("usage") or {}), claimed["id"]])
-            failed.append({"id": str(claimed["id"]), "product": claimed["product"], "why": res["why"], "paid": True})
+            db.exec("update photo_edits set state = 'neuspelo', qc = %s, done_at = now(), updated_at = now() where id = %s",
+                    [_j(qc), claimed["id"]])
+            failed.append({"id": str(claimed["id"]), "product": claimed["product"], "why": why_fail, "paid": True})
             continue
-        path, _ = storage.save(f"assets/{article_id}/edit-{str(claimed['id'])[:8]}.jpg", res["data"])
-        comp = {**res["composition"], "edit_id": str(claimed["id"]), "cost_eur": cost, "model": s["model"], "quality": s["quality"]}
-        asset_id = _place_edit(a, v, claimed, res, comp)
-        db.exec("""update photo_edits set state = 'obradjeno', qc = %s, cost_eur = %s, usage = %s, result_path = %s,
-                   result_asset_id = %s, done_at = now(), updated_at = now() where id = %s""",
-                [_j(qc), cost, _j(out.get("usage") or {}), path, asset_id, claimed["id"]])
+        path = None
+        try:
+            path, _ = storage.save(f"assets/{article_id}/edit-{str(claimed['id'])[:8]}.jpg", res["data"])
+            db.exec("update photo_edits set result_path = %s, qc = %s where id = %s", [path, _j(qc), claimed["id"]])
+            comp = {**res["composition"], "edit_id": str(claimed["id"]), "cost_eur": cost, "model": s["model"], "quality": s["quality"]}
+            asset_id = _place_edit(a, v, claimed, res, comp)
+        except Exception as e:  # noqa: BLE001 - paid, but not placed: kept as failed with its cost, never paid again
+            why_fail = f"obrada je plaćena, ali fotografija nije sačuvana ili postavljena ({str(e)[:120]})"
+            db.exec("""update photo_edits set state = 'neuspelo', qc = %s, result_path = %s, done_at = now(), updated_at = now()
+                       where id = %s""", [_j({**qc, "why": [why_fail]}), path, claimed["id"]])
+            failed.append({"id": str(claimed["id"]), "product": claimed["product"], "why": why_fail, "paid": True})
+            continue
+        db.exec("""update photo_edits set state = 'obradjeno', result_asset_id = %s, done_at = now(), updated_at = now()
+                   where id = %s""", [asset_id, claimed["id"]])
         done.append({"id": str(claimed["id"]), "product": claimed["product"], "asset_id": asset_id, "cost_eur": cost})
     db.audit("user" if user_id else "system", str(user_id or "nina"), "photo_edits.run", "article", article_id,
-             {"done": len(done), "failed": len(failed), "skipped": len(skipped), "cost_eur": round(spent, 4), "auto": auto})
-    if done or failed:
-        art_key = inline_art.category_key(db.val("select name_sr from categories where id = %s", [a["category_id"]]) or "",
-                                          v["headline"] or "", (v.get("extra") or {}).get("products") or [])
-        qcr = visual_qc.check(article_id, v, None, art_key)
-        visual_qc.save(article_id, qcr)
-    return {"done": done, "failed": failed, "skipped": skipped, "cost_eur": round(spent, 4)}
+             {"done": len(done), "failed": len(failed), "skipped": len(skipped), "dropped": len(dropped),
+              "cost_eur": round(spent, 4), "auto": auto})
+    if done or failed or dropped:
+        _refresh_visual_qc(a, v)
+    return {"done": done, "failed": failed, "skipped": skipped, "dropped": dropped, "cost_eur": round(spent, 4)}
+
+
+def _refresh_visual_qc(a: dict, v: dict) -> None:
+    art_key = inline_art.category_key(db.val("select name_sr from categories where id = %s", [a["category_id"]]) or "",
+                                      v["headline"] or "", (v.get("extra") or {}).get("products") or [])
+    visual_qc.save(str(a["id"]), visual_qc.check(str(a["id"]), v, None, art_key))
+
+
+def dismiss_photo_edit(article_id: str, edit_id: str) -> bool:
+    """„Odbaci“: the planned processing is dropped (free) and Nina's report is refreshed."""
+    n = db.exec("""update photo_edits set state = 'odbaceno', updated_at = now() where id = %s and article_id = %s
+                   and state = 'ceka'""", [edit_id, article_id])
+    a = db.one("select * from articles where id = %s", [article_id])
+    if a and a["current_version_id"]:
+        _refresh_visual_qc(a, db.one("select * from article_versions where id = %s", [a["current_version_id"]]))
+    return bool(n)
 
 
 def _place_edit(a: dict, v: dict, row: dict, res: dict, comp: dict) -> str | None:
     """The processed photo goes where its original was planned; Nina's catalogue photo there is switched off. A cover
-    is placed only when the text has no cover of its own (an approved cover is never replaced)."""
+    is placed only when the text has no cover, or an AI one that was never approved and is not hers (reviewer
+    2026-12-29); otherwise the result stays in the library for her."""
     article_id = str(a["id"])
     src = {"image_url": row["image_url"], "page_url": row["page_url"], "publisher": row["publisher"],
            "host": brand_library_host(row["page_url"])}
     if row["target"] == "naslovna":
-        cur = db.one("""select origin from visual_assets where article_id = %s and active and is_primary and format = 'web_featured'
+        cur = db.one("""select * from visual_assets where article_id = %s and active and is_primary and format = 'web_featured'
                         and social_post_id is null""", [article_id])
-        if cur and cur["origin"] not in ("ai_generated", "placeholder"):
+        if cur and (cur["origin"] not in ("ai_generated", "placeholder") or photo_review.kept_by_owner(cur)
+                    or _ever_approved(article_id)):
             return None   # kept in the library (result_path) for her; the cover she has stays
         part = {"product": row["product"], "image_url": row["image_url"], "page_url": row["page_url"],
                 "host": src["host"], "publisher": row["publisher"], "credit": f"Foto: {row['publisher']}" if row["publisher"] else "",
@@ -3760,8 +3936,8 @@ def _place_edit(a: dict, v: dict, row: dict, res: dict, comp: dict) -> str | Non
             got = _save_cover(article_id, res["data"], desc, row["product"], conn=c)
         return str(got["id"])
     old = db.one("select * from visual_assets where id = %s and active", [row["replaces_asset_id"]]) if row["replaces_asset_id"] else None
-    if old and photo_review.by_owner(old):
-        old = None   # her own photo is never replaced
+    if row["replaces_asset_id"] and (not old or photo_review.by_owner(old)):
+        return None   # her own photo is never replaced, and a photo she removed is not brought back: kept in the library
     chosen = ({k: x for k, x in ((old.get("render_report") or {}).get("input") or {}).items() if k != "photos"}
               if old and photo_review.chosen_by_owner(old) else None)
     report = {"edit_id": comp["edit_id"], **({"input": chosen} if chosen else {}),

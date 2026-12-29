@@ -79,7 +79,7 @@ export function PhotoEdits({ id, onDone }: { id: string; onDone: () => void }) {
   return <div className="rounded-lg border border-[var(--color-line)] p-3 mt-3 text-xs grid gap-2">
     <b className="text-sm">Obrada fotografija (Nina, OpenAI Image Edits)</b>
     <span className="text-[var(--color-muted)]">Proizvod ostaje original (maska i vraćeni pikseli originala), menja se samo okolina. Ništa se ne plaća
-      dok ne potvrdiš procenu. Jedan plaćeni pokušaj po fotografiji. Potrošeno na ovaj tekst {d.spent_eur.toFixed(2)} €, ostalo {d.left_eur.toFixed(2)} € od maksimuma.</span>
+      dok ne potvrdiš procenu. Jedan plaćeni pokušaj po fotografiji i mestu (tekst i naslovna od iste fotografije su dva poziva), bez automatskog ponavljanja. Pogledaj svaku obrađenu fotografiju pre odobrenja. Potrošeno na ovaj tekst {d.spent_eur.toFixed(2)} €, ostalo {d.left_eur.toFixed(2)} € od maksimuma.</span>
     <ul className="grid gap-1.5">{d.items.map((i: any) => <li key={i.id} className="flex gap-2 items-center">
       {i.state === "ceka" && <input type="checkbox" checked={sel.includes(i.id)}
         onChange={e => setSel(e.target.checked ? [...sel, i.id] : sel.filter(x => x !== i.id))} />}
@@ -96,7 +96,7 @@ export function PhotoEdits({ id, onDone }: { id: string; onDone: () => void }) {
         if (!confirm(`Pokrenuti obradu ${sel.length} fotografija? Procena troška: ${total.toFixed(2)} €.`)) return;
         a.run(async () => {
           const r: any = await post(`/api/articles/${id}/photo-edits/run`, { ids: sel, confirm_eur: total });
-          setMsg(`Obrađeno ${r.done.length}, nije prošlo ${r.failed.length}${r.failed.length ? ` (${r.failed.map((f: any) => `${f.product}: ${f.why}`).join("; ")})` : ""}. Trošak ${r.cost_eur.toFixed(2)} €.`);
+          setMsg(`Obrađeno ${r.done.length}, nije prošlo ${r.failed.length}${r.failed.length ? ` (${r.failed.map((f: any) => `${f.product}: ${f.why}`).join("; ")})` : ""}${(r.dropped || []).length ? `. Bez troška izostavljeno ${r.dropped.length} (${r.dropped.map((f: any) => `${f.product}: ${f.why}`).join("; ")})` : ""}${(r.skipped || []).length ? `. Preskočeno ${r.skipped.length} (maksimum ili već u obradi)` : ""}. Trošak ${r.cost_eur.toFixed(2)} €.`);
           setSel([]); load(); onDone();
         });
       }}>{a.busy ? "…" : `Obradi izabrane (procena ${total.toFixed(2)} €)`}</button>

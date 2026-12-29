@@ -29,10 +29,13 @@ from . import cover_art
 INLINE_SIZE = (1536, 1024)   # in the text (3:2)
 COVER_SIZE = (1600, 896)     # portal cover: edges in multiples of 16 for the API, then fitted to 1600 × 900
 MAX_PIXEL_DRIFT = 3.0        # mean difference of the product's pixels after compositing (JPEG rounding only)
+MAX_MODEL_DRIFT = 40.0       # mean difference inside the protected product in the model's own picture: above it the
+                             # model ignored the mask (reviewer 2026-12-29); a first guess, to be checked on real results
+MAX_WHITE_RIM = 0.18         # share of near-white pixels in the ring around the product, above the scene's own
 
 # owner 2026-12-29: the look follows the category, the article's theme and the product's own character
 FAMILIES = {
-    "parfem": (r"parfem|perfume|miris|eau de|edp|edt|toaletna voda|kolonj",
+    "parfem": (r"\b(?:parfem|perfume|miris|eau de|edp\b|edt\b|toaletn\w* vod|kolonj)",
                ["a still life on a slab of polished travertine stone, a fold of champagne silk behind, low warm side light "
                 "through glass casting long soft shadows and amber caustics",
                 "on a dark oiled walnut wood surface, a few dry botanicals out of focus, a single shaft of evening light, "
@@ -41,8 +44,8 @@ FAMILIES = {
                 "delicate glass refractions on the stone",
                 "on a mirrored tray with a draped ivory satin cloth, candle-warm light, a hint of smoke in the air, "
                 "intimate nocturnal mood"]),
-    "beauty": (r"maskar|mascara|ruž|ruz|karmin|lipstick|serum|krem|cream|puder|šmink|smink|tuš|ajlajner|eyeliner|"
-               r"nega|kozmet|lepot|beauty|skin|koža|koza|kos[ae]",
+    "beauty": (r"\b(?:maskar|mascara|ruž|ruz\b|karmin|lipstick|serum|krem|cream|puder|šmink|smink|tuš\b|ajlajner|eyeliner|"
+               r"neg[aeiu]\b|kozmet|lepot|beauty|skin|kož[aeiu]\b|koz[aeiu]\b|kos[aeu]\b)",
                ["a beauty campaign still life: the product on a creamy smear of its own texture and a soft swatch, "
                 "diffused studio light from above, a gentle contact shadow, a blush-toned paper backdrop",
                 "on a wet glossy surface with small water droplets, crisp natural daylight from the side, "
@@ -50,7 +53,7 @@ FAMILIES = {
                 "on a sculptural pale plaster pedestal, soft window light, a sheer fabric in the background, "
                 "warm skin-like tones",
                 "on a textured terracotta tile with a sprig of greenery, sunlit, with a soft dappled leaf shadow"]),
-    "fashion": (r"moda|fashion|torb|cipel|patik|sat\b|satov|nakit|haljin|kaput|naočar|naocar",
+    "fashion": (r"\b(?:moda|modn|fashion|torb|cipel|patik|sat\b|satov|nakit|haljin|kaput|naočar|naocar)",
                 ["a luxury fashion campaign: the product on a minimal concrete step in front of clean architecture, "
                  "hard late-afternoon sun, graphic shadows",
                  "on a premium leather and brushed metal surface, a single directional studio light, rich shadows",
@@ -70,12 +73,23 @@ RULES = ("Keep the product exactly as it is: do not redraw, retouch, move, resiz
          "no other products, no people, no hands, no collage, no mosaic, no frame, no plain white or one-colour backdrop.")
 
 
+_ART_FAMILY = {"parfem": "parfem", "beauty": "beauty", "moda": "fashion"}
+
+
+def _match_family(text: str) -> str:
+    t = f" {text or ''} ".lower()
+    return next((name for name, (rx, _) in FAMILIES.items() if name != "lifestyle" and re.search(rx, t)), "")
+
+
 def family(art_key: str = "", label: str = "", theme: str = "") -> str:
-    text = f" {label} {theme} {art_key} ".lower()
-    for name, (rx, _) in FAMILIES.items():
-        if name != "lifestyle" and re.search(rx, text):
-            return name
-    return "lifestyle"
+    """The product's own name decides first (a bag in a text about scents is fashion), then the article's category,
+    and only without a category the words of the theme (reviewer 2026-12-29: whole words, no "nega" in "negativne")."""
+    got = _match_family(label)
+    if got:
+        return got
+    if art_key:
+        return _ART_FAMILY.get(art_key, "lifestyle")
+    return _match_family(theme) or "lifestyle"
 
 
 def prompt(label: str, *, fam: str, theme: str = "", scene: str = "", seed: int = 0) -> tuple[str, str]:
@@ -115,23 +129,33 @@ def build(p: cover_art.Part, size: tuple[int, int], seed: int) -> tuple[Image.Im
     return base, alpha, (x, y)
 
 
+def _core(alpha: Image.Image) -> Image.Image:
+    """The product's solid inside: what the mask protects and where the original pixels go back. Its soft outline is
+    left to the model, so no rim of the old (white) backdrop is pasted over the new scene; a thin part (a wand) that
+    would vanish when the outline is trimmed keeps its whole outline instead."""
+    hard = alpha.point(lambda v: 255 if v > 200 else 0)
+    core = hard.filter(ImageFilter.MinFilter(3))
+    if _pieces(core) < _pieces(hard):
+        core = hard
+    return core
+
+
 def mask_png(alpha: Image.Image) -> bytes:
-    """OpenAI mask: transparent where the model may paint, opaque over the product's solid inside. The soft outline
-    stays paintable (so no rim of the old backdrop is left); the original pixels are composited back over it anyway."""
-    keep = alpha.point(lambda v: 255 if v > 200 else 0).filter(ImageFilter.MinFilter(3))
+    """OpenAI mask: transparent where the model may paint, opaque over the product's solid inside (_core)."""
     m = Image.new("RGBA", alpha.size, (0, 0, 0, 0))
-    m.putalpha(keep)
+    m.putalpha(_core(alpha))
     return _png(m)
 
 
 def composite(out: bytes, base: Image.Image, alpha: Image.Image) -> tuple[Image.Image, float]:
-    """The product's original pixels over the model's picture; also how far the model had drifted inside the product."""
+    """The product's original pixels (its solid inside) over the model's picture; also how far the model had drifted
+    inside the product, which shows whether it respected the mask at all."""
     im = Image.open(io.BytesIO(out)).convert("RGB")
     if im.size != base.size:
         im = im.resize(base.size, Image.LANCZOS)
-    hard = alpha.point(lambda v: 255 if v > 200 else 0)
-    drift = ImageStat.Stat(ImageChops.difference(im, base).convert("L"), mask=hard).mean[0] if hard.getbbox() else 0.0
-    im.paste(base, (0, 0), alpha)
+    core = _core(alpha)
+    drift = ImageStat.Stat(ImageChops.difference(im, base).convert("L"), mask=core).mean[0] if core.getbbox() else 0.0
+    im.paste(base, (0, 0), core.filter(ImageFilter.GaussianBlur(0.7)))
     return im, drift
 
 
@@ -141,32 +165,100 @@ def _pieces(alpha: Image.Image) -> int:
     return sum(1 for c in comps if c[1] >= big * cover_art.PART_MIN_SHARE)
 
 
-def compare(base: Image.Image, alpha: Image.Image, final: Image.Image, cut_alpha_pieces: int) -> dict:
-    """Nina's comparison of the original and the processed photo. {"ok", "checks": {...}, "why": [...]}"""
-    from . import inline_art
+def _whitish(px: tuple) -> bool:
+    return min(px) > 222 and max(px) - min(px) < 26
+
+
+def white_rim(final: Image.Image, alpha: Image.Image) -> float:
+    """Share of near-white pixels in a thin ring around the product, above what the scene itself has (a white rim of
+    the old backdrop, a strip under the product). 0 = none."""
+    small = 512 / max(final.size)
+    f = final.resize((max(1, round(final.width * small)), max(1, round(final.height * small))))
+    hard = alpha.point(lambda v: 255 if v > 127 else 0).resize(f.size)
+    near = hard.filter(ImageFilter.MaxFilter(7))
+    far = hard.filter(ImageFilter.MaxFilter(21))
+    ring = ImageChops.subtract(near, hard)
+    fp, rp, farp = list(f.getdata()), list(ring.getdata()), list(far.getdata())
+    ring_px = [fp[i] for i, v in enumerate(rp) if v > 127]
+    rest = [fp[i] for i, v in enumerate(farp) if v < 128]
+    if not ring_px or not rest:
+        return 0.0
+    r = sum(map(_whitish, ring_px)) / len(ring_px)
+    bg = sum(map(_whitish, rest)) / len(rest)
+    return round(max(0.0, r - 2 * bg), 3)
+
+
+def second_copy(final: Image.Image, base: Image.Image, alpha: Image.Image) -> bool:
+    """Does the product appear a second time elsewhere in the picture (a copy the model invented)? A rough match of the
+    product's own pixels at a few sizes, away from its real place. A changed, re-lit copy is not caught: the owner
+    looks at every processed photo before approving it."""
     hard = alpha.point(lambda v: 255 if v > 200 else 0)
-    diff = ImageStat.Stat(ImageChops.difference(final, base).convert("L"), mask=hard).mean[0] if hard.getbbox() else 255.0
+    box = hard.getbbox()
+    if not box:
+        return False
+    sc = 160 / final.width
+    f = final.convert("L").resize((160, max(1, round(final.height * sc))), Image.LANCZOS).filter(ImageFilter.GaussianBlur(0.8))
+    prod, m = base.convert("L").crop(box), hard.crop(box)
+    ox0, oy0, ox1, oy1 = (v * sc for v in box)
+    for k in (0.6, 0.8, 1.0, 1.25):
+        pw, ph = round(prod.width * sc * k), round(prod.height * sc * k)
+        if pw < 6 or ph < 6 or pw >= f.width or ph >= f.height:
+            continue
+        t = prod.resize((pw, ph), Image.LANCZOS).filter(ImageFilter.GaussianBlur(0.8))
+        tm = m.resize((pw, ph)).point(lambda v: 255 if v > 127 else 0)
+        st = ImageStat.Stat(t, mask=tm)
+        if not tm.getbbox() or st.stddev[0] < 12:
+            continue   # a flat product can't be told from a flat surface
+        for y in range(0, f.height - ph + 1):
+            for x in range(0, f.width - pw + 1):
+                ix = max(0.0, min(x + pw, ox1) - max(x, ox0))
+                iy = max(0.0, min(y + ph, oy1) - max(y, oy0))
+                if ix * iy > 0.25 * pw * ph:
+                    continue
+                mad = ImageStat.Stat(ImageChops.difference(f.crop((x, y, x + pw, y + ph)), t), mask=tm).mean[0]
+                if mad < min(12.0, 0.45 * st.stddev[0]):
+                    return True
+    return False
+
+
+def compare(base: Image.Image, alpha: Image.Image, final: Image.Image, cut_alpha_pieces: int, drift: float = 0.0) -> dict:
+    """Nina's comparison of the original and the processed photo. {"ok", "checks": {...}, "why": [...]}
+    cut_alpha_pieces: the pieces of the product in the ORIGINAL photo's cut (not of the placed copy)."""
+    from . import inline_art
+    core = _core(alpha)
+    diff = ImageStat.Stat(ImageChops.difference(final, base).convert("L"), mask=core).mean[0] if core.getbbox() else 255.0
     buf = io.BytesIO()
     final.save(buf, "JPEG", quality=92)
     data = buf.getvalue()
     seen = inline_art.look(data)
     good, bad = inline_art.quality(data, stylized=True)
+    rim = white_rim(final, alpha)
     checks = {
         "product_pixels_unchanged": diff <= MAX_PIXEL_DRIFT,
-        "all_parts_kept": _pieces(alpha) == cut_alpha_pieces,
+        "model_respected_mask": drift <= MAX_MODEL_DRIFT,
+        "all_parts_kept": _pieces(core) == cut_alpha_pieces == _pieces(alpha),
+        "no_white_rim": rim <= MAX_WHITE_RIM,
+        "no_second_copy": not second_copy(final, base, alpha),
         "editorial_look": seen["look"] != "katalog",
         "quality": good,
     }
     why = []
     if not checks["product_pixels_unchanged"]:
         why.append("proizvod na obrađenoj fotografiji nije isti kao na originalu")
+    if not checks["model_respected_mask"]:
+        why.append(f"model nije poštovao masku proizvoda (odstupanje {drift:.0f}); rezultat se ne prikazuje")
     if not checks["all_parts_kept"]:
-        why.append("nije sačuvan svaki deo proizvoda")
+        why.append("nije sačuvan svaki deo proizvoda iz originalne fotografije")
+    if not checks["no_white_rim"]:
+        why.append("oko proizvoda je ostao beli rub stare pozadine")
+    if not checks["no_second_copy"]:
+        why.append("proizvod se na slici pojavljuje još jednom (izmišljen primerak)")
     if not checks["editorial_look"]:
         why.append("rezultat i dalje izgleda kao kataloška fotografija")
     if not good:
         why += bad
-    return {"ok": all(checks.values()), "checks": checks, "why": why, "data": data, "product_diff": round(diff, 2)}
+    return {"ok": all(checks.values()), "checks": checks, "why": why, "data": data, "product_diff": round(diff, 2),
+            "white_rim": rim}
 
 
 class NotProcessable(ValueError):
@@ -194,21 +286,22 @@ def execute(data: bytes, label: str, pl: dict, editor) -> dict:
     if p.cut is None:
         return {"ok": False, "spent": False, "why": f"proizvod se ne može pouzdano zaštititi maskom ({p.cut_refused})"}
     base, alpha, at = build(p, size, pl["seed"])
-    pieces = _pieces(alpha)
+    pieces = _pieces(p.cut.getchannel("A"))   # the pieces of the product in the original photo
     out = editor(_png(base), mask_png(alpha), pl["prompt"], pl["size"])
     if out is None:
-        return {"ok": False, "spent": False, "why": "obrada nije pokrenuta (budžet, cena modela ili veza sa OpenAI)"}
+        return {"ok": False, "spent": False, "why": "OpenAI nije vratio obrađenu fotografiju"}
     final, drift = composite(out, base, alpha)
     if size == COVER_SIZE:
         final = final.resize((cover_art.W, cover_art.H), Image.LANCZOS)
         base = base.resize(final.size, Image.LANCZOS)
         alpha = alpha.resize(final.size, Image.LANCZOS)
-    res = compare(base, alpha, final, pieces)
+    res = compare(base, alpha, final, pieces, drift)
     record = {"kind": "u_tekstu" if size == INLINE_SIZE else "naslovna", "style": "editorial_ai_obrada",
               "style_label": "editorial obrada originalne fotografije proizvoda (OpenAI Image Edits, proizvod zaštićen)",
               "method": "openai_images_edits", "family": pl["family"], "scene": pl["scene"], "prompt": pl["prompt"],
               "mask": True, "composited_original_pixels": True, "model_drift_inside_product": round(drift, 2),
-              "placement": list(at), "size": list(final.size), "checks": res["checks"],
+              "placement": list(at), "size": list(final.size), "checks": res["checks"], "white_rim": res.get("white_rim"),
+              "look_before_approval": "pogledaj obrađenu fotografiju pre odobrenja (provera piksela ne vidi sve)",
               "parts": [{"product": label, "pieces": pieces}],
               "processing_note": "okolina nova (OpenAI Image Edits), proizvod i svi njegovi delovi su pikseli originala",
               "rights_note": ("Obrađena je fotografija izvora: okolina je nova (OpenAI Image Edits), proizvod je original "

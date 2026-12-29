@@ -115,6 +115,9 @@ def check(article_id: str, version: dict, status: dict | None = None, art: str =
             unresolved.append({"place": place, "product": e["product"], "kind": "neuspela_obrada", "edit_id": str(e["id"]),
                                "why": "editorial obrada nije prošla Ninu proveru (" + "; ".join((e["qc"] or {}).get("why") or [])[:160]
                                       + "); ne prikazuje se i ne ponavlja automatski"})
+        elif e["state"] == "u_obradi":
+            unresolved.append({"place": place, "product": e["product"], "kind": "ceka_obradu", "edit_id": str(e["id"]),
+                               "why": "editorial obrada je upravo u toku"})
         else:
             unresolved.append({"place": place, "product": e["product"], "kind": "ceka_obradu", "edit_id": str(e["id"]),
                                "why": f"originalna fotografija čeka editorial obradu (procena {float(e['est_eur'] or 0):.2f} €; pokrećeš ti)"})

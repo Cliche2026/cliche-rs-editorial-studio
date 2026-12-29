@@ -44,8 +44,8 @@ create table if not exists photo_edits (
 );
 create index if not exists photo_edits_article on photo_edits(article_id, state);
 create index if not exists photo_edits_product on photo_edits(lower(product), state);
--- at most one paid processing of one photo for one product and use (states that were paid or are being paid)
-create unique index if not exists photo_edits_once on photo_edits(source_hash, lower(product), target)
+-- at most one paid processing of one photo per use (text or cover), whatever the product is called (paid or being paid)
+create unique index if not exists photo_edits_once on photo_edits(source_hash, target)
   where state in ('u_obradi', 'obradjeno', 'neuspelo');
 
 -- GPT Image prices per 1M tokens, separately for image input (official model page, 2026-12-28: gpt-image-2.6-sunburst
