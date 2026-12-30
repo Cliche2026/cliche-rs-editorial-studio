@@ -5,7 +5,7 @@ import threading
 import time
 
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from photo_fixtures import scene_jpeg
 from app import db
@@ -413,3 +413,40 @@ def test_a_processing_left_in_progress_is_booked_in_the_monthly_budget(monkeypat
     assert _edit_events()["n"] == before["n"] + 1
     photo_edits.recover_stale()
     assert _edit_events()["n"] == before["n"] + 1, "jednom, ne pri svakom čitanju"
+
+
+# ======================================================================================== review round 3 (8216512)
+def _white_product(kind):
+    im = Image.new("RGB", (1600, 1600), (255, 255, 255))
+    q = ImageDraw.Draw(im)
+    if kind == "tuba":     # a white tube, barely darker than the backdrop, shaded only at its sides
+        for x in range(650, 950):
+            k = 1 - (70 / 255) * (abs((x - 650) / 300 - .5) * 2) ** 3
+            q.line([(x, 260), (x, 1340)], fill=tuple(int(v * k) for v in (240, 239, 236)))
+        q.rectangle([720, 600, 880, 640], fill=(40, 40, 40))
+    else:                  # a white jar under a dark lid
+        q.rectangle([500, 800, 1100, 950], fill=(30, 30, 30))
+        for x in range(520, 1080):
+            k = 1 - (70 / 255) * (abs((x - 520) / 560 - .5) * 2) ** 3
+            q.line([(x, 950), (x, 1300)], fill=tuple(int(v * k) for v in (243, 242, 240)))
+    im = im.filter(ImageFilter.GaussianBlur(.8))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=95)
+    return b.getvalue()
+
+
+@pytest.mark.parametrize("kind", ["tuba", "tegla"])
+def test_a_really_white_product_keeps_its_whole_outline(kind):
+    p = editorial_edit.cover_art.prepare(_white_product(kind), "Lumina krema")
+    assert p.cut is not None, p.cut_refused
+    before = p.cut.getchannel("A").point(lambda v: 255 if v > 127 else 0)
+    after = editorial_edit.clean_edge(p.cut, p.plain).getchannel("A").point(lambda v: 255 if v > 127 else 0)
+    assert before.getbbox() == after.getbbox(), "ravno dno i vrh ostaju"
+    assert sum(after.histogram()[128:]) / sum(before.histogram()[128:]) > 0.995, "bez zareza u belom proizvodu"
+
+
+def test_the_white_strip_under_a_coloured_bottle_is_still_cleaned():
+    p = editorial_edit.cover_art.prepare(packshot(color=(150, 30, 40)), "Lumina serum")
+    before = p.cut.getchannel("A").point(lambda v: 255 if v > 127 else 0).getbbox()
+    after = editorial_edit.clean_edge(p.cut, p.plain).getchannel("A").point(lambda v: 255 if v > 127 else 0).getbbox()
+    assert after[3] < before[3]

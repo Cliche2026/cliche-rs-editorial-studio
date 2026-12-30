@@ -158,8 +158,14 @@ def clean_edge(cut: Image.Image, plain: tuple | None) -> Image.Image:
     d = ImageChops.difference(rgb, bg)
     r, g, b = d.split()
     dist = ImageChops.lighter(ImageChops.lighter(r, g), b)
-    near_bg = dist.point(lambda v: 255 if v < BACKDROP_DIST else 0)
-    drop = ImageChops.multiply(edge, near_bg)
+    near_bg = ImageChops.multiply(dist.point(lambda v: 255 if v < BACKDROP_DIST else 0), solid)
+    # reviewer 2026-12-29 (round 3): a backdrop-coloured area that reaches deeper into the cut than EDGE_PX is the
+    # product itself (a white tube, a white cap): grown from the inside, it is kept whole
+    keep = ImageChops.multiply(near_bg, inner)
+    if keep.getbbox():
+        for _ in range(EDGE_PX + 2):
+            keep = ImageChops.multiply(keep.filter(ImageFilter.MaxFilter(3)), near_bg)
+    drop = ImageChops.subtract(ImageChops.multiply(edge, near_bg), keep)
     if not drop.getbbox():
         return cut
     out = cut.copy()
