@@ -93,6 +93,9 @@ PROTECTION = re.compile(r"(?i)captcha|checking your browser|just a moment\.\.\.|
 UA_TOKEN = "ClicheEditorialStudio"
 ENOUGH = 2               # usable photos of this product that end the search (when one of them names the product)
 MAX_PAGES = 4            # product pages opened per product (primary + fallbacks)
+PRIORITY_EXTRA = 2       # owner 2026-12-29 (V12): the product's own pages (its direct link, an official page naming it)
+                         # may still be opened when weaker pages used the four
+MAX_WEAK_PAGES = 2       # pages that name nothing of the product (category, home, unknown) never take more than two
 MAX_SITEMAPS = 4         # sitemap files read per brand host
 MAX_USABLE = 5           # usable photos kept per product
 PER_PAGE = 5             # photos downloaded from one page (after ranking every address the page offers)
@@ -964,6 +967,7 @@ class ProductSearch:
         self.tried_imgs: set[str] = set()
         self.seen_pages: set[str] = set()
         self.opened = 0
+        self.weak_opened = 0
         # PR 35: with the brand library (memory), the pages are ranked (pages that worked before, Milica's link and her
         # already-paid search results, trust, past success, region, rights) and paused or rejected sources are left out
         self.memory = memory
@@ -1218,10 +1222,33 @@ class ProductSearch:
         return any(_host(a.get("final_url") or a.get("url") or "") == h and a.get("ok") is False
                    and re.search(r"vratio (401|403|429)\b|zaštitnu stranicu", str(a.get("result") or "")) for a in self.attempts)
 
+    def priority(self, url: str, role: str) -> int:
+        """Owner 2026-12-29 (V12): 0 = the product's own page (Milica's direct link, a page that worked before, an
+        official page whose address names the product), 1 = another page of the brand's own site or press centre,
+        2 = a trusted shop's page of the exact product, 3 = anything else (a category, a page naming nothing)."""
+        h = _host(url)
+        names = _names(url, self.ident, "")
+        if "Miličin link" in role or "ranije uspešna" in role:
+            return 0
+        brand_site = is_brand_host(h, self.brand) or classify(url, self.brand, self.media, other_brands=self.others) in ("brend", "press")
+        if brand_site:
+            return 0 if names == 2 else 1
+        if h in self.shops and names == 2:
+            return 2
+        return 3
+
+    def _weak(self, url: str, role: str) -> bool:
+        return self.priority(url, role) == 3 or (self.priority(url, role) == 1 and _names(url, self.ident, "") == 0)
+
     def _pick(self) -> int:
         """Owner 2026-12-18 (PR 35): the four pages of a product are not all spent on one weak site. With the library, a
         page on a host that already gave two opened pages without a relevant photo waits while a page on another host
-        is waiting; with no alternative it is opened (an adaptive rule, not a ban)."""
+        is waiting; with no alternative it is opened (an adaptive rule, not a ban).
+        Owner 2026-12-29 (V12): the product's own pages (direct link, official page naming it) always come first."""
+        if len(self.queue) >= 2:
+            best = min(range(len(self.queue)), key=lambda i: (self.priority(self.queue[i][0], self.queue[i][1]), i))
+            if self.priority(self.queue[best][0], self.queue[best][1]) < self.priority(self.queue[0][0], self.queue[0][1]):
+                return best
         if self.memory is None or len(self.queue) < 2:
             return 0
         good = {_host(c["page_url"]) for c in self.usable if self.relevant(c)}
@@ -1460,8 +1487,13 @@ class ProductSearch:
         if kind == "drugi_brend":
             att.update(ok=False, result="nije otvarano: sajt drugog brenda iz teksta, nije izvor za ovaj proizvod")
             return
-        if self.opened >= MAX_PAGES:
-            att.update(ok=False, result=f"preskočeno: već je otvoreno {MAX_PAGES} stranice za ovaj proizvod")
+        prio = self.priority(url, role)
+        limit = MAX_PAGES + (PRIORITY_EXTRA if prio == 0 else 0)
+        if self.opened >= limit:
+            att.update(ok=False, result=f"preskočeno: već je otvoreno {self.opened} stranica za ovaj proizvod")
+            return
+        if self._weak(url, role) and self.weak_opened >= MAX_WEAK_PAGES:
+            att.update(ok=False, result=f"preskočeno: stranica ne imenuje proizvod, a već su otvorene {MAX_WEAK_PAGES} takve")
             return
         try:
             self.tried = True
@@ -1472,6 +1504,7 @@ class ProductSearch:
                 return
             body, ctype, final = net.get(url, "text/html,application/xhtml+xml", images.MAX_PAGE_BYTES)
             self.opened += 1
+            self.weak_opened += self._weak(url, role)
             self.host_opened[_host(url)] = self.host_opened.get(_host(url), 0) + 1
         except (images.ImageRejected, UnsafeUrl) as e:
             if str(e).startswith(LEASE_STOP):

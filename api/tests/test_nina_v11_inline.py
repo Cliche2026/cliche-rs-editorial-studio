@@ -41,12 +41,14 @@ def test_a_photo_from_her_link_is_placed_in_the_products_section_with_its_source
     assert db.val("select count(*) from audit_logs where action = 'inline_photo.from_url' and entity_id = %s", [aid]) == 1
 
 
-def test_a_catalogue_photo_from_her_link_is_stylized_not_placed_as_it_is(monkeypatch):
+def test_a_catalogue_photo_from_her_link_is_processed_not_placed_as_it_is(monkeypatch):
     aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
     _link(monkeypatch, packshot())
     r = h.place_from_url(aid, IMG, page_url=PAGE, product="Lumina Volume Noir maskara")
+    assert r["pending"] and not _inline(aid) and "procena" in r["note"], "V12: čeka obradu, procena pre troška"
+    h.run_photo_edits(aid, [r["edit_id"]], confirm_eur=h.estimate_photo_edits(aid)["total_eur"])
     x = _inline(aid)[0]
-    assert r["stylized"] and (x["composition"] or {}).get("kind") == "u_tekstu"
+    assert (x["composition"] or {}).get("kind") == "u_tekstu" and x["source_page_url"] == PAGE
     assert inline_art.look(storage.read(x["storage_path"]))["look"] == "editorial"
     assert not photo_review.catalogue(x, "beauty")
 
@@ -104,7 +106,9 @@ def test_nina_finds_duplicates_and_low_resolution_and_keeps_the_lists_apart():
     _asset(aid, "Mala", scene_jpeg(500, 330, (30, 90, 40)), placement="Kraj")
     v = db.one("select v.* from article_versions v join articles a on a.current_version_id = v.id where a.id = %s", [aid])
     qc = visual_qc.check(aid, v, None, "beauty")
-    why = {u["place"]: u["why"] for u in qc["unresolved"]}
+    why = {}
+    for u in qc["unresolved"]:
+        why.setdefault(u["place"], u["why"])
     assert "duplikat" in why["Lumina Curl Lift maskara"]
     assert "Mala" in why
     assert [o["place"] for o in qc["ok"]] == ["Lumina Volume Noir maskara"]
@@ -300,8 +304,9 @@ def test_the_instagram_check_never_shows_the_token(monkeypatch):
     assert tok[:30] not in str(r) and tok[30:] not in str(r)
 
 
-def test_an_ai_illustration_is_not_paid_again_in_the_next_revision(monkeypatch):
-    """Point 6: the same place keeps Cliché's illustration while nothing real is found and she wrote no remark."""
+def test_no_ai_illustration_is_paid_for_a_product_place_in_any_revision(monkeypatch):
+    """V12 (owner 2026-12-29): a product place never gets an AI illustration; a packshot that can't be protected by a
+    mask is not processed either: nothing is paid, the place stays unresolved."""
     from PIL import Image
     import io as _io
     aid = _article(MASCARAS, BODY_M, "5 maskara za zimske večeri")
@@ -311,17 +316,13 @@ def test_an_ai_illustration_is_not_paid_again_in_the_next_revision(monkeypatch):
     im.resize((1500, 750)).save(b, "JPEG")
     for m in MASCARAS:
         _asset(aid, f"{m['brand']} {m['name']}", b.getvalue(), placement=m["name"])
-    calls = []
-    monkeypatch.setattr(h, "_ai_image", lambda prompt, *a, **k: (calls.append(prompt),
-                                                                   (scene_jpeg(1536, 1024, (60 + len(calls) * 40, 90, 60)), "ai_generated"))[1])
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: pytest.fail("nema AI ilustracije za proizvod"))
+    monkeypatch.setattr(h, "_ai_edit", lambda *a, **k: pytest.fail("nema obrade bez maske"))
     _found(monkeypatch, {})
-    revision.request(aid, _owner(), "", "inline")
-    h.design(aid)
-    first = len(calls)
-    assert first == 2 and len(set(calls)) == 2, "dve ilustracije, različit kadar"
-    db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
-    revision.finish(aid)
-    revision.request(aid, _owner(), "", "inline")
-    h.design(aid)
-    assert len(calls) == first, "postojeća ilustracija ostaje, nova se ne plaća"
-    assert len([x for x in _inline(aid) if x["caption"] == inline_art.AI_CAPTION]) == 2
+    for _ in range(2):
+        revision.request(aid, _owner(), "", "inline")
+        h.design(aid)
+        db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+        revision.finish(aid)
+    qc = db.val("select meta->'visual_qc' from articles where id = %s", [aid])
+    assert qc["unresolved"] and not [x for x in _inline(aid) if x["caption"] == inline_art.AI_CAPTION]

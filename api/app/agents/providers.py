@@ -100,6 +100,9 @@ class OpenAIProvider:
             raise ProviderError(f"openai: {e}") from e
 
     def _post(self, path: str, body: dict) -> dict:
+        return self._post_raw(path, body).json()
+
+    def _post_raw(self, path: str, body: dict) -> httpx.Response:
         try:
             # long articles from a reasoning model can take a few minutes
             r = httpx.post(f"{self.base}{path}", json=body, timeout=max(get_settings().http_timeout * 5, 300),
@@ -118,7 +121,7 @@ class OpenAIProvider:
             if r.status_code == 429 and (code == "insufficient_quota" or "credits" in msg.lower() or "quota" in msg.lower()):
                 raise QuotaExhausted(f"openai {r.status_code}: {msg[:400]}")
             raise ProviderError(f"openai {r.status_code}: {msg[:400]}", retryable=r.status_code in (429, 500, 502, 503))
-        return r.json()
+        return r
 
     def complete(self, system: str, user: str, schema: dict, model: str, temperature: float | None,
                  max_tokens: int, images: list[tuple[str, bytes]] | None = None, web_search: dict | None = None,
@@ -195,6 +198,25 @@ class OpenAIProvider:
             usage.update(data.get("usage") or {})
         return base64.b64decode(data["data"][0]["b64_json"])
 
+    def edit_image(self, image_png: bytes, prompt: str, *, mask_png: bytes | None = None, size: str = "1536x1024",
+                   model: str = "gpt-image-2.6-sunburst", quality: str = "medium", usage: dict | None = None) -> bytes:
+        """Owner 2026-12-29 (V12): processing of an EXISTING photo, POST /v1/images/edits (OpenAI API reference, Images →
+        Create image edit): the original as the image input, Nina's prompt, an optional mask (transparent = may be
+        painted), one output (n=1), not stored at OpenAI (store=false). Usage tokens go to the Budget like a generation."""
+        b64 = lambda b: "data:image/png;base64," + base64.b64encode(b).decode()  # noqa: E731
+        body = {"model": model, "prompt": prompt, "images": [{"image_url": b64(image_png)}], "size": size,
+                "quality": quality, "n": 1, "output_format": "jpeg", "store": False}
+        if mask_png is not None:
+            body["mask"] = {"image_url": b64(mask_png)}
+        r = self._post_raw("/images/edits", body)
+        try:   # an answer 200 is billed even when it carries no picture: never treated as an unpaid call
+            data = r.json()
+            if usage is not None:
+                usage.update(data.get("usage") or {})
+            return base64.b64decode(data["data"][0]["b64_json"], validate=True)
+        except Exception as e:  # noqa: BLE001
+            raise ProviderError(f"openai images/edits: odgovor bez slike ({type(e).__name__})", billed_unknown=True) from e
+
     def embed(self, texts: list[str], model: str = "text-embedding-3-small") -> tuple[list[list[float]], int]:
         data = self._post("/embeddings", {"model": model, "input": texts})
         return [d["embedding"] for d in data["data"]], data.get("usage", {}).get("total_tokens", 0)
@@ -255,6 +277,33 @@ class MockProvider:
         from ..services.renderer import placeholder_photo
         w, h = (int(x) for x in size.split("x"))
         return placeholder_photo(prompt, w, h)
+
+    def edit_image(self, image_png: bytes, prompt: str, *, mask_png: bytes | None = None, size: str = "1536x1024",
+                   **_: Any) -> bytes:
+        """Test stand-in of an image edit: paints a deterministic textured scene where the mask allows, keeps the rest.
+        No network, no cost."""
+        import hashlib
+        import io as _io
+        from PIL import Image, ImageDraw, ImageFilter
+        src = Image.open(_io.BytesIO(image_png)).convert("RGB")
+        w, h = src.size
+        seed = int(hashlib.md5(prompt.encode()).hexdigest()[:6], 16)
+        top, bot = ((seed >> 16) & 255, 120 + (seed >> 8) % 80, 90 + seed % 90), (60 + seed % 60, 45, 40)
+        scene = Image.new("RGB", (w, h))
+        d = ImageDraw.Draw(scene)
+        for y in range(h):
+            t = y / max(1, h - 1)
+            d.line([(0, y), (w, y)], fill=tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)))
+        for i in range(60):   # surfaces and soft shapes: a scene, not a plain backdrop
+            x0, y0 = (seed * (i + 3) * 7919) % w, (seed * (i + 5) * 104729) % h
+            d.ellipse([x0, y0, x0 + 40 + i * 9, y0 + 30 + i * 5], fill=((i * 37) % 255, (i * 59) % 255, (i * 83) % 255))
+        scene = scene.filter(ImageFilter.GaussianBlur(3))
+        if mask_png is not None:
+            keep = Image.open(_io.BytesIO(mask_png)).convert("RGBA").getchannel("A")
+            scene.paste(src, (0, 0), keep)
+        buf = _io.BytesIO()
+        scene.save(buf, "JPEG", quality=90)
+        return buf.getvalue()
 
     def embed(self, texts: list[str], **_: Any) -> tuple[list[list[float]], int]:
         import hashlib

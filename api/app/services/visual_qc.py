@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from PIL import Image
 
 from .. import db
-from . import inline_art, photo_review, storage
+from . import images, inline_art, photo_review, storage
 
 DUP_BITS = 6          # perceptual hashes closer than this: the same picture
 
@@ -49,6 +49,7 @@ def check(article_id: str, version: dict, status: dict | None = None, art: str =
                      and format in ('web_featured', 'web_inline', 'web_embed') order by is_primary desc, sort, created_at""",
                   [article_id])
     heads = photo_review.headings(version.get("body_md"))
+    products = photo_review.product_labels(version)
     ok, unresolved, approval = [], list(status.get("unresolved") or []), []
     seen_hash: dict[str, str] = {}
     seen_d: list[tuple[int, str]] = []
@@ -57,7 +58,8 @@ def check(article_id: str, version: dict, status: dict | None = None, art: str =
         if a["format"] == "web_featured":
             place = "naslovna"
         if a["format"] == "web_embed":
-            ok.append({"place": place, "how": "Instagram objava (ugrađena)"})
+            ok.append({"place": place, "how": "Instagram objava (ugrađena)", "kind": "proizvod",
+                       "product": photo_review._shows(f"{a['alt_text']} {a['caption'] or ''} {a['placement'] or ''}", products)})
             continue
         bad = []
         try:
@@ -87,24 +89,76 @@ def check(article_id: str, version: dict, status: dict | None = None, art: str =
                     bad.append(f"ista slika kao „{twin}“")
                 seen_d.append((d, place))
         if bad:
-            unresolved.append({"place": place, "why": "; ".join(bad)})
+            unresolved.append({"place": place, "kind": "problem", "why": "; ".join(bad)})
             continue
-        ok.append({"place": place, "how": ("Cliché AI" if a["origin"] == "ai_generated" else
-                                           "stilizovana fotografija" if stylized else
-                                           "tvoja fotografija" if photo_review.by_owner(a) else "fotografija izvora")})
+        ai = a["origin"] in ("ai_generated", "placeholder")
+        kind = ("naslovna" if a["format"] == "web_featured" else "atmosfera" if ai else "obrada" if stylized else
+                "tvoja" if photo_review.by_owner(a) else "proizvod")
+        ok.append({"place": place, "kind": kind, "how": {"atmosfera": "AI ilustracija atmosfere (ne prikazuje proizvod)",
+                                                       "obrada": "uspešno stilizovan proizvod (editorial obrada)",
+                                                       "tvoja": "tvoja fotografija", "proizvod": "originalna editorial fotografija proizvoda",
+                                                       "naslovna": "naslovna"}[kind],
+                   "section": a["placement"] or "",
+                   "product": "" if ai else photo_review._shows(f"{a['alt_text']} {a['caption'] or ''}", products)})
         if a["third_party"]:
             approval.append({"place": place, "what": "potvrdi dozvolu za korišćenje" + (" i obradu" if stylized else "")})
-    # one entry per place: a place this run left unresolved and the file check agree
+    # owner 2026-12-29 (V12): an AI illustration is never a solved photo of a product. Every product that has its own
+    # section in the text needs a real photo of it (as it is, processed, the brand's post, or hers); else it is unresolved
+    # owner 2026-12-29 (V12): Nina's processings that wait for the owner or did not pass her comparison are their own kinds
+    for e in db.all("""select id, product, state, qc, est_eur, target from photo_edits where article_id = %s
+                       and state in ('ceka', 'neuspelo', 'u_obradi') order by sort""", [article_id]):
+        if e["state"] == "neuspelo" and db.val("""select 1 from photo_edits where article_id = %s and lower(product) = lower(%s)
+                                                 and state = 'obradjeno'""", [article_id, e["product"]]):
+            continue
+        place = "naslovna" if e["target"] == "naslovna" else e["product"]
+        if e["state"] == "neuspelo":
+            unresolved.append({"place": place, "product": e["product"], "kind": "neuspela_obrada", "edit_id": str(e["id"]),
+                               "why": "editorial obrada nije prošla Ninu proveru (" + "; ".join((e["qc"] or {}).get("why") or [])[:160]
+                                      + "); ne prikazuje se i ne ponavlja automatski"})
+        elif e["state"] == "u_obradi":
+            unresolved.append({"place": place, "product": e["product"], "kind": "ceka_obradu", "edit_id": str(e["id"]),
+                               "why": "editorial obrada je upravo u toku"})
+        else:
+            unresolved.append({"place": place, "product": e["product"], "kind": "ceka_obradu", "edit_id": str(e["id"]),
+                               "why": f"originalna fotografija čeka editorial obradu (procena {float(e['est_eur'] or 0):.2f} €; pokrećeš ti)"})
+    shown = {o["product"] for o in ok if o.get("product") and o["kind"] in ("proizvod", "obrada", "tvoja")}
+    for label, name in products:
+        own_section = any(name and name in images._fold(hd) for hd in heads)
+        if own_section and label not in shown and not any(u.get("product") == label for u in unresolved):
+            atm = any(o["kind"] == "atmosfera" and name in images._fold(o.get("section") or "") for o in ok)
+            unresolved.append({"place": label, "product": label, "kind": "nema_fotografije",
+                               "why": "nije pronađena odgovarajuća fotografija stvarnog proizvoda (preskočeno, bez troška)"
+                                      + (" (stoji samo AI ilustracija atmosfere)" if atm else "")})
+    # one entry per place: a place this run left unresolved and the file check agree; a product whose processing waits or
+    # failed is reported as that, not also as "not found"
+    special = {u.get("product") for u in unresolved if u.get("kind") in ("ceka_obradu", "neuspela_obrada") and u.get("product")}
+    unresolved = [u for u in unresolved if not (u.get("product") in special and u.get("kind") not in ("ceka_obradu", "neuspela_obrada"))]
     uniq, seen = [], set()
     for u in unresolved:
-        k = (u.get("place"), u.get("why"))
+        k = (u.get("place"), u.get("kind") if u.get("kind") in ("ceka_obradu", "neuspela_obrada") else u.get("why"))
         if k not in seen:
             seen.add(k)
             uniq.append(u)
     out = {"ok": ok, "unresolved": uniq, "approval": approval, "checked_at": datetime.now(timezone.utc).isoformat()}
-    out["summary"] = (f"Ninina provera: {len(ok)} u redu" + (f", NEREŠENO {len(uniq)}: " + "; ".join(
-        f"„{u['place']}“ ({u['why']})" for u in uniq[:4]) if uniq else ", ništa nerešeno")
-        + (f"; {len(approval)} čeka tvoju potvrdu prava" if approval else "") + ".")
+    n = {k: sum(1 for o in ok if o["kind"] == k) for k in ("proizvod", "obrada", "tvoja", "atmosfera")}
+    kinds = {k: sum(1 for u in uniq if u.get("kind") == k) for k in ("ceka_obradu", "neuspela_obrada", "nema_fotografije")}
+    out["counts"] = {**n, "nereseno": len(uniq), **kinds, "ceka_prava": len(approval)}
+    out["all_solved"] = not uniq and not approval
+    parts = [f"originalni editorial {n['proizvod'] + n['tvoja']}", f"uspešno stilizovano {n['obrada']}"]
+    if n["atmosfera"]:
+        parts.append(f"atmosfera (AI, nije proizvod) {n['atmosfera']}")
+    if approval:
+        parts.append(f"čeka potvrdu prava {len(approval)}")
+    if kinds["ceka_obradu"]:
+        parts.append(f"čeka obradu {kinds['ceka_obradu']}")
+    if kinds["neuspela_obrada"]:
+        parts.append(f"neuspela obrada {kinds['neuspela_obrada']}")
+    if kinds["nema_fotografije"]:
+        parts.append(f"bez pronađene fotografije {kinds['nema_fotografije']}")
+    out["summary"] = ("Ninina provera: " + ", ".join(parts)
+                      + (f"; NEREŠENO {len(uniq)}: " + "; ".join(f"„{u['place']}“ ({u['why']})" for u in uniq[:4]) if uniq
+                         else ("; sve rešeno" if not approval else "; rešeno, čeka tvoju potvrdu prava"))
+                      + ".")
     return out
 
 

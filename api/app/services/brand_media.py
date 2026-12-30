@@ -81,6 +81,34 @@ def _clean_detail(text: str, tok: str) -> str:
     return photo_checks.scrub_text(text)[:200]
 
 
+# owner 2026-12-29 (V12): Meta error #10 ("Application does not have permission for this action") on Business Discovery.
+# Meta's reference (IG User > business_discovery, Instagram API with Facebook Login): a Facebook User/Page token with
+# instagram_basic, instagram_manage_insights and pages_read_engagement; ads_read or ads_management too when the token's
+# user got the Page role through Business Manager. Without App Review (Advanced Access) these work only for people who
+# have a role on the Studio's Meta app. Checked against developers.facebook.com on 2026-12-29.
+NEEDED_PERMISSIONS = ("instagram_basic", "instagram_manage_insights", "pages_read_engagement", "pages_show_list")
+
+
+def permission_steps(code=None) -> list[str]:
+    """The exact steps for a refused permission (Meta #10, #200, #3): what to grant and where."""
+    return [
+        "Meta greška #10 znači da aplikacija Studija nema dozvolu za ovaj poziv. Business Discovery traži token sa dozvolama: "
+        + ", ".join(NEEDED_PERMISSIONS) + " (a ads_read ako ti je uloga na Facebook stranici dodeljena preko Business Managera).",
+        "1) developers.facebook.com → tvoja aplikacija → Use cases / Products: dodaj „Instagram API with Facebook Login“ "
+        "(Instagram Graph API) ako ga nema.",
+        "2) App roles: tvoj Facebook nalog mora imati ulogu Admin ili Developer u aplikaciji (bez Meta App Review dozvole rade "
+        "samo za ljude sa ulogom u aplikaciji).",
+        "3) Graph API Explorer: izaberi aplikaciju, „Get User Access Token“ sa dozvolama " + ", ".join(NEEDED_PERMISSIONS)
+        + ", ads_read; pri prijavi označi Cliché Facebook stranicu i Cliché Instagram nalog.",
+        "4) Instagram Cliché mora biti profesionalni nalog (Business ili Creator) povezan sa tom Facebook stranicom "
+        "(Meta Business Suite → Podešavanja → Nalozi → Instagram).",
+        "5) Zameni kratkotrajni token dugotrajnim, pa uzmi token stranice (GET /me/accounts) i upiši ga kao META_PAGE_TOKEN; "
+        "u Meta vezi proveri ig_user_id (GET /{page-id}?fields=instagram_business_account).",
+        "6) Klikni ponovo „Proveri Instagram vezu“. Ako aplikacija treba da radi i za naloge bez uloge, potrebni su "
+        "Business Verification i App Review (Advanced Access) za instagram_basic i pages_read_engagement.",
+    ]
+
+
 def connection_status(call=None) -> dict:
     """Owner 2026-12-29: is the library really connected? {"ok", "mode", "steps": [what is missing], "detail"}. One free
     Graph API call: Business Discovery of the Studio's own Instagram account (the same call the library makes)."""
@@ -118,8 +146,7 @@ def connection_status(call=None) -> dict:
             if code == 190:
                 steps.append("Token je istekao ili je opozvan: napravi novi dugotrajni token stranice i upiši ga kao META_PAGE_TOKEN.")
             elif code in (10, 200, 3) or "permission" in detail.lower():
-                steps.append("Tokenu nedostaju dozvole: instagram_basic, pages_read_engagement i pages_show_list "
-                             "(Business Discovery ih traži), uz odobrenje aplikacije u Meta Developers.")
+                steps += permission_steps(code)
             else:
                 steps.append(f"Instagram je odbio poziv (kod {code}).")
             return {"ok": False, "mode": mode, "steps": steps, "detail": detail}
@@ -133,8 +160,12 @@ def connection_status(call=None) -> dict:
                 detail = _clean_detail(str((test.json().get("error") or {}).get("message") or test.text), tok)
             except ValueError:
                 detail = _clean_detail(test.text, tok)
-            steps.append("Nalog je povezan, ali Business Discovery ne radi: proveri dozvole instagram_basic i "
-                         "pages_read_engagement i da je Cliché nalog profesionalni (Business ili Creator).")
+            try:
+                code2 = (test.json().get("error") or {}).get("code")
+            except ValueError:
+                code2 = None
+            steps.append(f"Nalog @{own} je povezan, ali Business Discovery ne radi" + (f" (Meta greška #{code2})" if code2 else "") + ".")
+            steps += permission_steps(code2)
             return {"ok": False, "mode": mode, "steps": steps, "detail": detail, "account": own}
     except NotConnected as e:
         return {"ok": False, "mode": mode, "steps": [str(e)], "detail": ""}
@@ -288,6 +319,12 @@ def _auth_error(msg: str) -> bool:
     return "(code 190)" in m or "error validating access token" in m or "session has expired" in m
 
 
+def _permission_error(msg: str) -> bool:
+    """Meta #10 (or #200 for a missing scope): the Studio's app is refused the call, for every account alike."""
+    m = msg.lower()
+    return "(code 10)" in m or "(code 200)" in m or "does not have permission for this action" in m
+
+
 # ------------------------------------------------------------------------------------------------ for one text
 def discover_for_article(article_id: str | None, products: list[dict], *, call=None) -> dict:
     """Look at the official accounts of the text's brands (each at most once in REFRESH_DAYS). Never raises.
@@ -318,6 +355,11 @@ def discover_for_article(article_id: str | None, products: list[dict], *, call=N
                 if _auth_error(str(e)):   # the Studio's own token: nothing is recorded, the next text tries again
                     out["notes"].append("Instagram: veza sa Instagramom ne radi (token istekao ili odbijen); "
                                         "pretraga se ponavlja kad se veza obnovi.")
+                    return out
+                if _permission_error(str(e)):   # the Studio's app lacks a permission: no account is to blame
+                    out["notes"].append("Instagram: Meta greška #10, aplikacija Studija nema dozvolu za Business Discovery. "
+                                        "Koraci: Integracije → „Proveri Instagram vezu“. Nijedan nalog nije pauziran.")
+                    out["permission"] = permission_steps(10)
                     return out
                 _searched(handle, bid, False, False, str(e), 0)
                 continue

@@ -28,8 +28,22 @@ def by_owner(asset: dict) -> bool:
     """A photo she put in herself (from her computer or Canva): never judged and never replaced by an agent."""
     rep = asset.get("render_report") or {}
     src = (rep.get("input") or {}).get("from")
-    # PR 64 review: a photo from a link she sent is hers too (Nina checked it when placing it); never dropped by an audit
-    return asset["origin"] == "owner_upload" or src in ("računar", "canva", "predlog") or rep.get("from") == OWNER_LINK
+    # PR 64 review: a photo from a link she sent is hers too (Nina checked it when placing it); never dropped by an audit.
+    # Owner 2026-12-29 (V12): a photo Nina FOUND that she took from the suggestions is not hers (see chosen_by_owner)
+    return asset["origin"] == "owner_upload" or src in ("računar", "canva") or rep.get("from") == OWNER_LINK
+
+
+def kept_by_owner(asset: dict) -> bool:
+    """Never replaced by Nina: a photo she put there herself or one she chose from the suggestions (a chosen photo in
+    the text is still processed editorially, see audit; a cover she chose stays as it is)."""
+    return by_owner(asset) or chosen_by_owner(asset)
+
+
+def chosen_by_owner(asset: dict) -> bool:
+    """Owner 2026-12-29 (V12): a photo Nina found that the owner took from the suggestions. Her choice stays (no other
+    source replaces it and it is never dropped), but it still gets Nina's editorial processing: a catalogue look is
+    stylized from it (the original is kept), or the place is reported as unresolved."""
+    return ((asset.get("render_report") or {}).get("input") or {}).get("from") == "predlog"
 
 
 OWNER_LINK = "direktan link vlasnice"
@@ -119,7 +133,7 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
             cover_asset = a
             parts = [p.get("product") or "" for p in ((a.get("composition") or {}).get("parts") or [])]
             gone = [p for p in parts if p and products and not _shows(p, products)]
-            if by_owner(a) or (a.get("composition") or {}).get("kind") == "gotova" or inline_only:
+            if kept_by_owner(a) or (a.get("composition") or {}).get("kind") == "gotova" or inline_only:
                 continue
             if gone:
                 cover_why, cover_drop = f"na naslovnoj je proizvod kojeg više nema u tekstu ({', '.join(gone)})", True
@@ -134,6 +148,9 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
         label = _shows(f"{a['alt_text']} {a['caption'] or ''}", products)
         if by_owner(a):
             pass
+        elif chosen_by_owner(a):
+            if (asked or everything) and catalogue(a, art):
+                why, cat = "kataloška fotografija (izabrala si je iz predloga): ide na editorial obradu", True
         elif products and a["origin"] == "source_image" and not label:
             why, drop = "proizvod sa fotografije više nije u tekstu", True
         elif (asked or everything) and catalogue(a, art):
@@ -147,7 +164,8 @@ def audit(article: dict, version: dict, *, asked: bool = False, everything: bool
         elif asked and article["kind"] == "article" and _section_gone(a["placement"], heads):
             why = "odeljak uz koji je stajala je promenjen"
         if why:
-            flagged.append({"asset": a, "why": why, "drop": drop, "product": label, "catalogue": cat})
+            flagged.append({"asset": a, "why": why, "drop": drop, "product": label, "catalogue": cat,
+                            "chosen": chosen_by_owner(a)})
         else:
             keep.append(a)
         if label and not drop:
