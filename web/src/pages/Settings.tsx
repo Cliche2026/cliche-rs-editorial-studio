@@ -106,7 +106,7 @@ function Categories() {
       <ErrorBox error={x.error} />
       <p className="text-xs text-[var(--color-muted)] mb-2">WP ID povezuje kategoriju sa kategorijom na sajtu. Bez njega se tekst šalje bez kategorije (u test režimu nije bitno).</p>
       <div className="scroll-x"><table className="tbl"><thead><tr><th>Vrsta</th><th>Naziv</th><th>Slug</th><th>WP ID</th><th>Udeo</th><th>Aktivna</th><th></th></tr></thead><tbody>
-        {data.map((c: any) => <tr key={c.id}><td>{c.kind}</td><td>{c.name_sr}</td><td className="text-xs">{c.slug}</td><td>{c.wp_category_id ?? "—"}</td>
+        {data.map((c: any) => <tr key={c.id}><td>{c.parent_id ? "podkategorija" : c.kind}</td><td>{[data.find((p: any) => p.id === c.parent_id)?.name_sr, c.name_sr].filter(Boolean).join(" › ")}</td><td className="text-xs">{c.slug}</td><td>{c.wp_category_id ?? "—"}</td>
           <td>{Math.round(Number(c.target_share) * 100)}%</td><td>{c.active ? "da" : "ne"}</td>
           <td>{editable && <button className="btn btn-ghost btn-sm" onClick={() => setEdit(c)}>Izmeni</button>}</td></tr>)}</tbody></table></div>
       {edit && <div className="mt-4 border-t border-[var(--color-line)] pt-4 grid md:grid-cols-4 gap-3">
