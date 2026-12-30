@@ -392,3 +392,62 @@ def test_permanent_rules_reach_the_agents_through_the_release():
     assert "revision_review" in q and "sitne stilske napomene" in q.lower() and "changed_parts" in z
     last = dict(AGENT_UPGRADES)
     assert "Revizija popravlja postojeći horoskop" in last["horoscope"] and "kompletna revizija" in last["content_writer"]
+
+
+def test_inline_dispatch_is_targeted_visible_and_not_repeated(api, monkeypatch):
+    aid, unrelated = _package(), _package()
+    v, photos, posts = _version(aid), _photos(aid), _posts(aid)
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    assert api.post(f"/api/articles/{unrelated}/revision", json={"scope": "social"}).status_code == 200
+    assert any(str(q["id"]) == str(aid) and q["agent_key"] == "designer"
+               for q in api.get("/api/activity").json()["queue"])
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [str(aid)]
+    assert _state(aid) == "awaiting_approval" and _meta(aid)["revision"]["status"] == "done"
+    assert _state(unrelated) == "social_prep"
+    assert _version(aid)["id"] == v["id"] and _photos(aid) == photos and _posts(aid) == posts
+    assert not any(str(q["id"]) == str(aid) for q in api.get("/api/activity").json()["queue"])
+    pipeline.advance_articles(limit=50)  # finish the unrelated test request normally
+
+
+def test_inline_dispatch_error_does_not_repeat(api, monkeypatch):
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [str(aid)]
+    assert _state(aid) == "awaiting_approval"
+    assert _meta(aid)["revision"]["status"] == "failed"
+    assert "simulated failure" in _meta(aid)["stuck_reason"]
+
+
+
+def test_inline_dispatch_respects_production_lock(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def busy():
+        yield False
+
+    def must_not_query(*args, **kwargs):
+        pytest.fail("Busy production lock must prevent dispatch")
+
+    monkeypatch.setattr(pipeline, "production_lock", busy)
+    monkeypatch.setattr(db, "all", must_not_query)
+    assert pipeline.advance_inline_revisions() == []
