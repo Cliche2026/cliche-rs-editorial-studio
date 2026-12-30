@@ -1,5 +1,5 @@
 """Owner's request 2026-12-14: the weekly horoscope is humorous, themed on what is current on cliche.rs, with humorous
-AI visuals (animals, illustrations or people, rotated) and meme cards (caption above the image) on Instagram."""
+AI visuals (animals, illustrations or people, rotated); social posts use the approved Cliché masters."""
 import io
 import itertools
 from datetime import date, timedelta
@@ -102,7 +102,7 @@ def test_clean_weekly_keeps_known_links_and_at_most_three_sign_images():
     assert len(c["visuals"]) == 3 and c["visual_style"] == "zivotinje"
 
 
-def test_weekly_visuals_web_and_meme_carousel():
+def test_weekly_visuals_web_and_cliche_carousel():
     out = h.produce_horoscope("weekly", _monday(), force=True)
     aid = out["article_id"]
     h.design(aid, move_state=False)
@@ -113,16 +113,32 @@ def test_weekly_visuals_web_and_meme_carousel():
     assert [r["placement"] for r in inline] == ["Ovan: Neko novi u kadru", "Vaga: Neko novi u kadru", "Ribe: Neko novi u kadru"]
     assert all("prvom sastanku" in r["caption"] for r in inline)
     assert all(storage.resolve(f"assets/{aid}/sign-{k}.png") for k in ("ovan", "vaga", "ribe"))
+    # The simulated Nina output is a test placeholder, not a publishable photo.
+    # Install two distinct stored photo fixtures, as after an owner upload.
+    for i, fmt in enumerate(("web_featured", "web_inline")):
+        buf = io.BytesIO()
+        Image.new("RGB", (1600, 1000), (20 + i * 80, 80, 150)).save(buf, "JPEG")
+        path, digest = storage.save(f"assets/{aid}/approved-{i}.jpg", buf.getvalue())
+        if i == 0:
+            db.exec("update visual_assets set active = false where article_id = %s and format = 'web_featured'", [aid])
+            h.save_social_photo(aid, buf.getvalue(), "owner_upload")
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary) values (%s,%s,1600,1000,%s,'image/jpeg','ai_generated','Cliché',%s,%s)""",
+                [aid, fmt, path, digest, i == 0])
     for s in ("qc_review", "visuals", "social_prep"):
         db.exec("update articles set state = %s where id = %s", [s, aid])
     h.prepare_social(aid)
     sp = db.one("select * from social_posts where article_id = %s and channel = 'instagram_carousel' and state = 'awaiting_approval'", [aid])
     assets = db.all("select a.* from unnest(%s::uuid[]) with ordinality u(id, ord) join visual_assets a on a.id = u.id order by u.ord",
                     [sp["asset_ids"]])
-    assert len(assets) == len(sp["slides"]) == 10 <= h.IG_CAROUSEL_MAX     # cover + 3 sign memes + 6 cards with all signs
-    assert [a["format"] for a in assets[:4]] == ["horoscope_meme"] * 4 and assets[4]["format"] == "horoscope_ig"
-    assert sp["slides"][0]["title"].endswith("nisi stigla ni da se našminkaš")
-    assert sorted(k for s in sp["slides"][4:] for k in s["signs"]) == sorted(_version(aid)["extra"]["signs"])
+    assert len(assets) == len(sp["slides"]) == 3
+    assert all(a["format"] == "ig_carousel" for a in assets)
+    assert sp["slides"][0]["title"] == _version(aid)["headline"].replace("[TEST] ", "")
+    story = db.one("select * from social_posts where article_id = %s and channel = 'instagram_story' and state = 'awaiting_approval'", [aid])
+    assert len(story["asset_ids"]) == len(story["slides"]) == 1
+    visual = db.one("select * from visual_assets where id = %s", [story["asset_ids"][0]])
+    assert visual["render_report"]["input"]["template"] == "ig_story"
+    assert visual["render_report"]["input"]["photos"]["IMAGE"]
     run = db.one("select input from agent_runs where id = %s", [sp["run_id"]])
     assert run["input"]["task"]["article"]["ton"].startswith("šaljiv")
 
