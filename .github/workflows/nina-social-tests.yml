@@ -44,6 +44,9 @@ jobs:
       - name: Test targeted Nina dispatch
         working-directory: api
         run: python -m pytest -q tests/test_revision.py tests/test_pr66_dispatch.py -k "dispatch or picked_up or paused or budget_limit or without_posts or activity_shows or other_callers or nina_off"
+      - name: Test WordPress category hierarchy and manual reassignment
+        working-directory: api
+        run: python -m pytest -q tests/test_taxonomy.py
       - name: Test and build Studio frontend
         working-directory: web
         run: |
