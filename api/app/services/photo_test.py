@@ -335,7 +335,7 @@ def _cover_trial(article_id: str, v: dict, results: list[dict]) -> dict:
     art = db.one("select category_id, section_id from articles where id = %s", [article_id]) or {}
     try:
         ids = [i for i in (art.get("section_id"), art.get("category_id")) if i]
-        cats = " ".join(x["name_sr"] for x in db.all("select name_sr from categories where id = any(%s)", [ids])).lower() if ids else ""
+        cats = " ".join(x["name_sr"] for x in db.all("select name_sr from categories where id = any(%s) or id in (select parent_id from categories where id = any(%s))", [ids, ids])).lower() if ids else ""
         names = " ".join(f"{p.get('brand', '')} {p.get('name', '')}" for p in ((v.get("extra") or {}).get("products") or [])
                          if isinstance(p, dict))
         made = cover.variants(entries, theme=f"{v.get('headline') or ''} {names}", category=cats, key=str(article_id),
