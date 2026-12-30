@@ -451,3 +451,72 @@ def test_inline_dispatch_respects_production_lock(monkeypatch):
     monkeypatch.setattr(pipeline, "production_lock", busy)
     monkeypatch.setattr(db, "all", must_not_query)
     assert pipeline.advance_inline_revisions() == []
+
+
+def test_inline_dispatch_interrupted_run_is_reported_not_repeated(api, monkeypatch):
+    """A run that died half-way (server restart) may already have been paid: it is reported, never started again."""
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    db.exec("update articles set meta = jsonb_set(meta, '{revision,design_started_at}', to_jsonb(now()::text)) where id = %s", [aid])
+    monkeypatch.setattr(h, "design", lambda *a, **k: pytest.fail("prekinut rad se ne ponavlja sam"))
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_articles(limit=50)
+    assert _state(aid) == "awaiting_approval" and _meta(aid)["revision"]["status"] == "failed"
+    assert "prekinut" in _meta(aid)["stuck_reason"]
+
+
+def test_inline_dispatch_waits_on_a_budget_limit_without_counting_it(api, monkeypatch):
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    calls = []
+
+    def limited(article_id, **kw):
+        calls.append(1)
+        raise runtime.AgentUnavailable("dnevni limit")
+    monkeypatch.setattr(h, "design", limited)
+    pipeline.advance_inline_revisions(limit=50)
+    assert _state(aid) == "visuals" and "design_started_at" not in _meta(aid)["revision"], "limit nije pokušaj"
+
+    def design(article_id, **kw):
+        calls.append(2)
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [1, 2] and _state(aid) == "awaiting_approval" and _meta(aid)["revision"]["status"] == "done"
+
+
+def test_all_photos_dispatch_runs_only_nina_and_keeps_the_posts(api, monkeypatch):
+    aid = _package()
+    posts = _posts(aid)
+    assert posts
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "photos"}).status_code == 200
+    assert any(str(q["id"]) == str(aid) for q in api.get("/api/activity").json()["queue"])
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    monkeypatch.setattr(h, "prepare_social", lambda *a, **k: pytest.fail("Teodora se ne pokreće"))
+    monkeypatch.setattr(h, "write_article", lambda *a, **k: pytest.fail("Milica/Dušan se ne pokreću"))
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [str(aid)] and _state(aid) == "awaiting_approval" and _posts(aid) == posts
+
+
+def test_a_request_left_waiting_before_the_fix_is_picked_up(api, monkeypatch):
+    """Requests already waiting in production (state 'visuals', revision running) are taken over automatically."""
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    db.exec("update articles set updated_at = now() - interval '3 days' where id = %s", [aid])
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions()
+    assert calls == [str(aid)] and _state(aid) == "awaiting_approval"

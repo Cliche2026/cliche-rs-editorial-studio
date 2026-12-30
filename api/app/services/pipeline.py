@@ -177,42 +177,69 @@ def _return_failed_revisions() -> None:
         h.notify_when_all_ready()
 
 
+TARGETED = ("inline", "photos")   # revisions that only Nina works on (owner 2026-12-30: they never wait for n8n)
+_FAIL_SQL = """update articles set state = 'awaiting_approval',
+               meta = jsonb_set(meta || jsonb_build_object('stuck_reason', %s::text), '{revision}',
+                   (meta->'revision') || jsonb_build_object('status', 'failed', 'finished_at', now()::text))
+               where id = %s and state in ('visuals', 'social_prep') and meta->'revision'->>'status' = 'running'"""
+
+
+def _targeted_rows_sql(limit_sql: str) -> str:
+    return f"""select id, state::text, kind, meta from articles a
+               where kind = 'article' and meta->'revision'->>'status' = 'running'
+                 and ((state = 'visuals' and meta->'revision'->>'scope' in ('inline', 'photos'))
+                      or (state = 'social_prep' and (meta->'revision'->>'scope' = 'inline'
+                          or (meta->'revision'->>'scope' = 'photos'
+                              and exists (select 1 from social_posts s where s.article_id = a.id and s.state <> 'rejected')))))
+               order by updated_at {limit_sql}"""
+
+
 def _advance_inline(a: dict, execution_id: str | None = None) -> dict:
-    """One owner-requested inline revision, without advancing the rest of the package."""
+    """One owner-requested photo revision (only in the text, or all photos), without advancing the rest of the package.
+    Nina's run is marked before it starts: a run that died half-way (restart) is reported, never repeated by itself,
+    because it may already have been paid for (owner 2026-12-30: no duplicated tasks, no needless AI calls)."""
     aid = str(a["id"])
+    rev = revision.active(a) or {}
+    scope = rev.get("scope")
     if a["state"] == "visuals":
+        if rev.get("design_started_at"):
+            reason = ("Nina je počela pripremu fotografija, ali rad je prekinut (npr. restart servera). Ne ponavlja se "
+                      "sam, da se ne plati dvaput: pokreni reviziju ponovo ako želiš.")
+            db.exec(_FAIL_SQL, ["Priprema fotografija nije završena: " + reason, aid])
+            h.notify_when_all_ready()
+            return {"step": f"design:{aid}", "ok": False, "error": reason}
+        if not db.exec("""update articles set meta = jsonb_set(meta, '{revision,design_started_at}', to_jsonb(now()::text))
+                          where id = %s and state = 'visuals' and meta->'revision'->>'status' = 'running'
+                            and not (meta->'revision' ? 'design_started_at')""", [aid]):
+            return {"step": f"design:{aid}", "ok": True, "result": "već preuzeto"}
         result = _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)
-        if result.get("skipped"):
-            return result  # a budget/agent limit is not a failed attempt
+        if result.get("skipped"):   # a budget/agent limit is not an attempt: nothing ran, it waits
+            db.exec("update articles set meta = meta #- '{revision,design_started_at}' where id = %s", [aid])
+            return result
         state = db.val("select state::text from articles where id = %s", [aid])
         if not result.get("ok") or state == "visuals":
             reason = result.get("error") or "Nina nije završila pripremu fotografija."
             # Do not silently repeat an unsuccessful (possibly paid) run.
-            db.exec("""update articles set state = 'awaiting_approval',
-                       meta = jsonb_set(meta || jsonb_build_object('stuck_reason', %s::text), '{revision}',
-                           (meta->'revision') || jsonb_build_object('status', 'failed', 'finished_at', now()::text))
-                       where id = %s and state in ('visuals', 'social_prep')
-                         and meta->'revision'->>'status' = 'running' and meta->'revision'->>'scope' = 'inline'""",
-                    ["Priprema fotografija nije uspela: " + reason[:240], aid])
+            db.exec(_FAIL_SQL, ["Priprema fotografija nije uspela: " + reason[:240], aid])
             h.notify_when_all_ready()
             return {**result, "ok": False, "error": reason}
         if state != "social_prep":
             return result
-    return _back_to_owner(aid, "social_prep", "Revizija je menjala samo fotografije u tekstu: naslovna, tekst i objave "
-                          "za mreže su ostali isti. Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“.")
+    if scope == "photos" and not _has_posts(aid):
+        return {"step": f"design:{aid}", "ok": True, "result": "fotografije gotove; objave za mreže prave se u redovnom toku"}
+    return _back_to_owner(aid, "social_prep", (
+        "Revizija je menjala samo fotografije u tekstu: naslovna, tekst i objave za mreže su ostali isti." if scope == "inline"
+        else "Revizija je menjala samo fotografije u članku: objave za mreže su ostale iste.")
+        + " Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“.")
 
 
 def advance_inline_revisions(limit: int = 2) -> list[dict]:
-    """Recover/dispatch explicit inline requests, even without the global n8n production cycle.
-    The shared production lock prevents duplicate work by the regular pipeline and this worker."""
+    """Recover/dispatch explicit photo requests (in the text, or all photos), even without the global n8n production
+    cycle. The shared production lock prevents duplicate work by the regular pipeline and this worker."""
     with production_lock() as ok:
         if not ok:
             return []
-        rows = db.all("""select id, state::text, kind, meta from articles
-                         where kind = 'article' and state in ('visuals', 'social_prep')
-                           and meta->'revision'->>'status' = 'running'
-                           and meta->'revision'->>'scope' = 'inline'
-                         order by updated_at limit %s""", [limit])
+        rows = db.all(_targeted_rows_sql("limit %s"), [limit])
         return [_advance_inline(a) for a in rows]
 
 
@@ -227,7 +254,8 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
     for a in db.all("select id, state::text, kind, meta from articles where state in ('qc_review','visuals','social_prep') order by updated_at limit %s", [limit]):
         aid = str(a["id"])
         scope = (revision.active(a) or {}).get("scope")
-        if scope == "inline" and a["state"] in ("visuals", "social_prep"):
+        if scope in TARGETED and a["state"] in ("visuals", "social_prep") and not (
+                scope == "photos" and a["state"] == "social_prep" and not _has_posts(aid)):
             out.append(_advance_inline(a, execution_id))
         elif a["state"] == "qc_review":
             out.append(_counted(aid, "qc_review", _safe(f"qc:{aid}", h.review, aid, execution_id=execution_id)))
@@ -236,14 +264,11 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
                 gone = photo_review.no_longer_shown(aid)
                 out.append(_back_to_owner(aid, "visuals", "Revizija je menjala samo tekst: fotografije i objave za mreže su ostale iste."
                                           + (f" Pažnja: {gone} Pokreni „Samo fotografije“ ili ih ukloni." if gone else "")))
-            elif scope != "photos" and _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
+            elif _visual_ready(aid):  # made in parallel with QC/revision and still matches the headline
                 db.exec("update articles set state = 'social_prep' where id = %s and state = 'visuals'", [aid])
                 out.append({"step": f"design:{aid}", "ok": True, "result": "vizual već napravljen"})
             else:
                 out.append(_counted(aid, "visuals", _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)))
-        elif a["state"] == "social_prep" and scope == "photos" and _has_posts(aid):
-            out.append(_back_to_owner(aid, "social_prep", "Revizija je menjala samo fotografije u članku: objave za mreže su ostale iste. "
-                                      "Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“."))
         elif a["state"] == "social_prep":
             out.append(_counted(aid, "social_prep", _safe(f"social:{aid}", h.prepare_social, aid, execution_id=execution_id)))
     # owner's rule: once the first draft exists, the designer works in parallel with QC and revisions

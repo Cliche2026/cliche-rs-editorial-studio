@@ -67,9 +67,9 @@ def activity(user: dict = Depends(require("read"))):
                                   0 attempts, a.title headline, c.name_sr category
                              from articles a left join categories c on c.id = a.category_id
                              left join agents ag on ag.key = 'designer'
-                            where a.kind = 'article' and a.state in ('visuals', 'social_prep')
-                              and a.meta->'revision'->>'status' = 'running'
-                              and a.meta->'revision'->>'scope' = 'inline'
+                            where a.kind = 'article' and a.meta->'revision'->>'status' = 'running'
+                              and ((a.state = 'visuals' and a.meta->'revision'->>'scope' in ('inline', 'photos'))
+                                   or (a.state = 'social_prep' and a.meta->'revision'->>'scope' = 'inline'))
                             order by a.updated_at"""))
     recent = db.all(f"""select r.id, a.number, a.name_sr agent, {LABEL_SQL} about, r.status::text status, r.finished_at,
                               r.duration_ms, r.actual_cost_eur, left(r.error, 300) error, r.is_test
