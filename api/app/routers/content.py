@@ -135,8 +135,9 @@ def overview(user: dict = Depends(require("read"))):
 # ------------------------------------------------------------------ topics & plans
 @router.get("/topics")
 def topics(status: str | None = None, days: int = 7, user: dict = Depends(require("read"))):
-    return db.all("""select t.*, c.name_sr category, s.name_sr section from topics t
-                     left join categories c on c.id = t.category_id left join categories s on s.id = t.section_id
+    return db.all("""select t.*, c.name_sr category, p.name_sr category_parent, s.name_sr section from topics t
+                     left join categories c on c.id = t.category_id left join categories p on p.id = c.parent_id
+                     left join categories s on s.id = t.section_id
                      where (%s::text is null or t.status = %s) and t.created_at > now() - make_interval(days => %s)
                      order by t.created_at desc, t.relevance_score desc nulls last limit 300""", [status, status, days])
 
@@ -167,6 +168,10 @@ def topic_decision(tid: str, body: TopicDecision, user: dict = Depends(require("
         raise HTTPException(404, "topic_not_found")
     task = None
     if body.status == "selected":
+        category_id = h.topic_category_id(t)
+        if category_id != t["category_id"]:
+            db.exec("update topics set category_id = %s where id = %s", [category_id, tid])
+            t["category_id"] = category_id
         task = db.one(
             """insert into tasks(topic_id, agent_key, kind, category_id, brief, priority, assigned_by, due_at)
                values (%s, 'content_writer', 'article', %s, %s, %s, 'owner', now()) returning id""",
@@ -216,10 +221,10 @@ def calendar(start: date, end: date, user: dict = Depends(require("read"))):
 def list_articles(state: str | None = None, kind: str | None = None, q: str | None = None, limit: int = 200,
                   user: dict = Depends(require("read"))):
     return db.all("""select a.id, a.title, a.kind, a.state::text, a.revision_count, a.scheduled_for, a.created_at, a.updated_at, a.is_test,
-                            c.name_sr category, s.name_sr section, v.version_no,
+                            c.name_sr category, p.name_sr category_parent, s.name_sr section, v.version_no,
                             (select recommendation from quality_reviews q where q.article_version_id = a.current_version_id order by created_at desc limit 1) qc
-                       from articles a left join categories c on c.id = a.category_id left join categories s on s.id = a.section_id
-                       left join article_versions v on v.id = a.current_version_id
+                       from articles a left join categories c on c.id = a.category_id left join categories p on p.id = c.parent_id
+                       left join categories s on s.id = a.section_id left join article_versions v on v.id = a.current_version_id
                       where (%(st)s::text is null or a.state::text = any(string_to_array(%(st)s, ',')))
                         and (%(k)s::text is null or a.kind = %(k)s) and (%(q)s::text is null or a.title ilike '%%' || %(q)s || '%%')
                       order by a.updated_at desc limit %(l)s""", {"st": state, "k": kind, "q": q, "l": min(limit, 500)})
@@ -227,8 +232,9 @@ def list_articles(state: str | None = None, kind: str | None = None, q: str | No
 
 @router.get("/articles/{aid}")
 def get_article(aid: str, user: dict = Depends(require("read"))):
-    a = db.one("""select a.*, a.state::text state, c.name_sr category, s.name_sr section from articles a
-                  left join categories c on c.id = a.category_id left join categories s on s.id = a.section_id where a.id = %s""", [aid])
+    a = db.one("""select a.*, a.state::text state, c.name_sr category, p.name_sr category_parent, s.name_sr section from articles a
+                  left join categories c on c.id = a.category_id left join categories p on p.id = c.parent_id
+                  left join categories s on s.id = a.section_id where a.id = %s""", [aid])
     if not a:
         raise HTTPException(404)
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
@@ -313,6 +319,7 @@ class ArticleEdit(BaseModel):
     seo_title: str | None = None
     meta_description: str | None = None
     slug: str | None = None
+    category_id: str | None = None
     note: str = ""
 
 
