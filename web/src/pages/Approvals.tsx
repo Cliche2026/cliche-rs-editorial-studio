@@ -111,7 +111,7 @@ export function ApprovalDetail() {
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && art.meta?.social_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Mreže:</b> {art.meta.social_note}</div>}
-          {tab === "social" && art.kind === "article" && !working && <details className="card p-4 mb-4"><summary className="cursor-pointer font-semibold text-sm">Fotografije za mreže</summary>
+          {tab === "social" && !working && <details className="card p-4 mb-4"><summary className="cursor-pointer font-semibold text-sm">Fotografije za mreže</summary>
             <div className="mt-3"><SocialPhotos text={{ article_id: id! }} canRebuild={!["publishing", "rejected"].includes(art.state)} /></div></details>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
             {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
