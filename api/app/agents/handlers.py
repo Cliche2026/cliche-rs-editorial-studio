@@ -1144,8 +1144,8 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
         report = {**(old["render_report"] or {}), "reused": True}
     else:
         tpl, data, origin = _render_png(template_key, content, photo, canva_ok=not local, run_id=run_id, report=report)
-        if origin_photo == "ai_generated" and origin == "template_render":
-            origin = "ai_generated"
+        if origin_photo in ("ai_generated", "placeholder") and origin == "template_render":
+            origin = origin_photo
         jpeg = data[:3] == b"\xff\xd8\xff"
         mime = "image/jpeg" if jpeg else "image/png"
         path, h = storage.save(f"assets/{article_id or 'misc'}/{template_key}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
@@ -1373,8 +1373,8 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
         raise ValueError("Za stariji tekst sa sajta koristi „Fotografije za mreže“ → „Napravi slike objava ponovo“.")
     aid = str(sp["article_id"])
     a = db.one("select * from articles where id = %s", [aid])
-    if not a or a["kind"] == "horoscope" or not a["current_version_id"]:
-        raise ValueError("Za ovaj tip teksta koristi namenske šablone.")
+    if not a or not a["current_version_id"]:
+        raise ValueError("Tekst nema sačuvanu verziju.")
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
     # Use stored article photos, never old flattened social images or a fresh web search. Which of them may be used is
@@ -1389,8 +1389,9 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
     if len(picked) < need:
         why = social_photos.missing_note(items, [platform]) or "uz tekst nema dovoljno različitih fotografija"
         raise ValueError(f"Vizuali nisu menjani: {why}. Dozvolu upisuješ u kartici „Fotografije za mreže“.")
-    title = v["headline"]
-    category = cat["name_sr"] if cat else "Cliché"
+    title = v["headline"].replace("[TEST] ", "")
+    horoscope = a["kind"] == "horoscope"
+    category = cat["name_sr"] if cat else ("Horoskop" if horoscope else "Cliché")
     content = {"title": title, "category": category}
     if key == "ig_carousel":
         slides = sp["slides"] or []
@@ -1398,7 +1399,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
         end = slides[-1] if len(slides) > 2 else {}
         content.update(body_title=title,
                        body=_carousel_excerpt(v),
-                       title2=end.get("title") or end.get("text") or v["subtitle"] or title)
+                       title2=(v["subtitle"] or title) if horoscope else (end.get("title") or end.get("text") or v["subtitle"] or title))
     claim = f"refresh-social:{post_id}"
     if not _claim(aid, claim):
         raise PermissionError("Ovi vizuali se već prave; sačekaj.")
@@ -1418,6 +1419,8 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
             photos = {f: x["data"] for f, x in zip(("IMAGE", "IMAGE2"), group)}
             intentional_text = key == "tiktok_cover" and not group and card_content.get("tt_role") in ("excerpt", "cta")
             local = intentional_text or any(not x["canva_ok"] for x in group)
+            if horoscope and key == "ig_story" and local and not renderer._logo_file():
+                raise ValueError("Originalni Cliché logo nije podešen za lokalni Story; koristi odobreni Canva šablon ili postavi brand/logo.png.")
             tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=not local)
             if origin != ("template_render" if local else "canva") or len(pages) != canva_masters.master_for(key)["pages"]:
                 raise ValueError("Nije napravljen kompletan novi dizajn; postojeći vizuali nisu menjani.")
@@ -1458,7 +1461,23 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
                 ids.append(str(row["id"]))
             c.execute("update visual_assets set active = false where social_post_id = %s and id = any(%s::uuid[])",
                       [post_id, sp["asset_ids"]])
-            c.execute("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, post_id])
+            if horoscope:
+                # Replace legacy slide metadata along with the new images; preserve caption, hashtags and link.
+                if key == "ig_carousel":
+                    slides = [{"title": title, "text": ""}, {"title": "", "text": content["body"]},
+                              {"title": content["title2"], "text": "Više na cliche.rs"}]
+                elif key == "tiktok_cover":
+                    slides = [{"title": title if cc.get("tt_role") == "cover" else
+                               master_look.TIKTOK_CTA if cc.get("tt_role") == "cta" else "",
+                               "text": cc.get("excerpt", "")} for cc, _ in groups]
+                elif key == "ig_story":
+                    slides = [{"title": title, "text": ""}]
+                else:
+                    slides = []
+                c.execute("update social_posts set asset_ids = %s::uuid[], slides = %s, state = 'awaiting_approval' where id = %s",
+                          [ids, _j(slides), post_id])
+            else:
+                c.execute("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, post_id])
             db.audit("user", str(user_id), "social.visuals_refreshed", "social_post", post_id,
                      {"master": rep.get("master"), "photos": [x["sha"] for x in picked], "new": ids}, conn=c)
         return {"asset_ids": ids, "origin": "canva" if any(r[-1] == "canva" for r in rendered) else origin, "canva_design": rep.get("canva_design")}
@@ -3280,7 +3299,8 @@ def _design(article_id: str, *, trigger: str = "workflow", user_id: str | None =
         asset = _save_cover(article_id, photo, composition, o.get("alt_text", ""), run_id=res.run_id)
     elif photo is not None:
         asset = _render_asset(article_id, "web_featured", content, photo, o.get("alt_text", ""), run_id=res.run_id,
-                              primary=True, origin_photo=photo_origin, photo_source=photo_source, photo_path=_src_path(article_id, photo))
+                              primary=True, origin_photo=("placeholder" if a["kind"] == "horoscope" and not photo_source and not photo_origin else photo_origin),
+                              photo_source=photo_source, photo_path=_src_path(article_id, photo))
     else:   # control of PR 41, point 1: never a title card instead of a photo; approval waits for a real one
         notes.append(NO_COVER_NOTE)
 
@@ -3369,7 +3389,7 @@ def _design(article_id: str, *, trigger: str = "workflow", user_id: str | None =
         visual_qc.save(article_id, qc)
     _finish_design(article_id, spec, " ".join(notes), move_state)
     if not mine:
-        _keep_social_photo(article_id, photo if asset is not None else None, photo_source)
+        _keep_social_photo(article_id, photo if asset is not None and asset["origin"] != "placeholder" else None, photo_source)
     return {"run_id": res.run_id, "asset_id": str(asset["id"]) if asset else None,
             "inline_asset_ids": [str(x["id"]) for x in inline]}
 
@@ -4088,11 +4108,11 @@ def _social_look(a: dict, v: dict, category_name: str | None) -> dict:
             "subtitle": v.get("subtitle") or "", "intro": v.get("intro") or "",
             "weekly": _weekly_horoscope(a, v), "palette": spec.get("palette"),
             "kicker": category_name.upper() if category_name else "CLICHÉ",
-            "category": category_name or "Cliché",
+            "category": category_name or ("Horoskop" if a["kind"] == "horoscope" else "Cliché"),
             # owner 2026-12-25 (PR 48): the visuals carry the article's full headline, never a shortened title
-            "title": headline if a["kind"] != "horoscope" else spec.get("overlay_title") or headline,
+            "title": headline,
             "carousel_slides": spec.get("carousel_slides") or [],
-            "photos": social_photos.of_article(aid) if a["kind"] == "article" else [], "refresh_id": None,
+            "photos": social_photos.of_article(aid), "refresh_id": None,
             "product_text": a["kind"] == "article" and _is_product_text(v)}
 
 
@@ -4170,7 +4190,7 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
     for p in social_photos.PLATFORMS:
         ok, blocked = social_photos.split(look["photos"], p)
         photos[p] = ok or stand_in
-        if look["kind"] != "horoscope" and not ok:
+        if not ok:
             why = social_photos.missing_note(look["photos"], [p]) if blocked else "tekst nema nijednu sačuvanu fotografiju"
             flags[p] = ({"photo_note": f"Koristi se fotografija atmosfere iz besplatne biblioteke, jer originali još ne smeju na ovu mrežu: {why}."}
                         if stand_in else {"photo_missing": True, "photo_note": f"Objava je bez fotografije: {why}."})
@@ -4204,30 +4224,16 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
         db.exec("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, sp["id"]])
 
     feed, car, tt = o["instagram_feed"], o.get("instagram_carousel") or {}, o.get("tiktok") or {}
-    if look["kind"] == "horoscope":
-        if look["weekly"]:
-            pal = look["palette"] or "blush"
-            slides, cards = horoscope_weekly_carousel(v, article_id, pal)
-            story_title, story_photo = cards[0][1]["title"], cards[0][2]
-        else:
-            pal = "noir"
-            slides, cards = horoscope_carousel(v)
-            story_title, story_photo = look["headline"], None
-        post("instagram_carousel", car.get("caption") or feed["caption"], feed.get("hashtags", []), slides, cards)
-        post("instagram_story", "", [], o["instagram_story"]["frames"],
-             [("horoscope_story", {"category": "Horoskop", "title": story_title, "palette": pal}, story_photo)])
-        post("facebook", o["facebook"]["text"], [], [], [("fb_post", {"kicker": "HOROSKOP", "title": title, "palette": pal}, story_photo)])
-        # TikTok gets the same cards as the Instagram carousel: every sign stays readable (4:5 photos are shown as they are)
-        post("tiktok", tt.get("caption") or feed["caption"], tt.get("hashtags") or feed.get("hashtags", []), slides, cards)
-        return created, notes
-
+    # Horoscopes now use the same approved masters and stored article photos;
+    # legacy horoscope renderers remain available for historical cards.
     def nth(platform: str, i: int) -> dict | None:
         return photos[platform][i] if i < len(photos[platform]) else None
     ig = photos["instagram"]
     # owner's rules 2026-12-14: every Instagram image has the Cliché logo at the top and the category at the bottom;
     # a Story also has the title, cliche.rs and "Link u bio" (the bio link is the Lnk.Bio page)
-    post("instagram_feed", feed["caption"], feed.get("hashtags", []), [],
-         [("ig_post", {"category": category, "title": title, "palette": pal}, nth("instagram", 0))])
+    if look["kind"] != "horoscope":
+        post("instagram_feed", feed["caption"], feed.get("hashtags", []), [],
+             [("ig_post", {"category": category, "title": title, "palette": pal}, nth("instagram", 0))])
     slides = car.get("slides") or look["carousel_slides"]
     # owner 2026-12-24: 3 cards — photo + title, burgundy card with text, a second photo with text
     try:   # PR 50: the middle card is an excerpt from the article itself, never social copy
@@ -4239,7 +4245,7 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
     if len(ig) > 1 and excerpt:
         last = slides[-1] if len(slides) > 2 else {}
         cc = {"category": category, "title": title, "body_title": title, "body": excerpt,
-              "title2": last.get("title") or last.get("text") or look["subtitle"] or title}
+              "title2": (look["subtitle"] or title) if look["kind"] == "horoscope" else (last.get("title") or last.get("text") or look["subtitle"] or title)}
         cslides = [{"title": title, "text": ""}, {"title": "", "text": cc["body"]},
                    {"title": cc["title2"], "text": "Više na cliche.rs"}]
         post("instagram_carousel", car.get("caption", ""), car.get("hashtags", []), cslides, [],
@@ -4261,10 +4267,14 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
             try:
                 renders = [("tiktok_cover", cc, ph) for cc, ph in _tiktok_card_plan(
                     photos["tiktok"][:4], {"category": category, "title": title, "palette": pal}, v)]
+                if look["kind"] == "horoscope":
+                    tslides = [{"title": title if cc.get("tt_role") == "cover" else
+                                master_look.TIKTOK_CTA if cc.get("tt_role") == "cta" else "",
+                                "text": cc.get("excerpt", "")} for _, cc, _ in renders]
             except ValueError as e:
                 renders = []
                 notes.append(f"TikTok: {e}")
-        elif _teodora_simulated():   # test mode keeps its text cards
+        elif look["kind"] != "horoscope" and _teodora_simulated():   # test mode keeps its text cards for regular articles
             renders = [("tiktok_photo", {"kicker": kicker if i == 0 else "", "title": sl.get("title", ""), "body": sl.get("text", ""),
                                          "palette": pal}, None) for i, sl in enumerate(tslides)]
         else:
