@@ -230,7 +230,7 @@ function TopicPicker({ m, luka, cats, done }: { m: Meeting; luka: Person; cats: 
           <input className="input" placeholder="Naslov ili tema" value={o.headline} onChange={e => setOwn(own.map((y, j) => j === i ? { ...y, headline: e.target.value } : y))} />
           <input className="input" placeholder="Ugao ili napomena (nije obavezno)" value={o.note} onChange={e => setOwn(own.map((y, j) => j === i ? { ...y, note: e.target.value } : y))} />
           <select className="input" value={o.category_id} onChange={e => setOwn(own.map((y, j) => j === i ? { ...y, category_id: e.target.value } : y))}>
-            <option value="">Kategorija</option>{cats.filter(c => c.kind === "category").map(c => <option key={c.id} value={c.id}>{c.name_sr}</option>)}</select>
+            <option value="">Kategorija</option>{cats.filter(c => c.kind === "category" && c.active && c.wp_category_id).map(c => <option key={c.id} value={c.id}>{[cats.find(p => p.id === c.parent_id)?.name_sr, c.name_sr].filter(Boolean).join(" › ")}</option>)}</select>
           <button className="btn btn-ghost btn-sm" onClick={() => setOwn(own.filter((_, j) => j !== i))}>×</button>
         </div>)}
         <button className="btn btn-ghost btn-sm" onClick={() => setOwn([...own, { headline: "", note: "", category_id: "" }])}>+ Dodaj svoju temu</button>
@@ -316,7 +316,7 @@ function AssignCard({ p, people, onPick, cats, done }: { p: Person; people: Pers
         <textarea className="input min-h-[80px]" value={text} onChange={e => setText(e.target.value)} disabled={!allowed}
           placeholder={a.kind === "article" ? "npr. Tekst o zimskim maskama za lice, akcenat na suvu kožu" : "npr. Ove nedelje više lepote, manje zabave"} />
         {a.kind === "article" && <select className="input mt-2" value={cat} onChange={e => setCat(e.target.value)}><option value="">Kategoriju bira sama</option>
-          {cats.filter(c => c.kind === "category").map(c => <option key={c.id} value={c.id}>{c.name_sr}</option>)}</select>}
+          {cats.filter(c => c.kind === "category" && c.active && c.wp_category_id).map(c => <option key={c.id} value={c.id}>{[cats.find(p => p.id === c.parent_id)?.name_sr, c.name_sr].filter(Boolean).join(" › ")}</option>)}</select>}
         <label className="flex items-center gap-2 text-sm mt-2"><input type="checkbox" checked={now} onChange={e => setNow(e.target.checked)} />
           {a.kind === "article" ? "Počni odmah" : "Napravi novi plan odmah"}</label>
         <div className="flex justify-end mt-2"><button className="btn btn-primary btn-sm" disabled={x.busy || !allowed || text.trim().length < 5} onClick={submit}>{x.busy ? "…" : "Dodeli"}</button></div>

@@ -18,6 +18,34 @@ CATEGORIES = [
     ("lifestyle", "Lifestyle", "Lifestyle", 19, 16), ("horoskop", "Horoskop", "Horoscope", 15, 10),
     ("zabava", "Zabava", "Entertainment", 14, 14), ("mans-world", "Man's World", "Man's World", 26, 10),
     ("zdravlje", "Zdravlje", "Health", 25, 10),
+    ("zdrav-zivot", "Zdrav život", "Healthy Living", 22, 0),
+    ("majka-i-dete", "Majka i dete", "Mother and Child", 49, 0),
+]
+
+# Actual WordPress taxonomy read from cliche.rs/wp-json/wp/v2/categories, 2026-12-30.
+# Keep existing category IDs and editorial shares; new leaves start with zero independent quota.
+SUBCATEGORIES = [
+    # parent slug, leaf slug, name_sr, name_en, WP ID
+    ("moda", "trendovi", "Trendovi", "Trends", 6),
+    ("moda", "street-style", "Street style", "Street style", 7),
+    ("moda", "poznati", "Stil poznatih", "Celebrity style", 8),
+    ("lepota", "makeup", "Makeup", "Makeup", 11),
+    ("lepota", "kosa", "Kosa", "Hair", 12),
+    ("lepota", "koz", "Koža", "Skin", 249),
+    ("lifestyle", "beograd", "Beograd", "Belgrade", 4),
+    ("lifestyle", "home-style", "Home Style", "Home Style", 20),
+    ("lifestyle", "putovanja", "Putovanja", "Travel", 21),
+    ("lifestyle", "ljubav-i-seks", "Ljubav & Seks", "Love & Sex", 248),
+    ("zabava", "art", "Art", "Art", 17),
+    ("zabava", "film-i-tv", "Film i TV", "Film and TV", 16),
+    ("zabava", "poznati-zabava", "Poznati", "Celebrities", 18),
+    ("zabava", "horoskop", "Horoskop", "Horoscope", 15),
+    ("mans-world", "stil", "Stil", "Style", 27),
+    ("mans-world", "tech", "Tech", "Tech", 28),
+    ("mans-world", "gaming", "Gaming", "Gaming", 29),
+    ("zdrav-zivot", "ishrana", "Ishrana", "Nutrition", 23),
+    ("zdrav-zivot", "fitness", "Fitness", "Fitness", 24),
+    ("zdrav-zivot", "zdravlje", "Zdravlje", "Health", 25),
 ]
 SECTIONS = [
     ("the-cliche-edit", "The Cliché Edit", "The Cliché Edit",
@@ -377,6 +405,13 @@ def seed(owner_email: str | None = None, owner_password: str | None = None, owne
             c.execute("""insert into categories(kind, slug, name_sr, name_en, wp_category_id, target_share, sort)
                          values ('category', %s, %s, %s, %s, %s, %s) on conflict (slug) do nothing""",
                       [slug, sr, en, wp, share, i])
+        for i, (parent, slug, sr, en, wp) in enumerate(SUBCATEGORIES):
+            c.execute("""insert into categories(kind, slug, name_sr, name_en, wp_category_id, parent_id, sort)
+                         select 'category', %s, %s, %s, %s, p.id, %s from categories p where p.slug = %s and p.kind = 'category'
+                         on conflict (slug) do update set parent_id = excluded.parent_id,
+                           wp_category_id = excluded.wp_category_id
+                         where categories.kind = 'category'""",
+                      [slug, sr, en, wp, 20 + i, parent])
         for i, (slug, sr, en, desc) in enumerate(SECTIONS):
             c.execute("""insert into categories(kind, slug, name_sr, name_en, description, sort)
                          values ('section', %s, %s, %s, %s, %s) on conflict (slug) do nothing""",

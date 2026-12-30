@@ -18,7 +18,7 @@ export default function Topics() {
         <div key={tp.id} className="card p-4">
           <div className="flex flex-wrap gap-3 items-start">
             <div className="flex-1 min-w-[240px] cursor-pointer" onClick={() => setOpen(open === tp.id ? null : tp.id)}>
-              <div className="kicker !text-[10px]">{tp.section || tp.category || "—"} · {dt(tp.created_at)}</div>
+              <div className="kicker !text-[10px]">{[tp.category_parent, tp.category].filter(Boolean).join(" › ") || "—"}{tp.section && ` · ${tp.section}`} · {dt(tp.created_at)}</div>
               <div className="serif text-xl leading-tight">{tp.headline}</div>
               <div className="text-sm text-[var(--color-ink-2)] mt-1">{tp.angle}</div>
             </div>

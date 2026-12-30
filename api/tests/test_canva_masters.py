@@ -1063,3 +1063,45 @@ def test_tiktok_card_plan_keeps_text_penultimate_and_cta_last():
         assert cards[-2][0]["excerpt"] == v["intro"] and cards[-2][1] is None
         assert cards[-1][1] == (photos[-1] if len(photos) > 1 else None)
     assert h._tiktok_card_plan([], base, v) == []
+
+
+def test_legacy_horoscope_social_refresh_uses_current_photos_and_masters(canva, monkeypatch):
+    hdr, aid = _owner(), _article("awaiting_approval", title="Nedeljni horoskop: garderoba za doček")
+    db.exec("update articles set kind = 'horoscope', design_spec = %s where id = %s",
+            [Jsonb({"overlay_title": "Stari naslov"}), aid])
+    # The old test cover had a recorded own photo. Only the active real replacement is eligible.
+    old = _img(1200, 1500, (1, 2, 3))
+    h.save_social_photo(aid, old, "nina")
+    path, digest = storage.save(f"assets/{aid}/old-placeholder.jpg", old)
+    old_cover = db.val("""insert into visual_assets(article_id, format, storage_path, mime, origin, content_hash, is_primary)
+                       values (%s,'web_featured',%s,'image/jpeg','template_render',%s,true) returning id""",
+                       [aid, path, digest])
+    from app.services import social_photos
+    assert not social_photos.of_article(aid)
+    db.exec("update visual_assets set active = false where id = %s", [old_cover])
+    h.save_social_photo(aid, _img(1600, 900, (40, 120, 180)), "owner_upload")
+    for i, fmt in enumerate(("web_featured", "web_inline", "web_inline")):
+        path, sha = storage.save(f"assets/{aid}/photo-{i}.jpg", _img(1600, 900, (40 + i * 60, 120, 180)))
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary) values (%s,%s,1600,900,%s,'image/jpeg','ai_generated','Cliché',%s,%s)""",
+                [aid, fmt, path, sha, i == 0])
+    monkeypatch.setattr(h, "run_agent", lambda *a, **kw: pytest.fail("No AI call on refresh"))
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **kw: pytest.fail("No AI image on refresh"))
+    original_version = db.val("select current_version_id from articles where id = %s", [aid])
+    for channel, key, count in (("instagram_story", "ig_story", 1), ("instagram_carousel", "ig_carousel", 3),
+                                ("facebook", "ig_post", 1), ("tiktok", "tiktok_cover", 4)):
+        sp = db.one("""insert into social_posts(article_id, channel, caption, slides, state)
+                        values (%s,%s,'Moj postojeći copy',%s,'awaiting_approval') returning id""",
+                    [aid, channel, Jsonb([{"title": "Stara testna kartica"}] * 7)])
+        res = c.post(f"/api/social/{sp['id']}/refresh-visuals", headers=hdr)
+        assert res.status_code == 200, res.text
+        now = db.one("select * from social_posts where id = %s", [sp["id"]])
+        assert now["caption"] == "Moj postojeći copy" and len(now["asset_ids"]) == count
+        assets = db.all("""select v.* from unnest(%s::uuid[]) with ordinality u(id,n)
+                           join visual_assets v on v.id = u.id order by u.n""", [now["asset_ids"]])
+        assert all(v["render_report"]["input"]["template"] == key for v in assets)
+        assert assets[0]["render_report"]["input"]["content"]["title"] == "Nedeljni horoskop: garderoba za doček"
+        assert assets[0]["render_report"]["input"]["photos"]["IMAGE"]
+        assert len(now["slides"]) == (0 if channel == "facebook" else count)
+    assert db.val("select current_version_id from articles where id = %s", [aid]) == original_version
+    assert canva

@@ -27,7 +27,7 @@ export default function Approvals() {
       {isLoading ? <Loading /> : !data?.length ? <Empty /> :
         <div className="grid gap-3">{data.map((a: any) => (
           <Link key={a.id} to={`/approvals/${a.id}`} className="card p-4 flex flex-wrap items-center gap-3 hover:border-[var(--color-ink)]">
-            <div className="flex-1 min-w-[220px]"><div className="kicker !text-[10px]">{a.category || "Cliché"} · {a.kind === "horoscope" ? "Horoskop" : "Članak"} · v{a.version_no}</div>
+            <div className="flex-1 min-w-[220px]"><div className="kicker !text-[10px]">{[a.category_parent, a.category || "Cliché"].filter(Boolean).join(" › ")} · {a.kind === "horoscope" ? "Horoskop" : "Članak"} · v{a.version_no}</div>
               <div className="serif text-xl leading-tight">{a.title}</div></div>
             <div className="flex gap-2 items-center"><TestBadge on={a.is_test} />{a.qc && <span className="badge">QC: {a.qc}</span>}<StateBadge s={a.state} /></div>
             <div className="text-xs text-[var(--color-muted)] w-28 text-right">{dt(a.updated_at)}</div>
@@ -74,7 +74,7 @@ export function ApprovalDetail() {
                         confirm_video_ids: okVideos ? videoReview.map((x: any) => x.id) : [] };
   const extra = v?.extra || {};
   return (
-    <Page kicker={`${art.category || "Cliché"} · v${v?.version_no}`} title={(v?.headline || art.title)}
+    <Page kicker={`${[art.category_parent, art.category || "Cliché"].filter(Boolean).join(" › ")} · v${v?.version_no}`} title={(v?.headline || art.title)}
       actions={<><Link to="/approvals" className="btn btn-ghost btn-sm">← {t("approvals")}</Link><StateBadge s={art.state} /><TestBadge on={art.is_test} /></>}>
       <ErrorBox error={a.error} />
       {working && <div className="card p-3 mb-4 text-sm border-[var(--color-warn)]">
@@ -88,7 +88,7 @@ export function ApprovalDetail() {
             {art.meta?.visual_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Slike:</b> {art.meta.visual_note}</div>}
             {art.kind === "article" && <VisualQc qc={art.meta?.visual_qc} />}
             {primary && <div className="mb-6"><img src={primary.url} className="w-full rounded-xl border border-[var(--color-line)]" alt={primary.alt_text} /><ThirdPartyNote a={primary} /></div>}
-            <div className="kicker mb-2">{art.category || "Cliché"}</div>
+            <div className="kicker mb-2">{[art.category_parent, art.category || "Cliché"].filter(Boolean).join(" › ")}</div>
             <h1 className="text-3xl md:text-5xl leading-tight">{v.headline}</h1>
             {v.subtitle && <div className="serif text-xl md:text-2xl text-[var(--color-ink-2)] mt-3" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.subtitle) }} />}
             {v.intro && <div className="mt-5 text-lg font-medium leading-relaxed prose-cliche" dangerouslySetInnerHTML={{ __html: renderMarkdown(v.intro) }} />}
@@ -111,7 +111,7 @@ export function ApprovalDetail() {
             {art.kind === "horoscope" && extra.ephemeris && <div className="mt-6 text-xs text-[var(--color-muted)]">Astro podaci (astronomy-engine): Mesec u znaku {extra.ephemeris.moon?.sign_sr}; retrogradno: {(extra.ephemeris.retrograde || []).join(", ") || "—"}</div>}
           </article>}
           {tab === "social" && art.meta?.social_note && <div className="text-sm mb-4 rounded-lg border border-[#EBD3A0] bg-[#FFF4DC] text-[#7A5A1E] px-3 py-2"><b>Mreže:</b> {art.meta.social_note}</div>}
-          {tab === "social" && art.kind === "article" && !working && <details className="card p-4 mb-4"><summary className="cursor-pointer font-semibold text-sm">Fotografije za mreže</summary>
+          {tab === "social" && !working && <details className="card p-4 mb-4"><summary className="cursor-pointer font-semibold text-sm">Fotografije za mreže</summary>
             <div className="mt-3"><SocialPhotos text={{ article_id: id! }} canRebuild={!["publishing", "rejected"].includes(art.state)} /></div></details>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
             {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
@@ -218,6 +218,7 @@ export function ApprovalDetail() {
           {can(u, "edit_content") && !working && !["published", "publishing"].includes(art.state) && <Card title="Uređivanje">
             <div className="grid gap-2">
               <button className="btn btn-ghost justify-center" onClick={() => setEditing(true)}>{t("edit")} tekst</button>
+              {art.kind === "article" && (inReview || ["approved", "scheduled"].includes(art.state)) && <CategoryPicker key={art.category_id || "none"} id={id!} current={art.category_id} onDone={refresh} />}
               {inReview && <button className="btn btn-ghost justify-center" disabled={a.busy} onClick={() => act(`/api/articles/${id}/regenerate-visuals`)}>Nove vizuale</button>}
               {art.kind === "article" && <NewCover id={id!} onDone={refresh} />}
               {art.kind === "article" && <ReadyCover id={id!} onDone={refresh} />}
@@ -342,6 +343,25 @@ function FeedbackBox({ articleId }: { articleId: string }) {
     <div className="flex gap-1 mb-2">{[1, 2, 3, 4, 5].map(n => <button key={n} onClick={() => setRating(n)} className={`text-xl ${n <= rating ? "text-[var(--color-champagne)]" : "text-[var(--color-line)]"}`}>★</button>)}</div>
     <input className="input text-sm" placeholder="Šta da pisac radi drugačije?" value={c} onChange={e => setC(e.target.value)} />
     <button className="btn btn-ghost btn-sm mt-2" disabled={!rating && !c} onClick={() => a.run(async () => { await post("/api/agents/content_writer/feedback", { article_id: articleId, rating: rating || null, comment: c }); setSent(true); })}>Pošalji</button></div>;
+}
+
+function CategoryPicker({ id, current, onDone }: { id: string; current: string | null; onDone: () => void }) {
+  const { data: all } = useQuery<any[]>({ queryKey: ["categories"], queryFn: () => api("/api/categories") });
+  const [choice, setChoice] = useState(current || "");
+  const a = useAsync();
+  const categories = (all || []).filter(c => c.kind === "category" && c.active && c.wp_category_id);
+  const label = (c: any) => [categories.find(p => p.id === c.parent_id)?.name_sr, c.name_sr].filter(Boolean).join(" › ");
+  return <div className="border rounded-lg p-2 grid gap-2">
+    <label className="label" htmlFor="article-category">Kategorija / podkategorija</label>
+    <select id="article-category" className="input" value={choice} onChange={e => setChoice(e.target.value)}>
+      <option value="">Izaberi kategoriju</option>
+      {categories.sort((a, b) => label(a).localeCompare(label(b), "sr")).map(c => <option key={c.id} value={c.id}>{label(c)}</option>)}
+    </select>
+    <button className="btn btn-ghost btn-sm justify-center" disabled={a.busy || !choice || choice === current}
+      onClick={() => a.run(async () => { await patch(`/api/articles/${id}`, { category_id: choice, note: "Promena kategorije" }); onDone(); })}>Sačuvaj kategoriju</button>
+    <p className="text-xs text-[var(--color-muted)]">Bez AI troška; tekst i fotografije ostaju. Promena traži novo odobrenje.</p>
+    <ErrorBox error={a.error} />
+  </div>;
 }
 
 function EditModal({ v, id, onClose }: { v: any; id: string; onClose: () => void }) {

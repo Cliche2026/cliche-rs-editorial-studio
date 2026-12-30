@@ -54,6 +54,15 @@ def of_article(article_id: str) -> list[dict]:
     out, last = [], []
     own = h.social_photo(article_id)   # Cliché's own (or free-library) cover photo, kept in full size
     lib = db.val("select meta->'social_photo'->>'from' from articles where id = %s", [article_id]) if own else ""
+    # Legacy simulated horoscope covers were stored as "nina"/own, even
+    # though the active web cover was only a drawn test placeholder. Never
+    # use those on networks; a manually uploaded or real AI/stock cover wins.
+    if own and lib == "nina" and db.val("""select exists(
+            select 1 from articles a join visual_assets va on va.article_id = a.id
+            where a.id = %s and a.kind = 'horoscope' and va.active
+              and va.social_post_id is null and va.format = 'web_featured'
+              and va.origin in ('placeholder', 'template_render'))""", [article_id]):
+        own = None
     if own and lib not in STOCK_PAGE_OF:
         out.append(_item(own[0], own[1], kind="own", where="naslovna", label="Naslovna fotografija", credit="Cliché"))
     for r in db.all("""select * from visual_assets where article_id = %s and active and social_post_id is null
