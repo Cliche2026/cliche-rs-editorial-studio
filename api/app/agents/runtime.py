@@ -109,6 +109,30 @@ def build_prompt(agent: dict, version: dict, task: dict, external: Any, knowledg
     return system, user, chunks
 
 
+def preflight(agent_key: str, task_kind: str | None = None, priority: int = 3) -> str | None:
+    """Why the agent may not start a job right now (None = it may), without any side effect: no run record,
+    no notice, no reservation. Lets a worker that runs every minute wait quietly instead of asking every minute."""
+    agent = load_agent(agent_key)
+    if agent["status"] != "enabled":
+        return f"agent {agent_key} is {agent['status']}"
+    if db.setting("agents_paused", False):
+        return "all agents are paused"
+    if agent["daily_task_limit"] and budget.runs_today(agent["id"]) >= agent["daily_task_limit"]:
+        return f"daily task limit reached ({agent['daily_task_limit']})"
+    lease = db.setting(QUOTA_SETTING, None)
+    if isinstance(lease, str) and datetime.fromisoformat(lease) > datetime.now(timezone.utc):
+        return f"{NO_CREDITS_TITLE} — posao čeka dopunu"
+    st = budget.status()
+    if st["level"] == "blocked" or st["remaining_eur"] <= 0:
+        return f"Mesečni budžet je iskorišćen ({st['committed_eur']:.2f} / {st['limit_eur']:.2f} EUR)"
+    if st["level"] == "critical" and task_kind not in budget.ESSENTIAL_TASKS and priority > 1:
+        return "Budžet je na kritičnom nivou: rade se samo horoskop, prioritetne stavke plana i objave"
+    cap = float(agent.get("monthly_budget_eur") or 0)
+    if cap > 0 and budget.agent_month_spend(agent["key"]) + budget.agent_held(agent["key"]) >= cap:
+        return f"Agent je dostigao svoj mesečni budžet ({cap:.2f} EUR)"
+    return None
+
+
 def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str = "workflow", user_id: str | None = None,
               is_test: bool = False, version_id: str | None = None, provider_override: str | None = None,
               model_override: str | None = None, task_id: str | None = None, task_kind: str | None = None,

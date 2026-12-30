@@ -5,7 +5,7 @@ import pytest
 
 from app import db
 from app.agents import handlers as h
-from app.services import photo_edits, pipeline, revision
+from app.services import budget, photo_edits, pipeline, revision
 
 from tests.test_nina_inline_editorial import _inline, _owner, no_daily_limits  # noqa: F401
 from tests.test_nina_v12 import _mascara_text
@@ -34,3 +34,73 @@ def test_her_click_reaches_nina_who_prepares_the_photo_and_pays_nothing(monkeypa
     pipeline.advance_inline_revisions(limit=50)   # nothing runs twice
     assert db.val("select count(*) from photo_edits where article_id = %s and state <> 'odbaceno'", [aid]) == 1
     assert photo_edits.listed(aid)["estimate_one_eur"] > 0, "procena je vidljiva pre pokretanja"
+
+
+def _start(monkeypatch, n):
+    monkeypatch.setattr(h, "_ai_edit", lambda *a, **k: pytest.fail("nema plaćene obrade pre njene potvrde"))
+    monkeypatch.setattr(h, "_ai_image", lambda *a, **k: pytest.fail("nema AI zamene za proizvod"))
+    monkeypatch.setattr(h, "prepare_social", lambda *a, **k: pytest.fail("Teodora se ne pokreće"))
+    aid = _mascara_text(monkeypatch, data=_uniq(n))
+    h.design(aid, move_state=False)
+    db.exec("update photo_edits set state = 'odbaceno' where article_id = %s", [aid])
+    db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+    revision.request(aid, _owner(), "", "inline")
+    return aid
+
+
+def _runs():
+    return db.val("select count(*) from agent_runs r join agents a on a.id = r.agent_id where a.key = 'designer'")
+
+
+def _later(aid):
+    db.exec("""update articles set meta = jsonb_set(meta, '{revision,retry_after}', to_jsonb((now() - interval '1 minute')::text))
+               where id = %s""", [aid])
+
+
+def test_paused_nina_waits_quietly_and_starts_when_she_may(monkeypatch):
+    """Review PR 66/67: a pause closed the product text as "done" with nothing done. Through the real design."""
+    aid = _start(monkeypatch, 31)
+    runs = _runs()
+    db.set_setting("agents_paused", True)
+    try:
+        pipeline.advance_inline_revisions(limit=50)
+        pipeline.advance_inline_revisions(limit=50)
+        a = db.one("select state::text state, meta from articles where id = %s", [aid])
+        assert a["state"] == "visuals" and a["meta"]["revision"]["status"] == "running"
+        assert "paused" in a["meta"]["revision"]["waiting"] and "design_started_at" not in a["meta"]["revision"]
+        assert _runs() == runs, "nijedan poziv agenta dok je pauza"
+        assert db.val("select count(*) from notifications where title like 'Agent čeka: all agents are paused%%'"
+                      " and created_at > date_trunc('day', now())") == 1
+        _later(aid)
+        pipeline.advance_inline_revisions(limit=50)
+        assert db.val("select state::text from articles where id = %s", [aid]) == "visuals", "pauza i dalje važi"
+    finally:
+        db.set_setting("agents_paused", False)
+    _later(aid)
+    pipeline.advance_inline_revisions(limit=50)
+    a = db.one("select state::text state, meta from articles where id = %s", [aid])
+    assert a["state"] == "awaiting_approval" and a["meta"]["revision"]["status"] == "done"
+    assert db.val("select count(*) from photo_edits where article_id = %s and state = 'ceka'", [aid]) == 1
+
+
+def test_a_budget_limit_in_the_photo_choice_waits_and_is_not_asked_every_minute(monkeypatch):
+    """Review PR 66/67: _pick swallowed BudgetBlocked ("no photo found") and the worker asked again every minute."""
+    aid = _start(monkeypatch, 32)
+    calls = []
+
+    def blocked(*a, **k):
+        calls.append(1)
+        raise budget.BudgetBlocked("Mesečni budžet je iskorišćen")
+    monkeypatch.setattr(budget, "reserve", blocked)
+    pipeline.advance_inline_revisions(limit=50)
+    a = db.one("select state::text state, meta from articles where id = %s", [aid])
+    assert calls and a["state"] == "visuals" and a["meta"]["revision"]["status"] == "running"
+    assert "budžet" in a["meta"]["revision"]["waiting"] and "design_started_at" not in a["meta"]["revision"]
+    assert not db.val("select count(*) from photo_edits where article_id = %s and state = 'ceka'", [aid])
+    n = len(calls)
+    for _ in range(3):
+        pipeline.advance_inline_revisions(limit=50)
+        pipeline.advance_articles(limit=50)
+    assert len(calls) == n, "ne pokušava svakog minuta"
+    assert db.val("select count(*) from notifications where title = 'Agent zaustavljen budžetom'"
+                  " and created_at > now() - interval '1 minute'") <= n

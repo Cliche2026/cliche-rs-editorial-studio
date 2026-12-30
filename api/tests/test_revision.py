@@ -476,6 +476,11 @@ def test_inline_dispatch_waits_on_a_budget_limit_without_counting_it(api, monkey
     monkeypatch.setattr(h, "design", limited)
     pipeline.advance_inline_revisions(limit=50)
     assert _state(aid) == "visuals" and "design_started_at" not in _meta(aid)["revision"], "limit nije pokušaj"
+    assert _meta(aid)["revision"]["waiting"] == "dnevni limit"
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [1], "ne pita ponovo svakog minuta"
+    db.exec("""update articles set meta = jsonb_set(meta, '{revision,retry_after}', to_jsonb((now() - interval '1 minute')::text))
+               where id = %s""", [aid])   # 30 minutes later
 
     def design(article_id, **kw):
         calls.append(2)
@@ -520,3 +525,33 @@ def test_a_request_left_waiting_before_the_fix_is_picked_up(api, monkeypatch):
     monkeypatch.setattr(h, "design", design)
     pipeline.advance_inline_revisions()
     assert calls == [str(aid)] and _state(aid) == "awaiting_approval"
+
+
+def test_all_photos_without_posts_comes_back_to_her_without_teodora(api, monkeypatch):
+    """Review PR 66/67: with no posts the revision used to hang in social_prep and the regular cycle called Teodora."""
+    aid = _package()
+    db.exec("update social_posts set state = 'rejected' where article_id = %s", [aid])
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "photos"}).status_code == 200
+
+    def design(article_id, **kw):
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    monkeypatch.setattr(h, "prepare_social", lambda *a, **k: pytest.fail("Teodora se ne pokreće"))
+    pipeline.advance_inline_revisions(limit=50)
+    m = _meta(aid)
+    assert _state(aid) == "awaiting_approval" and m["revision"]["status"] == "done"
+    assert "još ne postoje" in m["social_note"]
+    pipeline.advance_articles(limit=50)
+    assert _state(aid) == "awaiting_approval"
+
+
+def test_activity_shows_nina_at_work_and_why_a_request_waits(api, monkeypatch):
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    q = [x for x in api.get("/api/activity").json()["queue"] if str(x["id"]) == str(aid)]
+    assert q and q[0]["status"] == "pending"
+    db.exec("""update articles set meta = jsonb_set(meta, '{revision,design_started_at}', to_jsonb(now()::text))
+               where id = %s""", [aid])
+    q = [x for x in api.get("/api/activity").json()["queue"] if str(x["id"]) == str(aid)]
+    assert q[0]["status"] == "in_progress"

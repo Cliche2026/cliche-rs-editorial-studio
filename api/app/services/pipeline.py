@@ -4,6 +4,7 @@ from datetime import date, timedelta
 
 from .. import db
 from ..agents import handlers as h
+from ..agents import runtime
 from ..agents.runtime import AgentUnavailable, NoCredits
 import contextlib
 import contextvars
@@ -187,11 +188,24 @@ _FAIL_SQL = """update articles set state = 'awaiting_approval',
 def _targeted_rows_sql(limit_sql: str) -> str:
     return f"""select id, state::text, kind, meta from articles a
                where kind = 'article' and meta->'revision'->>'status' = 'running'
-                 and ((state = 'visuals' and meta->'revision'->>'scope' in ('inline', 'photos'))
-                      or (state = 'social_prep' and (meta->'revision'->>'scope' = 'inline'
-                          or (meta->'revision'->>'scope' = 'photos'
-                              and exists (select 1 from social_posts s where s.article_id = a.id and s.state <> 'rejected')))))
+                 and state in ('visuals', 'social_prep') and meta->'revision'->>'scope' in ('inline', 'photos')
+                 and coalesce((meta->'revision'->>'retry_after')::timestamptz, '-infinity') <= now()
                order by updated_at {limit_sql}"""
+
+
+WAIT = "30 minutes"   # a paused/limited Nina is asked again after this, not every minute (review PR 66/67)
+
+
+def _wait(aid: str, label: str, reason: str) -> dict:
+    """Nothing ran: the request keeps its place, says why it waits, and is looked at again in 30 minutes."""
+    db.exec(f"""update articles set meta = jsonb_set(meta, '{{revision}}',
+                    ((meta->'revision') - 'design_started_at') || jsonb_build_object('waiting', %s::text,
+                                                             'retry_after', (now() + interval '{WAIT}')::text))
+                where id = %s and meta->'revision'->>'status' = 'running'""", [reason[:240], aid])
+    title = "Agent čeka: " + reason[:80]
+    if not db.val("select exists(select 1 from notifications where title = %s and created_at > date_trunc('day', now()))", [title]):
+        db.notify(title, f"{label}: posao čeka dok se limit ne oslobodi (Podešavanja/Agenti ili sutra).", "warning")
+    return {"step": label, "ok": False, "skipped": reason}
 
 
 def _advance_inline(a: dict, execution_id: str | None = None) -> dict:
@@ -208,29 +222,38 @@ def _advance_inline(a: dict, execution_id: str | None = None) -> dict:
             db.exec(_FAIL_SQL, ["Priprema fotografija nije završena: " + reason, aid])
             h.notify_when_all_ready()
             return {"step": f"design:{aid}", "ok": False, "error": reason}
+        if rev.get("retry_after") and db.val("select %s::timestamptz > now()", [rev["retry_after"]]):
+            return {"step": f"design:{aid}", "ok": False, "skipped": rev.get("waiting") or "čeka"}
+        why = runtime.preflight("designer", "visuals")
+        if why:   # checked before anything runs: no run record, no notice every minute, no half-done work
+            return _wait(aid, f"design:{aid}", why)
         if not db.exec("""update articles set meta = jsonb_set(meta, '{revision,design_started_at}', to_jsonb(now()::text))
                           where id = %s and state = 'visuals' and meta->'revision'->>'status' = 'running'
                             and not (meta->'revision' ? 'design_started_at')""", [aid]):
             return {"step": f"design:{aid}", "ok": True, "result": "već preuzeto"}
         result = _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)
-        if result.get("skipped"):   # a budget/agent limit is not an attempt: nothing ran, it waits
-            db.exec("update articles set meta = meta #- '{revision,design_started_at}' where id = %s", [aid])
-            return result
+        if result.get("skipped"):   # a budget/agent limit hit during the run is not an attempt: no photo was placed, it waits
+            return _wait(aid, f"design:{aid}", result["skipped"])
         state = db.val("select state::text from articles where id = %s", [aid])
         if not result.get("ok") or state == "visuals":
             reason = result.get("error") or "Nina nije završila pripremu fotografija."
             # Do not silently repeat an unsuccessful (possibly paid) run.
-            db.exec(_FAIL_SQL, ["Priprema fotografija nije uspela: " + reason[:240], aid])
+            db.exec(_FAIL_SQL, ["Priprema fotografija nije uspela: " + reason[:240]
+                                + " Ne ponavlja se sama; pokreni reviziju ponovo ako želiš.", aid])
             h.notify_when_all_ready()
             return {**result, "ok": False, "error": reason}
         if state != "social_prep":
             return result
-    if scope == "photos" and not _has_posts(aid):
-        return {"step": f"design:{aid}", "ok": True, "result": "fotografije gotove; objave za mreže prave se u redovnom toku"}
-    return _back_to_owner(aid, "social_prep", (
-        "Revizija je menjala samo fotografije u tekstu: naslovna, tekst i objave za mreže su ostali isti." if scope == "inline"
-        else "Revizija je menjala samo fotografije u članku: objave za mreže su ostale iste.")
-        + " Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“.")
+    posts = _has_posts(aid)
+    if scope == "inline":
+        note = "Revizija je menjala samo fotografije u tekstu: naslovna, tekst i objave za mreže su ostali isti."
+    elif posts:
+        note = "Revizija je menjala samo fotografije u članku: objave za mreže su ostale iste."
+    else:   # Teodora is not part of this revision: the text comes back to her without posts (review PR 66/67)
+        note = "Revizija je menjala samo fotografije u članku. Objave za mreže još ne postoje."
+    return _back_to_owner(aid, "social_prep", note + (" Ako želiš da prate nove fotografije, pokreni „Samo društvene mreže“."
+                                                      if posts or scope == "inline" else
+                                                      " Ako ih želiš, pokreni „Samo društvene mreže“."))
 
 
 def advance_inline_revisions(limit: int = 2) -> list[dict]:
@@ -254,8 +277,7 @@ def _advance(limit: int, execution_id: str | None) -> list[dict]:
     for a in db.all("select id, state::text, kind, meta from articles where state in ('qc_review','visuals','social_prep') order by updated_at limit %s", [limit]):
         aid = str(a["id"])
         scope = (revision.active(a) or {}).get("scope")
-        if scope in TARGETED and a["state"] in ("visuals", "social_prep") and not (
-                scope == "photos" and a["state"] == "social_prep" and not _has_posts(aid)):
+        if scope in TARGETED and a["state"] in ("visuals", "social_prep"):
             out.append(_advance_inline(a, execution_id))
         elif a["state"] == "qc_review":
             out.append(_counted(aid, "qc_review", _safe(f"qc:{aid}", h.review, aid, execution_id=execution_id)))

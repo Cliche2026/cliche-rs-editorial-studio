@@ -2330,6 +2330,8 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
         for i in res.output.get("people") or []:
             if isinstance(i, str) and i in by_id:
                 by_id[i]["person"] = True
+    except (AgentUnavailable, budget.BudgetBlocked):
+        raise   # a pause or a limit is not "no photo found": the job waits (review PR 66/67)
     except Exception as e:  # noqa: BLE001 - owner 2026-12-17: without a look nothing is taken (never "the first one")
         problems.append(f"izbor fotografija nije uspeo, nijedna fotografija nije uzeta: {str(e)[:120]}")
         for s in slots:
