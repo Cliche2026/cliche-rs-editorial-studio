@@ -2275,6 +2275,11 @@ def _restyle_existing(article_id: str, asset: dict, sort: int, *, theme: str, ke
     return {"ok": True, "note": r["note"] or f"„{asset.get('alt_text')}“: fotografija je stilizovana."}
 
 
+# Set only by the worker of her targeted photo revisions: there a pause/limit in the photo choice makes the request
+# wait. Every other caller (regular production, social posts, refresh) goes on as before without the choice.
+LIMIT_WAITS: contextvars.ContextVar[bool] = contextvars.ContextVar("limit_waits", default=False)
+
+
 def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger: str, user_id: str | None,
           execution_id: str | None, problems: list[str], remark: str = "", looks: list[str] | None = None) -> dict[str, str]:
     """The Designer looks at the previews and picks a photo per slot (or none). One small call with low-detail images.
@@ -2331,6 +2336,8 @@ def _pick(slots: list[dict], by_id: dict, per_slot: dict, art: dict, *, trigger:
             if isinstance(i, str) and i in by_id:
                 by_id[i]["person"] = True
     except Exception as e:  # noqa: BLE001 - owner 2026-12-17: without a look nothing is taken (never "the first one")
+        if isinstance(e, (AgentUnavailable, budget.BudgetBlocked)) and LIMIT_WAITS.get():
+            raise   # her photo revision: a pause or a limit is not "no photo found", the request waits (review PR 66/67)
         problems.append(f"izbor fotografija nije uspeo, nijedna fotografija nije uzeta: {str(e)[:120]}")
         for s in slots:
             if per_slot[s["slot"]]:
