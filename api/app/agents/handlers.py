@@ -3691,23 +3691,21 @@ def _rights_now(row: dict, v: dict | None = None) -> tuple[bool, str]:
 
 
 def _in_text(v: dict, product: str) -> bool:
-    """Is the product still in the current version of the text (its heading, body or product list)?"""
+    """Is the product still in the current version of the text? Its product list decides (a name with a shade or a
+    size need not appear word for word in a heading, reviewer 2026-12-29); only a text without a list is searched."""
     fp = images._fold(product or "")
     if not fp:
         return True
-    text = images._fold(" ".join([v.get("headline") or "", v.get("body_md") or ""]))
-    if fp in text:
-        return True
-    for p in ((v.get("extra") or {}).get("products") or []):
-        if isinstance(p, dict) and p.get("name"):
-            fn = images._fold(p["name"])
-            if fn and (fn in fp or fp in fn) and fn in text:
-                return True
-    return False
+    listed = [images._fold(p["name"]) for p in ((v.get("extra") or {}).get("products") or [])
+              if isinstance(p, dict) and p.get("name")]
+    if listed:
+        return any(fn and (fn in fp or fp in fn) for fn in listed)
+    return fp in images._fold(" ".join([v.get("headline") or "", v.get("body_md") or ""]))
 
 
 def _ever_approved(article_id: str) -> bool:
-    return bool(db.val("select exists(select 1 from approvals where article_id = %s and content_type = 'article')", [article_id]))
+    return bool(db.val("""select exists(select 1 from approvals where article_id = %s and content_type = 'article'
+                          and decision = 'approved')""", [article_id]))
 
 
 def _edit_not_needed(a: dict, v: dict, row: dict) -> str:
@@ -3736,7 +3734,7 @@ def _edit_not_needed(a: dict, v: dict, row: dict) -> str:
             continue
         same_place = bool(fpl) and images._fold(x["placement"] or "") == fpl
         same_product = bool(fp) and fp in images._fold(" ".join([x["alt_text"] or "", x["caption"] or ""]))
-        if (same_place and photo_review.by_owner(x)) or (same_product and (same_place or not fpl)):
+        if (photo_review.by_owner(x) and (same_place or same_product)) or (same_product and (same_place or not fpl)):
             return "to mesto u tekstu već ima fotografiju ovog proizvoda"
     return ""
 

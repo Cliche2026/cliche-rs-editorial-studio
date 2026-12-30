@@ -323,3 +323,93 @@ def test_the_products_own_name_decides_the_look():
     assert editorial_edit.family("", "Tom Ford torba", "mirisni poklon") == "fashion"
     assert editorial_edit.family("beauty", "Clinique High Impact maskara", "") == "beauty"
     assert editorial_edit.family("parfem", "Massimo Dutti 1985", "") == "parfem"
+
+
+# ======================================================================================== review round 2 (f1ccff2)
+def test_a_product_named_with_its_shade_is_still_in_the_text(monkeypatch):
+    nm = "High Impact Mascara 01 Black"
+    aid = _article([{"brand": "Lumina", "name": nm, "url": "https://lumina.example.com/high"}],
+                   "Uvod.\n\n### Lumina High Impact\n\nTekst o maskari.\n\n### Kraj\n\nK.", "Maskare")
+    _found(monkeypatch, {nm: [_cand("a", nm, _uniq(14), page="https://lumina.example.com/high")]})
+    h.design(aid, move_state=False)
+    _live(monkeypatch, _ok)
+    r = _edit_all(aid, [str(x["id"]) for x in _rows(aid) if x["target"] == "u_tekstu"])
+    assert r["done"] and _Prov.calls == 1 and not r["dropped"]
+
+
+def test_a_revision_request_is_not_an_approval_of_the_ai_cover(monkeypatch):
+    from app.services import revision
+    aid = _mascara_text(monkeypatch, data=_uniq(15))
+    h.design(aid, move_state=False)
+    _asset(aid, "Naslovna", scene_jpeg(1800, 1200, (90, 40, 50)), fmt="web_featured", origin="ai_generated")
+    revision.request(aid, _owner(), "", "inline")
+    db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+    assert not h._ever_approved(aid)
+    _live(monkeypatch, _ok)
+    r = _edit_all(aid, [str(x["id"]) for x in _rows(aid) if x["target"] == "naslovna"])
+    assert r["done"] and not r["dropped"], "nikad odobrena AI naslovna sme da se zameni obradom"
+
+
+@pytest.mark.parametrize("placement", ["", "Kraj"])
+def test_her_photo_of_the_product_anywhere_in_the_text_drops_the_processing(monkeypatch, placement):
+    aid = _mascara_text(monkeypatch, data=_uniq(16 if placement else 17))
+    h.design(aid, move_state=False)
+    mine = _asset(aid, "Lumina Volume Noir maskara", scene_jpeg(1500, 1000, (1, 99, 40)), origin="owner_upload",
+                  placement=placement)
+    _live(monkeypatch, _ok)
+    r = _edit_all(aid, [str(x["id"]) for x in _rows(aid) if x["target"] == "u_tekstu"])
+    assert _Prov.calls == 0 and r["dropped"] and [str(x["id"]) for x in _inline(aid)] == [mine]
+
+
+def _white_rows_under(fin, alpha):
+    box = alpha.getbbox()
+    rows = []
+    for y in range(box[3] - 6, min(fin.height, box[3] + 4)):
+        px = [fin.getpixel((x, y)) for x in range(box[0], box[2])]
+        rows.append(sum(1 for p in px if min(p) > 222) / len(px))
+    return max(rows)
+
+
+def test_no_white_strip_of_the_old_backdrop_stays_under_the_product():
+    d, label = packshot(color=(150, 30, 40)), "Lumina serum"
+    p = editorial_edit.cover_art.prepare(d, label)
+    base, alpha, _ = editorial_edit.build(p, editorial_edit.INLINE_SIZE, 7)
+    fin, _ = editorial_edit.composite(_shot((60, 40, 30))(editorial_edit._png(base), editorial_edit.mask_png(alpha), "", ""),
+                                      base, alpha)
+    assert _white_rows_under(fin, alpha) < 0.2, "ivica isecanja je očišćena od boje stare pozadine"
+    r = editorial_edit.edit(d, label, editor=_shot((60, 40, 30)), key="g")
+    assert r["ok"] and r["composition"]["white_rim"] == 0.0
+
+
+def test_a_white_strip_under_the_product_fails_the_check():
+    def strip(img, mask, prompt, size):
+        out = Image.open(io.BytesIO(_shot((60, 40, 30))(img, mask, prompt, size))).convert("RGB")
+        box = Image.open(io.BytesIO(mask)).getchannel("A").getbbox()
+        ImageDraw.Draw(out).rectangle([box[0] - 4, box[3] + 1, box[2] + 4, box[3] + 3], fill=(254, 254, 254))
+        b = io.BytesIO()
+        out.save(b, "JPEG", quality=92)
+        return b.getvalue()
+    r = editorial_edit.edit(packshot(color=(150, 30, 40)), "Lumina serum", editor=strip, key="g")
+    assert not r["ok"] and "beli rub" in r["why"]
+
+
+def test_a_white_product_is_not_mistaken_for_a_rim():
+    r = editorial_edit.edit(packshot(color=(245, 245, 245)), "Lumina krema", editor=_shot((90, 70, 60)), key="g")
+    assert r["composition"]["checks"]["no_white_rim"], r.get("why")
+
+
+def test_a_plain_dark_product_on_a_dark_scene_is_not_a_second_copy():
+    r = editorial_edit.edit(packshot(), "Lumina parfem", editor=_shot((30, 25, 30)), key="g")
+    assert r["composition"]["checks"]["no_second_copy"], r.get("why")
+
+
+def test_a_processing_left_in_progress_is_booked_in_the_monthly_budget(monkeypatch):
+    aid = _mascara_text(monkeypatch, data=_uniq(18))
+    h.design(aid, move_state=False)
+    eid = [x["id"] for x in _rows(aid) if x["target"] == "u_tekstu"][0]
+    db.exec("update photo_edits set state = 'u_obradi', updated_at = now() - interval '5 hours' where id = %s", [eid])
+    before = _edit_events()
+    assert photo_edits.recover_stale() >= 1
+    assert _edit_events()["n"] == before["n"] + 1
+    photo_edits.recover_stale()
+    assert _edit_events()["n"] == before["n"] + 1, "jednom, ne pri svakom čitanju"

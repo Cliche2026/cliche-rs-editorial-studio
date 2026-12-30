@@ -123,12 +123,27 @@ STALE_MINUTES = 20
 
 def recover_stale() -> int:
     """A processing left 'u_obradi' (server restart, crash after the call): marked failed with its estimate as cost,
-    never put back to wait (it may well have been paid) and never tried again by itself (reviewer 2026-12-29)."""
-    return db.exec("""update photo_edits set state = 'neuspelo', cost_eur = coalesce(cost_eur, est_eur), done_at = now(),
-                      updated_at = now(), qc = coalesce(qc, '{}'::jsonb) || jsonb_build_object('why', jsonb_build_array(
-                        'obrada je prekinuta (restart servera ili greška posle poziva); da li je plaćena nije poznato, '
-                        || 'računa se po proceni i ne ponavlja se automatski'))
-                      where state = 'u_obradi' and updated_at < now() - make_interval(mins => %s)""", [STALE_MINUTES]) or 0
+    booked in the monthly budget at the estimate, never put back to wait (it may well have been paid) and never tried
+    again by itself (reviewer 2026-12-29)."""
+    rows = db.all("""with s as (select id, cost_eur as old_cost from photo_edits
+                               where state = 'u_obradi' and updated_at < now() - make_interval(mins => %s) for update)
+                     update photo_edits p set state = 'neuspelo', cost_eur = coalesce(p.cost_eur, p.est_eur), done_at = now(),
+                     updated_at = now(), qc = coalesce(p.qc, '{}'::jsonb) || jsonb_build_object('why', jsonb_build_array(
+                       'obrada je prekinuta (restart servera ili greška posle poziva); da li je plaćena nije poznato, '
+                       || 'računa se po proceni i ne ponavlja se automatski'))
+                     from s where p.id = s.id
+                     returning p.id, p.model, p.quality, p.size, p.est_eur, s.old_cost""", [STALE_MINUTES])
+    for r in rows:
+        if r["old_cost"] is not None:   # its cost was already booked right after the call
+            continue
+        try:
+            budget.record_cost(run_id=None, agent_key="designer", provider="openai", model=f"{r['model']}:{r['quality']}",
+                               kind="image", units={"images": 1, "size": r["size"], "edit": True,
+                                                      "billed_unknown": True, "recovered": str(r["id"])},
+                               est=r["est_eur"], cost=r["est_eur"], is_test=False)
+        except Exception:  # noqa: BLE001
+            pass
+    return len(rows)
 
 
 def waiting(article_id: str, product: str = "", target: str | None = None) -> list[dict]:

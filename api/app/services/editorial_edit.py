@@ -112,7 +112,7 @@ def build(p: cover_art.Part, size: tuple[int, int], seed: int) -> tuple[Image.Im
     neutral tone the model paints over. Returns (input RGB, product alpha at frame size, top-left of the product)."""
     W, H = size
     rnd = random.Random(seed)
-    cut = p.cut
+    cut = clean_edge(p.cut, p.plain)
     target_h = H * rnd.uniform(0.56, 0.68)
     s = min(target_h / cut.height, W * 0.42 / cut.width)
     s = min(s, 1.0 / max(p.scale0, 1e-6))          # never enlarged past the original's own pixels
@@ -140,6 +140,33 @@ def _core(alpha: Image.Image) -> Image.Image:
     return core
 
 
+EDGE_PX = 8          # how far in from the cut's outline the old backdrop's colour is looked for
+BACKDROP_DIST = 34   # colour distance to the old backdrop under which an edge pixel is backdrop, not product
+
+
+def clean_edge(cut: Image.Image, plain: tuple | None) -> Image.Image:
+    """Reviewer 2026-12-29: the cut reaches a few pixels into the old (white) backdrop, so a strip of it went along under
+    the product. Pixels near the outline that have the backdrop's colour are taken out of the cut; the product's inside
+    is never touched (a really white product keeps everything deeper than EDGE_PX)."""
+    if not plain:
+        return cut
+    rgb, a = cut.convert("RGB"), cut.getchannel("A")
+    solid = a.point(lambda v: 255 if v > 127 else 0)
+    inner = solid.filter(ImageFilter.MinFilter(2 * EDGE_PX + 1))
+    edge = ImageChops.subtract(solid, inner)
+    bg = Image.new("RGB", rgb.size, tuple(plain))
+    d = ImageChops.difference(rgb, bg)
+    r, g, b = d.split()
+    dist = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    near_bg = dist.point(lambda v: 255 if v < BACKDROP_DIST else 0)
+    drop = ImageChops.multiply(edge, near_bg)
+    if not drop.getbbox():
+        return cut
+    out = cut.copy()
+    out.putalpha(ImageChops.subtract(a, drop))
+    return out
+
+
 def mask_png(alpha: Image.Image) -> bytes:
     """OpenAI mask: transparent where the model may paint, opaque over the product's solid inside (_core)."""
     m = Image.new("RGBA", alpha.size, (0, 0, 0, 0))
@@ -165,27 +192,54 @@ def _pieces(alpha: Image.Image) -> int:
     return sum(1 for c in comps if c[1] >= big * cover_art.PART_MIN_SHARE)
 
 
-def _whitish(px: tuple) -> bool:
-    return min(px) > 222 and max(px) - min(px) < 26
+def _white_mask(im: Image.Image) -> Image.Image:
+    """255 where a pixel is near-white (bright and colourless), 0 elsewhere."""
+    r, g, b = im.convert("RGB").split()
+    mn = ImageChops.darker(ImageChops.darker(r, g), b)
+    mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    bright = mn.point(lambda v: 255 if v > 222 else 0)
+    grey = ImageChops.subtract(mx, mn).point(lambda v: 255 if v < 26 else 0)
+    return ImageChops.multiply(bright, grey)
+
+
+def _share(white: Image.Image, region: Image.Image) -> float | None:
+    if not region.getbbox():
+        return None
+    st = ImageStat.Stat(region)
+    n = st.sum[0] / 255
+    if n < 1:
+        return None
+    return ImageStat.Stat(ImageChops.multiply(white, region)).sum[0] / 255 / n
 
 
 def white_rim(final: Image.Image, alpha: Image.Image) -> float:
-    """Share of near-white pixels in a thin ring around the product, above what the scene itself has (a white rim of
-    the old backdrop, a strip under the product). 0 = none."""
-    small = 512 / max(final.size)
-    f = final.resize((max(1, round(final.width * small)), max(1, round(final.height * small))))
-    hard = alpha.point(lambda v: 255 if v > 127 else 0).resize(f.size)
-    near = hard.filter(ImageFilter.MaxFilter(7))
-    far = hard.filter(ImageFilter.MaxFilter(21))
-    ring = ImageChops.subtract(near, hard)
-    fp, rp, farp = list(f.getdata()), list(ring.getdata()), list(far.getdata())
-    ring_px = [fp[i] for i, v in enumerate(rp) if v > 127]
-    rest = [fp[i] for i, v in enumerate(farp) if v < 128]
-    if not ring_px or not rest:
+    """Share of near-white pixels in a band along the product's outline (inside it and just outside), at full size,
+    above what the scene right around the product and the product itself have: a white rim or a strip of the old
+    backdrop. A white surface the model painted (a marble plinth) is white around the product too, so it is not a rim.
+    0 = none."""
+    white = _white_mask(final)
+    solid = alpha.point(lambda v: 255 if v > 127 else 0)
+    outer = solid.filter(ImageFilter.MaxFilter(9))
+    inner = solid.filter(ImageFilter.MinFilter(7))
+    deep = solid.filter(ImageFilter.MinFilter(25))
+    band = ImageChops.subtract(outer, inner)
+    near = ImageChops.subtract(solid.filter(ImageFilter.MaxFilter(61)), solid.filter(ImageFilter.MaxFilter(21)))
+    rb, nb, pb = _share(white, band), _share(white, near), _share(white, deep)
+    if rb is None:
         return 0.0
-    r = sum(map(_whitish, ring_px)) / len(ring_px)
-    bg = sum(map(_whitish, rest)) / len(rest)
-    return round(max(0.0, r - 2 * bg), 3)
+    base = max(1.5 * (nb or 0.0), pb if pb is not None else 0.0)
+    # a strip: rows at the bottom of the outline white over most of the product's width while the surface right under
+    # the product is not white
+    box = solid.getbbox()
+    strip = 0.0
+    if box and (pb or 0.0) < 0.5:
+        x0, y0, x1, y1 = box
+        below = white.crop((x0, min(final.height - 1, y1 + 12), x1, min(final.height, y1 + 40)))
+        if not below.getbbox() or ImageStat.Stat(below).mean[0] / 255 < 0.3:
+            for y in range(max(y0, y1 - 8), min(final.height, y1 + 4)):
+                strip = max(strip, ImageStat.Stat(white.crop((x0, y, x1, y + 1))).mean[0] / 255)
+            strip = strip if strip > 0.6 else 0.0
+    return round(max(0.0, rb - base, strip), 3)
 
 
 def second_copy(final: Image.Image, base: Image.Image, alpha: Image.Image) -> bool:
@@ -205,7 +259,7 @@ def second_copy(final: Image.Image, base: Image.Image, alpha: Image.Image) -> bo
         if pw < 6 or ph < 6 or pw >= f.width or ph >= f.height:
             continue
         t = prod.resize((pw, ph), Image.LANCZOS).filter(ImageFilter.GaussianBlur(0.8))
-        tm = m.resize((pw, ph)).point(lambda v: 255 if v > 127 else 0)
+        tm = m.resize((pw, ph)).point(lambda v: 255 if v > 127 else 0).filter(ImageFilter.MinFilter(3))   # no backdrop
         st = ImageStat.Stat(t, mask=tm)
         if not tm.getbbox() or st.stddev[0] < 12:
             continue   # a flat product can't be told from a flat surface
@@ -215,8 +269,9 @@ def second_copy(final: Image.Image, base: Image.Image, alpha: Image.Image) -> bo
                 iy = max(0.0, min(y + ph, oy1) - max(y, oy0))
                 if ix * iy > 0.25 * pw * ph:
                     continue
-                mad = ImageStat.Stat(ImageChops.difference(f.crop((x, y, x + pw, y + ph)), t), mask=tm).mean[0]
-                if mad < min(12.0, 0.45 * st.stddev[0]):
+                crop = f.crop((x, y, x + pw, y + ph))
+                mad = ImageStat.Stat(ImageChops.difference(crop, t), mask=tm).mean[0]
+                if mad < min(12.0, max(7.0, 0.5 * st.stddev[0])) and 0.6 * st.stddev[0] < ImageStat.Stat(crop, mask=tm).stddev[0] < 1.6 * st.stddev[0]:
                     return True
     return False
 
@@ -286,7 +341,7 @@ def execute(data: bytes, label: str, pl: dict, editor) -> dict:
     if p.cut is None:
         return {"ok": False, "spent": False, "why": f"proizvod se ne može pouzdano zaštititi maskom ({p.cut_refused})"}
     base, alpha, at = build(p, size, pl["seed"])
-    pieces = _pieces(p.cut.getchannel("A"))   # the pieces of the product in the original photo
+    pieces = _pieces(clean_edge(p.cut, p.plain).getchannel("A"))   # the pieces of the product in the original photo
     out = editor(_png(base), mask_png(alpha), pl["prompt"], pl["size"])
     if out is None:
         return {"ok": False, "spent": False, "why": "OpenAI nije vratio obrađenu fotografiju"}
