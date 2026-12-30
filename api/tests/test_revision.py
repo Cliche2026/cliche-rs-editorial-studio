@@ -392,3 +392,166 @@ def test_permanent_rules_reach_the_agents_through_the_release():
     assert "revision_review" in q and "sitne stilske napomene" in q.lower() and "changed_parts" in z
     last = dict(AGENT_UPGRADES)
     assert "Revizija popravlja postojeći horoskop" in last["horoscope"] and "kompletna revizija" in last["content_writer"]
+
+
+def test_inline_dispatch_is_targeted_visible_and_not_repeated(api, monkeypatch):
+    aid, unrelated = _package(), _package()
+    v, photos, posts = _version(aid), _photos(aid), _posts(aid)
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    assert api.post(f"/api/articles/{unrelated}/revision", json={"scope": "social"}).status_code == 200
+    assert any(str(q["id"]) == str(aid) and q["agent_key"] == "designer"
+               for q in api.get("/api/activity").json()["queue"])
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [str(aid)]
+    assert _state(aid) == "awaiting_approval" and _meta(aid)["revision"]["status"] == "done"
+    assert _state(unrelated) == "social_prep"
+    assert _version(aid)["id"] == v["id"] and _photos(aid) == photos and _posts(aid) == posts
+    assert not any(str(q["id"]) == str(aid) for q in api.get("/api/activity").json()["queue"])
+    pipeline.advance_articles(limit=50)  # finish the unrelated test request normally
+
+
+def test_inline_dispatch_error_does_not_repeat(api, monkeypatch):
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [str(aid)]
+    assert _state(aid) == "awaiting_approval"
+    assert _meta(aid)["revision"]["status"] == "failed"
+    assert "simulated failure" in _meta(aid)["stuck_reason"]
+
+
+
+def test_inline_dispatch_respects_production_lock(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def busy():
+        yield False
+
+    def must_not_query(*args, **kwargs):
+        pytest.fail("Busy production lock must prevent dispatch")
+
+    monkeypatch.setattr(pipeline, "production_lock", busy)
+    monkeypatch.setattr(db, "all", must_not_query)
+    assert pipeline.advance_inline_revisions() == []
+
+
+def test_inline_dispatch_interrupted_run_is_reported_not_repeated(api, monkeypatch):
+    """A run that died half-way (server restart) may already have been paid: it is reported, never started again."""
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    db.exec("update articles set meta = jsonb_set(meta, '{revision,design_started_at}', to_jsonb(now()::text)) where id = %s", [aid])
+    monkeypatch.setattr(h, "design", lambda *a, **k: pytest.fail("prekinut rad se ne ponavlja sam"))
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_articles(limit=50)
+    assert _state(aid) == "awaiting_approval" and _meta(aid)["revision"]["status"] == "failed"
+    assert "prekinut" in _meta(aid)["stuck_reason"]
+
+
+def test_inline_dispatch_waits_on_a_budget_limit_without_counting_it(api, monkeypatch):
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    calls = []
+
+    def limited(article_id, **kw):
+        calls.append(1)
+        raise runtime.AgentUnavailable("dnevni limit")
+    monkeypatch.setattr(h, "design", limited)
+    pipeline.advance_inline_revisions(limit=50)
+    assert _state(aid) == "visuals" and "design_started_at" not in _meta(aid)["revision"], "limit nije pokušaj"
+    assert _meta(aid)["revision"]["waiting"] == "dnevni limit"
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [1], "ne pita ponovo svakog minuta"
+    db.exec("""update articles set meta = jsonb_set(meta, '{revision,retry_after}', to_jsonb((now() - interval '1 minute')::text))
+               where id = %s""", [aid])   # 30 minutes later
+
+    def design(article_id, **kw):
+        calls.append(2)
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [1, 2] and _state(aid) == "awaiting_approval" and _meta(aid)["revision"]["status"] == "done"
+
+
+def test_all_photos_dispatch_runs_only_nina_and_keeps_the_posts(api, monkeypatch):
+    aid = _package()
+    posts = _posts(aid)
+    assert posts
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "photos"}).status_code == 200
+    assert any(str(q["id"]) == str(aid) for q in api.get("/api/activity").json()["queue"])
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    monkeypatch.setattr(h, "prepare_social", lambda *a, **k: pytest.fail("Teodora se ne pokreće"))
+    monkeypatch.setattr(h, "write_article", lambda *a, **k: pytest.fail("Milica/Dušan se ne pokreću"))
+    pipeline.advance_inline_revisions(limit=50)
+    pipeline.advance_inline_revisions(limit=50)
+    assert calls == [str(aid)] and _state(aid) == "awaiting_approval" and _posts(aid) == posts
+
+
+def test_a_request_left_waiting_before_the_fix_is_picked_up(api, monkeypatch):
+    """Requests already waiting in production (state 'visuals', revision running) are taken over automatically."""
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    db.exec("update articles set updated_at = now() - interval '3 days' where id = %s", [aid])
+    calls = []
+
+    def design(article_id, **kw):
+        calls.append(str(article_id))
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    pipeline.advance_inline_revisions()
+    assert calls == [str(aid)] and _state(aid) == "awaiting_approval"
+
+
+def test_all_photos_without_posts_comes_back_to_her_without_teodora(api, monkeypatch):
+    """Review PR 66/67: with no posts the revision used to hang in social_prep and the regular cycle called Teodora."""
+    aid = _package()
+    db.exec("update social_posts set state = 'rejected' where article_id = %s", [aid])
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "photos"}).status_code == 200
+
+    def design(article_id, **kw):
+        db.exec("update articles set state = 'social_prep' where id = %s", [article_id])
+        return {}
+    monkeypatch.setattr(h, "design", design)
+    monkeypatch.setattr(h, "prepare_social", lambda *a, **k: pytest.fail("Teodora se ne pokreće"))
+    pipeline.advance_inline_revisions(limit=50)
+    m = _meta(aid)
+    assert _state(aid) == "awaiting_approval" and m["revision"]["status"] == "done"
+    assert "još ne postoje" in m["social_note"]
+    pipeline.advance_articles(limit=50)
+    assert _state(aid) == "awaiting_approval"
+
+
+def test_activity_shows_nina_at_work_and_why_a_request_waits(api, monkeypatch):
+    aid = _package()
+    assert api.post(f"/api/articles/{aid}/revision", json={"scope": "inline"}).status_code == 200
+    q = [x for x in api.get("/api/activity").json()["queue"] if str(x["id"]) == str(aid)]
+    assert q and q[0]["status"] == "pending"
+    db.exec("""update articles set meta = jsonb_set(meta, '{revision,design_started_at}', to_jsonb(now()::text))
+               where id = %s""", [aid])
+    q = [x for x in api.get("/api/activity").json()["queue"] if str(x["id"]) == str(aid)]
+    assert q[0]["status"] == "in_progress"

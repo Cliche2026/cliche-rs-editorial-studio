@@ -41,6 +41,9 @@ jobs:
       - name: Test Canva masters and targeted visual refresh
         working-directory: api
         run: python -m pytest -q tests/test_canva_masters.py tests/test_story_handoff.py tests/test_social_refresh.py tests/test_tiktok.py tests/test_brand_texts.py tests/test_nina_editorial_selection.py tests/test_pr33_photos.py tests/test_product_sources.py tests/test_photo_review.py tests/test_cover_composition.py
+      - name: Test targeted Nina dispatch
+        working-directory: api
+        run: python -m pytest -q tests/test_revision.py tests/test_pr66_dispatch.py -k "dispatch or picked_up or paused or budget_limit or without_posts or activity_shows or other_callers or nina_off"
       - name: Test and build Studio frontend
         working-directory: web
         run: |

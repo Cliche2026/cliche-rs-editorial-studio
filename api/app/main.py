@@ -129,6 +129,16 @@ def _internal_scheduler() -> None:
             log.exception("internal scheduler")
 
 
+def _inline_revision_scheduler() -> None:
+    from .services import pipeline
+    while True:
+        time.sleep(60)
+        try:
+            pipeline.advance_inline_revisions()
+        except Exception:
+            log.exception("inline photo revision scheduler")
+
+
 @app.on_event("startup")
 def startup() -> None:
     import os
@@ -138,5 +148,7 @@ def startup() -> None:
                 if len(v) < 32 or v.startswith("dev")]
         if weak:
             raise RuntimeError("refusing to start in production with weak/default secrets: " + ", ".join(weak))
+        # Explicit photo requests must not depend on n8n or on running the whole package.
+        threading.Thread(target=_inline_revision_scheduler, daemon=True).start()
     if os.environ.get("STUDIO_INTERNAL_SCHEDULER", "false").lower() == "true":
         threading.Thread(target=_internal_scheduler, daemon=True).start()
