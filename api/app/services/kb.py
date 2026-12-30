@@ -64,6 +64,6 @@ def retrieve(agent_key: str, query: str, category_id: str | None = None, limit: 
           from kb_chunks c join kb_documents d on d.id = c.doc_id and d.current_version_id = c.version_id
          where d.active
            and (cardinality(d.agent_keys) = 0 or %(agent)s = any(d.agent_keys))
-           and (d.category_id is null or d.category_id = %(cat)s)
+           and (d.category_id is null or d.category_id = %(cat)s or d.category_id = (select parent_id from categories where id = %(cat)s))
          order by score desc, c.ord
          limit %(lim)s""", {"q": q, "cat": category_id, "agent": agent_key, "lim": limit})
