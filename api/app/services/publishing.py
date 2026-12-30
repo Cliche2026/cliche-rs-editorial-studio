@@ -246,7 +246,7 @@ def request_revision(article_id: str, user: dict, comment: str = "", scope: str 
     return revision.request(article_id, user, comment, scope)
 
 
-EDITABLE = ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug")
+EDITABLE = ("headline", "subtitle", "intro", "body_md", "tags", "seo_title", "meta_description", "slug", "category_id")
 
 
 def edit_article(article_id: str, user: dict, changes: dict, note: str = "", base_version_id: str | None = None) -> dict:
@@ -265,12 +265,29 @@ def edit_article(article_id: str, user: dict, changes: dict, note: str = "", bas
         if not v:
             raise NotFound("Verzija ne postoji.")
         new = {k: changes.get(k, v[k]) for k in EDITABLE}
+        if "category_id" in changes:
+            if a["state"] not in ("awaiting_approval", "needs_human_decision", "approved", "scheduled"):
+                raise ApprovalError("Kategorija se menja na tekstu spremnom za pregled, ne tokom izrade.")
+            # Published taxonomy is selected from real active WordPress categories, never a rubric.
+            cat = c.execute("""select id from categories where id::text = %s and kind = 'category'
+                              and active and wp_category_id is not null""", [str(new["category_id"])]).fetchone()
+            if not cat or a["kind"] != "article":
+                raise ApprovalError("Izaberi postojeću kategoriju ili podkategoriju portala.")
+            new["category_id"] = cat["id"]
+        category_changed = ("category_id" in changes or base_version_id is not None) and str(new["category_id"]) != str(a["category_id"])
+        if category_changed and c.execute("""select 1 from social_posts where article_id = %s
+                                             and state in ('approved', 'scheduled', 'publishing') limit 1""", [article_id]).fetchone():
+            raise ApprovalError("Prvo zaustavi odobrene ili zakazane objave za mreže; promena kategorije traži njihov novi pregled.")
         c.execute("""insert into article_versions(article_id, version_no, author_kind, author_user_id, headline, subtitle, intro, body_md,
                      category_id, tags, seo_title, meta_description, slug, sources, internal_links, visual_brief, social_angle, extra, change_note)
                      values (%s,0,'human',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                  [article_id, user["id"], new["headline"], new["subtitle"], new["intro"], new["body_md"], v["category_id"],
+                  [article_id, user["id"], new["headline"], new["subtitle"], new["intro"], new["body_md"], new["category_id"],
                    list(new["tags"]), new["seo_title"], new["meta_description"], new["slug"], Jsonb(v["sources"]),
                    Jsonb(v["internal_links"]), v["visual_brief"], v["social_angle"], Jsonb(v["extra"]), note or "Izmena vlasnika"])
+        if category_changed:
+            c.execute("""update articles set category_id = %s,
+                          meta = coalesce(meta, '{}'::jsonb) || %s where id = %s""",
+                      [new["category_id"], Jsonb({"social_note": "Kategorija je promenjena. Osveži slike objava po Cliché šablonu pre odobravanja mreža (bez AI poziva)."}), article_id])
         state = c.execute("select state::text from articles where id = %s", [article_id]).fetchone()["state"]
         if state == "awaiting_approval":
             c.execute("update articles set state = 'qc_review' where id = %s", [article_id])
