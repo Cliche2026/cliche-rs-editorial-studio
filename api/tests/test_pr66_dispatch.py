@@ -104,3 +104,47 @@ def test_a_budget_limit_in_the_photo_choice_waits_and_is_not_asked_every_minute(
     assert len(calls) == n, "ne pokušava svakog minuta"
     assert db.val("select count(*) from notifications where title = 'Agent zaustavljen budžetom'"
                   " and created_at > now() - interval '1 minute'") <= n
+
+
+def test_other_callers_of_the_photo_choice_go_on_as_before(monkeypatch):
+    """Review PR 66/67 round 2: only her photo revision waits on a limit in the choice. Regular production pays for
+    one plan and goes on, it never repeats the plan every round."""
+    aid = _mascara_text(monkeypatch, data=_uniq(43))
+    db.exec("update articles set state = 'visuals' where id = %s", [aid])
+    real, calls = h.run_agent, []
+
+    def run(key, **k):
+        if (k.get("mock_context") or {}).get("pick"):
+            calls.append("pick")
+            raise budget.BudgetBlocked("nema")
+        calls.append(key)
+        return real(key, **k)
+    monkeypatch.setattr(h, "run_agent", run)
+    monkeypatch.setattr(h, "prepare_social", lambda *a, **k: {})
+    for _ in range(4):
+        pipeline.advance_articles(limit=50)
+    assert calls.count("pick") == 1, calls
+    assert db.val("select state::text from articles where id = %s", [aid]) != "visuals"
+
+
+def test_social_only_with_nina_off_still_finishes_the_package(monkeypatch):
+    from tests.test_revision import _package
+    aid = _package()
+    db.exec("update articles set state = 'awaiting_approval' where id = %s", [aid])
+    revision.request(aid, _owner(), "", "social")
+    monkeypatch.setattr(h, "_networks_without_photo", lambda l: ["instagram"])
+    monkeypatch.setattr(h, "_research_enabled", lambda: True)
+    monkeypatch.setattr(h, "_stocks", lambda: [("pixabay", "k")])
+    monkeypatch.setattr(h.images, "stock_search", lambda n, q, k: [
+        {"image_url": "https://x/%d.jpg" % i, "preview_url": "https://x/p", "kind": "image", "alt": "a",
+         "publisher": "Pixabay", "page_url": "https://x", "stock": True} for i in range(4)])
+    monkeypatch.setattr(h.images, "fetch_preview", lambda u: b"x")
+    monkeypatch.setattr(h, "_is_product_text", lambda v: False)
+    db.exec("update agents set status = 'disabled' where key = 'designer'")
+    try:
+        for _ in range(3):
+            pipeline.advance_articles(limit=50)
+    finally:
+        db.exec("update agents set status = 'enabled' where key = 'designer'")
+    a = db.one("select state::text state, meta from articles where id = %s", [aid])
+    assert a["state"] == "awaiting_approval" and a["meta"]["revision"]["status"] == "done"

@@ -57,6 +57,14 @@ def _quota_recovered(lease: str | None) -> None:
 
 
 
+def _notify_budget(agent: dict, e: Exception) -> None:
+    """Once a day per agent and reason: a waiting job looked at again later does not repeat the same notice."""
+    body = f"{agent['name_sr']}: {e}"
+    if not db.val("""select exists(select 1 from notifications where title = 'Agent zaustavljen budžetom' and body = %s
+                     and created_at > date_trunc('day', now()))""", [body]):
+        db.notify("Agent zaustavljen budžetom", body, "warning", "/budget")
+
+
 def _notify_no_credits(e: Exception) -> None:
     if not db.val("select exists(select 1 from notifications where title = %s and created_at > now() - interval '6 hours')",
                   [NO_CREDITS_TITLE]):
@@ -193,7 +201,7 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
         reservations = [budget.reserve(agent, est, task_kind, priority, run_id)]
     except budget.BudgetBlocked as e:
         _finish(run_id, "blocked", error=str(e))
-        db.notify("Agent zaustavljen budžetom", f"{agent['name_sr']}: {e}", "warning", "/budget")
+        _notify_budget(agent, e)
         raise
 
     t0 = time.time()
@@ -260,7 +268,7 @@ def run_agent(agent_key: str, *, task: dict, external: Any = None, trigger: str 
             _notify_no_credits(e)
             raise NoCredits(f"{NO_CREDITS_TITLE} — posao čeka dopunu") from e
         if status == "blocked":
-            db.notify("Agent zaustavljen budžetom", f"{agent['name_sr']}: {e}", "warning", "/budget")
+            _notify_budget(agent, e)
         else:
             db.notify("Greška agenta", f"{agent['name_sr']}: {str(e)[:300]}", "error", f"/agents/{agent_key}")
         raise

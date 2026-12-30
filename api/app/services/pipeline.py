@@ -231,7 +231,11 @@ def _advance_inline(a: dict, execution_id: str | None = None) -> dict:
                           where id = %s and state = 'visuals' and meta->'revision'->>'status' = 'running'
                             and not (meta->'revision' ? 'design_started_at')""", [aid]):
             return {"step": f"design:{aid}", "ok": True, "result": "već preuzeto"}
-        result = _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)
+        token = h.LIMIT_WAITS.set(True)
+        try:
+            result = _safe(f"design:{aid}", h.design, aid, execution_id=execution_id)
+        finally:
+            h.LIMIT_WAITS.reset(token)
         if result.get("skipped"):   # a budget/agent limit hit during the run is not an attempt: no photo was placed, it waits
             return _wait(aid, f"design:{aid}", result["skipped"])
         state = db.val("select state::text from articles where id = %s", [aid])
