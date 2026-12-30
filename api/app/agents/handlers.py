@@ -30,10 +30,35 @@ def today_local() -> date:
 
 def _cat_map() -> dict:
     m = {}
-    for c in db.all("select id, slug, name_sr, name_en, kind from categories where active"):
-        for k in (c["slug"], c["name_sr"].lower(), c["name_en"].lower()):
+    rows = db.all("""select c.id, c.slug, c.name_sr, c.name_en, c.kind, p.name_sr parent_name, p.slug parent_slug
+                     from categories c left join categories p on p.id = c.parent_id where c.active""")
+    # A name supplied by the agent wins over a slug (Poznati and Stil poznatih have different WP IDs).
+    for c in rows:
+        m[c["slug"]] = c
+    for c in rows:
+        for k in (c["name_sr"].lower(), c["name_en"].lower()):
             m[k] = c
+        if c["parent_name"]:
+            m[f"{c['parent_name']} > {c['name_sr']}".lower()] = c
     return m
+
+
+def _refine_topic_category(cat, sec, headline: str, cm: dict):
+    """Choose the narrower real WP category for a local guide even when an older nomination says Lifestyle."""
+    if cat and cat["kind"] == "category" and cat["slug"] != "lifestyle":
+        return cat
+    local_guide = bool(sec and sec["slug"] == "the-belgrade-edit") or bool(
+        re.search(r"beograd", headline or "", re.I) and
+        re.search(r"obilaz|šetnj|setnj|restoran|kafe|kafić|gde|izlazak|mesta|vikend", headline or "", re.I))
+    return (cm.get("beograd") or cat) if local_guide else cat
+
+
+def topic_category_id(topic: dict):
+    cm = _cat_map()
+    rows = {str(c["id"]): c for c in cm.values()}
+    cat, sec = rows.get(str(topic.get("category_id"))), rows.get(str(topic.get("section_id")))
+    picked = _refine_topic_category(cat, sec, topic.get("headline") or "", cm)
+    return picked["id"] if picked and picked["kind"] == "category" else topic.get("category_id")
 
 
 def _set_state(article_id: str, state: str, conn=None) -> None:
@@ -55,11 +80,14 @@ def trend_scan(*, trigger: str = "workflow", user_id: str | None = None, quick: 
                            where i.used_in_topic is null and i.fetched_at > now() - interval '36 hours' limit 120""")
     prod = db.setting("production", {})
     count = 6 if quick else int(prod.get("topics_per_scan", 18))
-    cats = db.all("select name_sr, kind, description from categories where active order by sort")
+    cats = db.all("""select c.name_sr, c.slug, c.kind, c.description, p.name_sr parent_name
+                     from categories c left join categories p on p.id = c.parent_id where c.active order by c.sort""")
     recent = [r["headline"] for r in db.all("select headline from topics where created_at > now() - interval '30 days' order by created_at desc limit 80")]
     archive = [r["title"] for r in db.all("select title from wp_archive order by published_at desc nulls last limit 150")]
     task = {"date": today_local().isoformat(), "count": count, "mode": "quick" if quick else "full",
             "categories": [c["name_sr"] for c in cats if c["kind"] == "category"],
+            "category_hierarchy": [{"name": c["name_sr"], "parent": c["parent_name"]} for c in cats if c["kind"] == "category"],
+            "category_rule": "Izaberi najprecizniju postojeću kategoriju iz liste, odnosno podkategoriju kada odgovara temi. Lokalni vodiči kroz Beograd idu pod Beograd, ne Lifestyle. Rubrika je odvojena od kategorije.",
             "sections": [{"name": c["name_sr"], "description": c["description"]} for c in cats if c["kind"] == "section"],
             "recent_topics": recent, "archive_titles": archive}
     res = run_agent("trend_intelligence", task=task, external=items, trigger=trigger, user_id=user_id, is_test=is_test,
@@ -72,8 +100,9 @@ def trend_scan(*, trigger: str = "workflow", user_id: str | None = None, quick: 
     created = []
     urls = {i["url"]: i["id"] for i in items}
     for t in res.output.get("topics", []):
-        cat = cm.get((t.get("category") or "").lower())
-        sec = cm.get((t.get("section") or "").lower())
+        cat = cm.get((t.get("category") or "").strip().lower())
+        sec = cm.get((t.get("section") or "").strip().lower())
+        cat = _refine_topic_category(cat, sec, t["headline"], cm)
         # only keep source URLs that actually came from the fetched data (no invented sources)
         srcs = [s for s in t.get("sources", []) if s.get("url") in urls]
         dup = dedupe.check(t["headline"])
@@ -122,8 +151,10 @@ def daily_plan(*, plan_date: date | None = None, trigger: str = "workflow", user
                         where t.status = 'nominated' and t.created_at > now() - interval '4 days'
                         order by t.created_at desc limit 60""")
     mix = db.all("""select c.name_sr category, c.target_share, count(a.id) last_7_days from categories c
-                    left join articles a on a.category_id = c.id and a.created_at > now() - interval '7 days' and a.kind = 'article'
-                    where c.kind = 'category' group by c.name_sr, c.target_share, c.sort order by c.sort""")
+                    left join categories leaf on leaf.id = c.id or (leaf.parent_id = c.id and leaf.target_share = 0)
+                    left join articles a on a.category_id = leaf.id and a.created_at > now() - interval '7 days' and a.kind = 'article'
+                    where c.kind = 'category' and (c.parent_id is null or c.target_share > 0)
+                    group by c.name_sr, c.target_share, c.sort order by c.sort""")
     prod = db.setting("production", {})
     level = budget.status()["level"]
     per_day = int(prod.get("articles_per_day", 4))
@@ -279,7 +310,17 @@ def with_source_excerpts(sources: list) -> list:
 def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:
     t = db.one("select * from tasks where id = %s", [task_id])
     topic = db.one("select * from topics where id = %s", [t["topic_id"]]) if t["topic_id"] else None
-    cat = db.one("select * from categories where id = %s", [t["category_id"]]) if t["category_id"] else None
+    if t["kind"] == "article" and not t["article_id"]:
+        # Old selected topics/tasks and direct assignments also receive the narrower known local category.
+        cid = topic_category_id({**(topic or {}), "category_id": t["category_id"],
+                                 "headline": (topic or {}).get("headline") or (t["brief"] or {}).get("brief", "")})
+        if cid != t["category_id"]:
+            db.exec("update tasks set category_id = %s where id = %s", [cid, task_id])
+            if topic:
+                db.exec("update topics set category_id = %s where id = %s", [cid, topic["id"]])
+            t["category_id"] = cid
+    cat = db.one("""select c.*, p.slug parent_slug, p.name_sr parent_name from categories c
+                     left join categories p on p.id = c.parent_id where c.id = %s""", [t["category_id"]]) if t["category_id"] else None
     article = db.one("select * from articles where id = %s", [t["article_id"]]) if t["article_id"] else None
     # Owner rules (2026-12-12, 2026-12-14), checked again right where writing starts, whatever started this call: a NEW
     # text is written only for a task the owner gave or a topic the owner picked. Revisions of existing texts go on.
@@ -306,6 +347,7 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
     web = ({"max_calls": int(prod.get("writer_max_searches", 8)), "country": "RS", "context": "low"}
            if prod.get("writer_web_search", True) else None)
     task = {"date": today_local().isoformat(), "brief": t["brief"], "category": cat["name_sr"] if cat else None,
+            "parent_category": cat.get("parent_name") if cat else None,
             "topic": {k: topic[k] for k in ("headline", "angle", "description")} if topic else None,
             "web_search": bool(web), "internal_link_candidates": links, "revision_feedback": feedback,
             "previous_version": previous}
@@ -332,7 +374,7 @@ def write_article(task_id: str, *, trigger: str = "workflow", user_id: str | Non
         earlier = earlier_sources | set(prev_extra.get("verified_links") or []) | {
             p[k] for p in prev_extra.get("products") or [] if isinstance(p, dict) for k in ("url", "shop_url") if p.get(k)}
     from ..services import shops   # owner 2026-12-25 (imported here: keeps the import block as it was)
-    if shops.is_beauty(cat["slug"] if cat else None, (topic or {}).get("headline", ""), t["brief"].get("brief", "")):
+    if shops.is_beauty((cat.get("parent_slug") or cat["slug"]) if cat else None, (topic or {}).get("headline", ""), t["brief"].get("brief", "")):
         # owner 2026-12-22/25: for beauty products, checked shops in Serbia before regional or global pages
         task["domestic_shops"] = shops.domestic_shops()
     external = with_source_excerpts(topic["sources"] if topic else [])
@@ -3157,8 +3199,9 @@ def _design(article_id: str, *, trigger: str = "workflow", user_id: str | None =
     a = db.one("select * from articles where id = %s", [article_id])
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["section_id"] or a["category_id"]]) if (a["section_id"] or a["category_id"]) else None
-    main_cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
-    cat_names = " ".join(x["name_sr"] for x in (cat, main_cat) if x).lower()
+    main_cat = db.one("""select c.name_sr, p.name_sr parent_name from categories c left join categories p on p.id = c.parent_id
+                          where c.id = %s""", [a["category_id"]]) if a["category_id"] else None
+    cat_names = " ".join([x["name_sr"] for x in (cat, main_cat) if x] + ([main_cat["parent_name"]] if main_cat and main_cat["parent_name"] else [])).lower()
     fashion = any(w in cat_names for w in ("moda", "lepota", "stil"))
     art = {"headline": v["headline"], "subtitle": v["subtitle"], "category": main_cat["name_sr"] if main_cat else "Cliché",
            "visual_brief": v["visual_brief"], "body_md": v["body_md"][:6000], "kind": a["kind"],
