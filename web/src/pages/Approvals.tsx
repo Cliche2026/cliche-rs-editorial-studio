@@ -397,6 +397,15 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
   const noPhoto = assets.some((x: any) => x.render_report?.photo_missing); const photoNote = assets.find((x: any) => x.render_report?.photo_note)?.render_report?.photo_note;
   const key = assets.map((x: any) => x.id).join(","); const [okFor, setOkFor] = useState("");
   const story = s.channel === "instagram_story" || s.channel === "tiktok";
+  const [selectedPhoto, setSelectedPhoto] = useState("");
+  const pending = ["draft", "awaiting_approval"].includes(s.state);
+  const singlePhoto = ["instagram_feed", "instagram_story", "facebook"].includes(s.channel);
+  const network = s.channel?.startsWith("instagram") ? "instagram" : s.channel;
+  const { data: availablePhotos } = useQuery({ queryKey: ["social-photos", `article_id=${s.article_id}`],
+    queryFn: () => api(`/api/social-photos?article_id=${s.article_id}`),
+    enabled: !!s.article_id && pending && singlePhoto && can(u, "edit_content") });
+  const choices = (availablePhotos || []).filter((x: any) => x.kind === "own" || x.kind === "stock" || x.networks?.[network]?.allowed);
+  const refreshVisual = (body: any = {}) => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, body); setI(0); onChange(); });
   const act = (p: string, b: any = {}) => a.run(async () => { await post(p, b); onChange(); });
   return (
     <div className="card overflow-hidden">
@@ -427,12 +436,25 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
         {can(u, "edit_content") && ["draft", "awaiting_approval"].includes(s.state) &&
           ["instagram_feed", "instagram_carousel", "instagram_story", "facebook", "tiktok"].includes(s.channel) && s.article_id && !edit &&
           <div className="flex flex-wrap gap-2 mt-2">
-            {(s.channel === "tiktok" ? ["single", "carousel"] : ["carousel"]).map(mode =>
+            <button className="btn btn-ghost btn-sm" disabled={a.busy}
+              title="Zadržava iste sačuvane fotografije, redosled i copy. Samo osvežava šablon sa originalnim logom, lokalno bez AI."
+              onClick={() => refreshVisual()}>Osveži po Cliché šablonu</button>
+            {s.channel === "instagram_carousel" && <>
+              <button className="btn btn-ghost btn-sm" disabled={a.busy} onClick={() => refreshVisual({previous: true})}>Vrati prethodne fotografije</button>
+              <button className="btn btn-ghost btn-sm" disabled={a.busy} onClick={() => refreshVisual({replace_photos: true})}>Zameni fotografije iz teksta</button>
+            </>}
+            {s.channel === "tiktok" && ["single", "carousel"].map(mode =>
               <button key={mode} className="btn btn-ghost btn-sm" disabled={a.busy}
-                title="Koristi dozvoljene fotografije iz teksta i Cliché šablon. Bez Canve ako dozvola ne pokriva Canvu. Ne menja copy niti objavljuje."
-                onClick={() => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, { tiktok_mode: mode }); setI(0); onChange(); })}>
-                {s.channel === "tiktok" ? (mode === "single" ? "TikTok: jedan vizual" : "TikTok: karusel") : "Osveži po Cliché šablonu"}
-              </button>)}
+                title="Izričito menja izbor fotografija i broj kartica. Ne menja copy niti objavljuje."
+                onClick={() => refreshVisual({tiktok_mode: mode, replace_photos: true})}>
+                {mode === "single" ? "TikTok: jedan vizual" : "TikTok: karusel"}</button>)}
+            {singlePhoto && choices.length > 0 && <div className="flex flex-wrap gap-2 w-full">
+              <select className="input" aria-label="Izaberi novu fotografiju" value={selectedPhoto} onChange={e => setSelectedPhoto(e.target.value)}>
+                <option value="">Izaberi drugu fotografiju</option>
+                {choices.map((x: any) => <option key={x.hash} value={x.hash}>{x.label || x.where}</option>)}
+              </select>
+              <button className="btn btn-ghost btn-sm" disabled={a.busy || !selectedPhoto} onClick={() => refreshVisual({replace_photos: true, photo_hash: selectedPhoto})}>Zameni samo fotografiju</button>
+            </div>}
           </div>}
         {s.channel === "instagram_story" && !edit && <StoryHandoff s={s} assets={assets} i={i} onChange={onChange} />}
         {s.state === "scheduled" && <div className="text-xs text-[var(--color-muted)] mt-2">Zakazano: {dt(s.scheduled_for)}</div>}

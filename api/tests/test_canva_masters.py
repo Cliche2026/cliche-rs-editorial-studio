@@ -816,14 +816,14 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     runs = db.val("select count(*) from agent_runs")
     before = db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [car])
     # owner 2026-12-25: a photo's place on the site is not a permission for the networks or for Canva
-    refused = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr)
+    refused = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr, json={"replace_photos": True})
     assert refused.status_code == 400 and "dozvola za Instagram" in refused.json()["detail"] and not canva
     from app.services import social_photos
     items = social_photos.of_article(aid)
     for x in items:
         social_photos.allow(items, x["sha"], ["instagram", "facebook", "tiktok"], {"id": db.val("select id from app_users where role = 'owner' limit 1")},
                             evidence="Ugovor sa fotografom", edit_allowed=True, canva_allowed=True)
-    res = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr)
+    res = c.post(f"/api/social/{car}/refresh-visuals", headers=hdr, json={"replace_photos": True})
     assert res.status_code == 200, res.text
     assert len(canva) == 1 and canva[0]["design"] == "DAHerL0t0N0"
     assert canva[0]["texts"]["TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
@@ -841,11 +841,11 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     assert not db.val("select active from visual_assets where id = %s", [old_car])
     assert all(db.val("select active from visual_assets where id = %s", [i]) for i in [old_feed, old_story, *photos])
     for post_id, master in [(feed, "DAHerL2_MB0"), (story, "DAHerPmFms8"), (facebook, "DAHerL2_MB0")]:
-        assert c.post(f"/api/social/{post_id}/refresh-visuals", headers=hdr).status_code == 200
+        assert c.post(f"/api/social/{post_id}/refresh-visuals", headers=hdr, json={"replace_photos": True}).status_code == 200
         assert canva[-1]["design"] == master
         assert canva[-1]["texts"]["TITLE"] == "Sto za dvoje: gde na prazničnu večeru u Beogradu"
     before_tt = db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok])
-    tt = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr)
+    tt = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr, json={"replace_photos": True})
     assert tt.status_code == 200, tt.text
     assert len(tt.json()["asset_ids"]) == 3
     assert all(x["design"] == "DAHerYVsXJs" for x in canva[-2:])
@@ -871,7 +871,7 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     items = social_photos.of_article(aid)
     social_photos.allow(items, digest, ["tiktok"], {"id": db.val("select id from app_users where role = 'owner' limit 1")},
                         evidence="Ugovor sa fotografom", edit_allowed=True, canva_allowed=True)
-    tt4 = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr)
+    tt4 = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr, json={"replace_photos": True})
     assert tt4.status_code == 200, tt4.text
     reports = [db.val("select render_report from visual_assets where id = %s", [i]) for i in tt4.json()["asset_ids"]]
     assert [r["role"] for r in reports] == ["cover", "photo", "excerpt", "cta"]
@@ -883,7 +883,7 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
     assert not db.val("select active from visual_assets where id = %s", [old_fb])
 
     # One TikTok visual is an explicit alternative. No other post or caption is changed.
-    single = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr, json={"tiktok_mode": "single"})
+    single = c.post(f"/api/social/{tiktok}/refresh-visuals", headers=hdr, json={"tiktok_mode": "single", "replace_photos": True})
     assert single.status_code == 200, single.text
     assert len(single.json()["asset_ids"]) == 1
     assert db.one("select caption, hashtags, slides, link_url from social_posts where id = %s", [tiktok]) == before_tt
@@ -895,7 +895,7 @@ def test_refresh_legacy_social_uses_published_article_photos_only(canva):
         social_photos.allow(social_photos.of_article(aid), x["sha"], ["facebook"], {"id": owner_id},
                             evidence="Dozvoljena lokalna obrada", edit_allowed=True, canva_allowed=False)
     before_canva = len(canva)
-    fb = c.post(f"/api/social/{facebook}/refresh-visuals", headers=hdr)
+    fb = c.post(f"/api/social/{facebook}/refresh-visuals", headers=hdr, json={"replace_photos": True})
     assert fb.status_code == 200, fb.text
     assert fb.json()["origin"] == "template_render" and len(canva) == before_canva
     fb_report = db.val("select render_report from visual_assets where id = %s", [fb.json()["asset_ids"][0]])
@@ -913,7 +913,7 @@ def test_refresh_keeps_legacy_assets_when_canva_cannot_render(canva, monkeypatch
                    values (%s,%s,'ig_post',%s,'template_render',%s) returning id""", [aid, sp["id"], path, digest])
     db.exec("update social_posts set asset_ids = %s::uuid[] where id = %s", [[old["id"]], sp["id"]])
     db.set_setting("canva_limits", {"daily_autofills": 0})
-    res = c.post(f"/api/social/{sp['id']}/refresh-visuals", headers=hdr)
+    res = c.post(f"/api/social/{sp['id']}/refresh-visuals", headers=hdr, json={"replace_photos": True})
     assert res.status_code == 400
     assert db.val("select asset_ids[1] from social_posts where id = %s", [sp["id"]]) == old["id"]
     assert db.val("select active from visual_assets where id = %s", [old["id"]])
@@ -1093,7 +1093,7 @@ def test_legacy_horoscope_social_refresh_uses_current_photos_and_masters(canva, 
         sp = db.one("""insert into social_posts(article_id, channel, caption, slides, state)
                         values (%s,%s,'Moj postojeći copy',%s,'awaiting_approval') returning id""",
                     [aid, channel, Jsonb([{"title": "Stara testna kartica"}] * 7)])
-        res = c.post(f"/api/social/{sp['id']}/refresh-visuals", headers=hdr)
+        res = c.post(f"/api/social/{sp['id']}/refresh-visuals", headers=hdr, json={"replace_photos": True})
         assert res.status_code == 200, res.text
         now = db.one("select * from social_posts where id = %s", [sp["id"]])
         assert now["caption"] == "Moj postojeći copy" and len(now["asset_ids"]) == count
@@ -1105,3 +1105,76 @@ def test_legacy_horoscope_social_refresh_uses_current_photos_and_masters(canva, 
         assert len(now["slides"]) == (0 if channel == "facebook" else count)
     assert db.val("select current_version_id from articles where id = %s", [aid]) == original_version
     assert canva
+
+
+def test_refresh_preserves_saved_photo_and_uses_real_logo_without_canva(canva, monkeypatch):
+    hdr, aid = _owner(), _article("published")
+    from app.services import renderer
+    assert renderer._logo_file() is not None
+    for i in range(3):
+        path, sha = storage.save(f"assets/{aid}/refresh-source-{i}.jpg", _img(1200, 1500, (20 + 60*i, 90, 120)))
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary) values (%s,%s,1200,1500,%s,'image/jpeg','ai_generated','Cliché',%s,%s)""",
+                [aid, "web_featured" if i == 0 else "web_inline", path, sha, i == 0])
+    sp = db.val("""insert into social_posts(article_id, channel, caption, state)
+                   values (%s,'instagram_story','Ne menjaj copy','awaiting_approval') returning id""", [aid])
+    from app.services import social_photos
+    picked = social_photos.of_article(aid)[-1]
+    first = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr,
+                   json={"replace_photos": True, "photo_hash": picked["sha"]})
+    assert first.status_code == 200, first.text
+    old = first.json()["asset_ids"][0]
+    before = db.val("select render_report from visual_assets where id = %s", [old])["input"]["photos"]
+    assert before == {"IMAGE": picked["path"]}
+    calls = len(canva)
+    monkeypatch.setattr(h, "run_agent", lambda *a, **kw: pytest.fail("No AI refresh"))
+    second = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr)
+    assert second.status_code == 200, second.text
+    assert second.json()["origin"] == "template_render" and len(canva) == calls
+    new = second.json()["asset_ids"][0]
+    assert db.val("select render_report from visual_assets where id = %s", [new])["input"]["photos"] == before
+    assert db.val("select caption from social_posts where id = %s", [sp]) == "Ne menjaj copy"
+    assert not db.val("select active from visual_assets where id = %s", [old])
+
+
+def test_preserve_refresh_rejects_legacy_instead_of_silently_replacing_photo(canva):
+    hdr, aid = _owner(), _article("published")
+    sp = db.val("""insert into social_posts(article_id, channel, caption, state)
+                   values (%s,'instagram_story','Moj copy','awaiting_approval') returning id""", [aid])
+    res = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr)
+    assert res.status_code == 400
+    assert "postojećih vizuala" in res.json()["detail"]
+    assert not canva
+
+
+def test_restore_previous_complete_carousel_uses_archived_inputs(canva, monkeypatch):
+    hdr, aid = _owner(), _article("published")
+    for i in range(3):
+        path, sha = storage.save(f"assets/{aid}/previous-source-{i}.jpg", _img(1200, 1500, (20 + 60*i, 90, 120)))
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary,sort) values (%s,%s,1200,1500,%s,'image/jpeg','ai_generated','Cliché',%s,%s,%s)""",
+                [aid, "web_featured" if i == 0 else "web_inline", path, sha, i == 0, i])
+    sp = db.val("""insert into social_posts(article_id, channel, caption, state)
+                   values (%s,'instagram_carousel','Copy karusela','awaiting_approval') returning id""", [aid])
+    first = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr, json={"replace_photos": True})
+    assert first.status_code == 200, first.text
+    ids = first.json()["asset_ids"]
+    old = db.val("select render_report from visual_assets where id = %s", [ids[0]])["input"]["photos"]
+    # The new article photo order deliberately chooses a different second photo.
+    # Rows are immutable; replace the inline rows with identical stored bytes at new sort positions.
+    for row in db.all("select * from visual_assets where article_id = %s and social_post_id is null and format = 'web_inline'", [aid]):
+        db.exec("update visual_assets set active = false where id = %s", [row["id"]])
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary, sort) values (%s,'web_inline',1200,1500,%s,'image/jpeg','ai_generated','Cliché',%s,false,%s)""",
+                [aid, row["storage_path"], row["content_hash"], 3 - row["sort"]])
+    second = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr, json={"replace_photos": True})
+    assert second.status_code == 200, second.text
+    new = db.val("select render_report from visual_assets where id = %s", [second.json()["asset_ids"][0]])["input"]["photos"]
+    assert old != new
+    calls = len(canva)
+    monkeypatch.setattr(h, "run_agent", lambda *a, **kw: pytest.fail("No AI restore"))
+    restored = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr, json={"previous": True})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["origin"] == "template_render" and len(canva) == calls
+    assert db.val("select render_report from visual_assets where id = %s", [restored.json()["asset_ids"][0]])["input"]["photos"] == old
+    assert db.val("select caption from social_posts where id = %s", [sp]) == "Copy karusela"
