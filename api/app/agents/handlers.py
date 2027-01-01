@@ -1402,7 +1402,55 @@ def _tiktok_card_plan(items: list, content: dict, version: dict) -> list:
     return plan
 
 
-def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "carousel") -> dict:
+def _saved_social_groups(sp: dict, key: str, allowed: list[dict], category: str, *, previous: bool = False):
+    """Use the exact stored render inputs, not the newly sorted article photo list.
+    The previous carousel is deliberately limited to a complete, unambiguous three-page batch."""
+    active = []
+    for asset_id in sp["asset_ids"] or []:
+        row = db.one("select * from visual_assets where id = %s and social_post_id = %s and active",
+                     [asset_id, sp["id"]])
+        if not row:
+            raise ValueError("Nedostaje aktivni vizual; slike nisu menjane.")
+        active.append(row)
+    if not active:
+        raise ValueError("Nema postojećih vizuala. Izaberi zamenu fotografija.")
+    rows = active
+    if previous:
+        if key != "ig_carousel":
+            raise ValueError("Vraćanje prethodnih fotografija dostupno je za Instagram karusel.")
+        rows = db.all("""select * from visual_assets where social_post_id = %s and not active
+                         and created_at < %s order by created_at desc, id desc limit 3""",
+                      [sp["id"], min(r["created_at"] for r in active)])
+        if len(rows) != 3:
+            raise ValueError("Nije pronađen kompletan prethodni karusel; postojeće slike nisu menjane.")
+    inputs = [(r["render_report"] or {}).get("input") for r in rows]
+    if any(not i or i.get("template") != key or not isinstance(i.get("content"), dict) for i in inputs):
+        raise ValueError("Izvorna fotografija nije zabeležena za ovaj stari vizual. Slike nisu menjane; izaberi zamenu fotografija.")
+    if key == "ig_carousel":
+        if len(inputs) != 3 or sorted(i.get("page", -1) for i in inputs) != [0, 1, 2]:
+            raise ValueError("Ne postoji kompletan prethodni karusel; slike nisu menjane.")
+        inputs = sorted(inputs, key=lambda i: i["page"])
+        if any(i.get("photos") != inputs[0].get("photos") or i["content"] != inputs[0]["content"] for i in inputs):
+            raise ValueError("Kartice nemaju isti izvorni paket; slike nisu menjane.")
+        inputs = inputs[:1]
+    by_path = {x["path"]: x for x in allowed}
+    groups = []
+    for inp in inputs:
+        paths = inp.get("photos") or {}
+        # Text-only TikTok excerpt intentionally has no photo; all other cards need their recorded image.
+        fields = ("IMAGE", "IMAGE2") if key == "ig_carousel" else ("IMAGE",)
+        content = {**inp["content"], "category": category}
+        if key == "tiktok_cover" and content.get("tt_role") == "excerpt":
+            groups.append((content, []))
+            continue
+        if any(not paths.get(f) or paths[f] not in by_path for f in fields):
+            raise ValueError("Originalna fotografija više nije dostupna sa važećom dozvolom. Slike nisu menjane.")
+        groups.append((content, [by_path[paths[f]] for f in fields]))
+    return groups
+
+
+def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "carousel",
+                           replace_photos: bool = False, previous: bool = False, photo_hash: str | None = None) -> dict:
     sp = db.one("select * from social_posts where id = %s", [post_id])
     if not sp:
         raise LookupError("Objava nije pronađena.")
@@ -1419,16 +1467,21 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
         raise ValueError("Tekst nema sačuvanu verziju.")
     v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
     cat = db.one("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
-    # Use stored article photos, never old flattened social images or a fresh web search. Which of them may be used is
-    # decided per photo and network (services/social_photos). When editing on a network is permitted but transfer
-    # to Canva is not, use the identical Cliché layout locally without sending the photo outside the Studio.
+    # Re-render saved photo inputs by default. A different photo requires the explicit replacement action.
+    # Current per-network edit permission remains mandatory; never send photos outside the Studio on refresh.
     need = 2 if key == "ig_carousel" else 1
     limit = 4 if key == "tiktok_cover" and tiktok_mode == "carousel" else need
     platform = social_photos.platform_of(sp["channel"])
     items = social_photos.of_article(aid)
     allowed, _ = social_photos.split(items, platform)
+    if previous and replace_photos:
+        raise ValueError("Izaberi ili prethodne ili nove fotografije.")
+    if photo_hash and (not replace_photos or key == "ig_carousel" or key == "tiktok_cover"):
+        raise ValueError("Izbor jedne fotografije važi samo za pojedinačni vizual.")
+    if photo_hash:
+        allowed = [x for x in allowed if x["sha"] == photo_hash]
     picked = allowed[:limit]
-    if len(picked) < need:
+    if replace_photos and len(picked) < need:
         why = social_photos.missing_note(items, [platform]) or "uz tekst nema dovoljno različitih fotografija"
         raise ValueError(f"Vizuali nisu menjani: {why}. Dozvolu upisuješ u kartici „Fotografije za mreže“.")
     title = v["headline"].replace("[TEST] ", "")
@@ -1442,6 +1495,12 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
         content.update(body_title=title,
                        body=_carousel_excerpt(v),
                        title2=(v["subtitle"] or title) if horoscope else (end.get("title") or end.get("text") or v["subtitle"] or title))
+    saved_groups = None
+    if not replace_photos:
+        saved_groups = _saved_social_groups(sp, key, allowed, category, previous=previous)
+        picked = list({x["sha"]: x for _, group in saved_groups for x in group}.values())
+        if not renderer._logo_file():
+            raise ValueError("Originalni Cliché logo nije dostupan. Slike nisu menjane.")
     claim = f"refresh-social:{post_id}"
     if not _claim(aid, claim):
         raise PermissionError("Ovi vizuali se već prave; sačekaj.")
@@ -1449,7 +1508,9 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
     try:
         # TikTok: full-bleed photos plus an intentional excerpt card and final CTA.
         # Facebook uses the approved Feed master for its draft preview; its link publishing mode is unchanged.
-        if key == "tiktok_cover":
+        if saved_groups is not None:
+            groups = saved_groups
+        elif key == "tiktok_cover":
             groups = ([(dict(content, tt_role="cover"), picked)] if tiktok_mode == "single"
                       else [(cc, [item] if item else []) for cc, item in _tiktok_card_plan(picked, content, v)])
         else:
@@ -1460,9 +1521,9 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
         for card_content, group in groups:
             photos = {f: x["data"] for f, x in zip(("IMAGE", "IMAGE2"), group)}
             intentional_text = key == "tiktok_cover" and not group and card_content.get("tt_role") in ("excerpt", "cta")
-            local = intentional_text or any(not x["canva_ok"] for x in group)
-            if horoscope and key == "ig_story" and local and not renderer._logo_file():
-                raise ValueError("Originalni Cliché logo nije podešen za lokalni Story; koristi odobreni Canva šablon ili postavi brand/logo.png.")
+            local = saved_groups is not None or intentional_text or any(not x["canva_ok"] for x in group)
+            if local and not renderer._logo_file():
+                raise ValueError("Originalni Cliché logo nije dostupan za lokalni šablon; vizuali nisu menjani.")
             tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=not local)
             if origin != ("template_render" if local else "canva") or len(pages) != canva_masters.master_for(key)["pages"]:
                 raise ValueError("Nije napravljen kompletan novi dizajn; postojeći vizuali nisu menjani.")
@@ -1503,7 +1564,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
                 ids.append(str(row["id"]))
             c.execute("update visual_assets set active = false where social_post_id = %s and id = any(%s::uuid[])",
                       [post_id, sp["asset_ids"]])
-            if horoscope:
+            if horoscope and saved_groups is None:
                 # Replace legacy slide metadata along with the new images; preserve caption, hashtags and link.
                 if key == "ig_carousel":
                     slides = [{"title": title, "text": ""}, {"title": "", "text": content["body"]},
@@ -1521,7 +1582,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
             else:
                 c.execute("update social_posts set asset_ids = %s::uuid[], state = 'awaiting_approval' where id = %s", [ids, post_id])
             db.audit("user", str(user_id), "social.visuals_refreshed", "social_post", post_id,
-                     {"master": rep.get("master"), "photos": [x["sha"] for x in picked], "new": ids}, conn=c)
+                     {"master": rep.get("master"), "photos": [x["sha"] for x in picked], "old": [str(i) for i in sp["asset_ids"] or []], "new": ids}, conn=c)
         return {"asset_ids": ids, "origin": "canva" if any(r[-1] == "canva" for r in rendered) else origin, "canva_design": rep.get("canva_design")}
     except Exception:
         for path, _ in saved:

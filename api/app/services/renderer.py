@@ -156,8 +156,13 @@ STORY_BIO = "Link u bio"
 
 def _logo_file() -> Path | None:
     """The real Cliché logo, if the owner put it in brand/ (transparent PNG); otherwise the wordmark is drawn."""
-    p = get_settings().fonts_dir.parent / "logo.png"
-    return p if p.exists() else None
+    brand = get_settings().fonts_dir.parent
+    # The bundled image is the exact logo layer used in the approved Canva master.
+    for name in ("logo.webp", "logo.png"):
+        p = brand / name
+        if p.is_file():
+            return p
+    return None
 
 
 def _draw_logo(img: Image.Image, cx: float, top: int, height: int, color: str) -> int:
@@ -165,7 +170,12 @@ def _draw_logo(img: Image.Image, cx: float, top: int, height: int, color: str) -
     f = _logo_file()
     if f:
         mark = Image.open(f).convert("RGBA")
-        w = int(mark.width * height / mark.height)
+        # The master asset has transparent padding; size the visible logo, not its canvas.
+        bounds = mark.getchannel("A").getbbox()
+        if not bounds:
+            raise ValueError("Originalni Cliché logo nema vidljiv sadržaj.")
+        mark = mark.crop(bounds)
+        w = max(1, int(mark.width * height / mark.height))
         mark = mark.resize((w, height), Image.LANCZOS)
         solid = Image.new("RGBA", mark.size, _hex(color) + (255,))
         img.paste(solid, (int(cx - w / 2), top), mark.getchannel("A"))
