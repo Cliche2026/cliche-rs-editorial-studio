@@ -1178,3 +1178,81 @@ def test_restore_previous_complete_carousel_uses_archived_inputs(canva, monkeypa
     assert restored.json()["origin"] == "template_render" and len(canva) == calls
     assert db.val("select render_report from visual_assets where id = %s", [restored.json()["asset_ids"][0]])["input"]["photos"] == old
     assert db.val("select caption from social_posts where id = %s", [sp]) == "Copy karusela"
+
+
+def test_product_layout_keeps_entire_photo_clear_of_title_and_logo():
+    raw = _img(1100, 1700, (200, 100, 30))
+    for key in ("ig_post", "ig_story", "ig_carousel", "tiktok_cover", "ig_reel_cover"):
+        texts = {"TITLE": "Tri muška mirisa za različite ukuse i budžete", "KICKER": "MAN'S WORLD",
+                 "BODY": "Odlomak iz članka.", "TITLE2": "Mirisi za poklon"}
+        pages, reports = master_look.render_fitted(key, texts, {"IMAGE": raw, "IMAGE2": raw}, product_safe=True)
+        for png, report in zip(pages, reports):
+            assert Image.open(io.BytesIO(png)).size == canva_masters.MASTERS[key]["size"]
+            if report.get("photo_box"):
+                x0, y0, x1, y1 = report["photo_box"]
+                assert y0 >= int(Image.open(io.BytesIO(png)).height * .16)
+                assert y1 < report["title"]["box"][1]
+                assert y1 < report["category"]["box"][1]
+                assert abs((x1 - x0) / (y1 - y0) - 1100 / 1700) < .005
+
+
+def test_selected_carousel_and_reel_photo_are_local_without_changing_rights(canva, monkeypatch):
+    hdr, aid = _owner(), _article("awaiting_approval", title="Parfem na poklon")
+    from app.services import social_photos, renderer
+    assert renderer._logo_file()
+    for i in range(3):
+        path, sha = storage.save(f"assets/{aid}/perfume-{i}.jpg", _img(1200, 1500, (40+i*50, 90, 120)))
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary) values (%s,%s,1200,1500,%s,'image/jpeg','ai_generated','Cliché',%s,%s)""",
+                [aid, "web_featured" if i == 0 else "web_inline", path, sha, i == 0])
+    monkeypatch.setattr(h, "_is_product_text", lambda v: True)
+    monkeypatch.setattr(h, "run_agent", lambda *a, **kw: pytest.fail("No AI refresh"))
+    chosen = social_photos.of_article(aid)[-1]
+    for channel, count in (("instagram_carousel", 3), ("tiktok", 4)):
+        sid = db.val("insert into social_posts(article_id, channel, caption, state) values (%s,%s,'Moj copy','awaiting_approval') returning id", [aid, channel])
+        res = c.post(f"/api/social/{sid}/refresh-visuals", headers=hdr,
+                     json={"replace_photos": True, "photo_hash": chosen["sha"], "local_only": True})
+        assert res.status_code == 200, res.text
+        assert len(res.json()["asset_ids"]) == count
+        assert res.json()["origin"] == "template_render"
+        report = db.val("select render_report from visual_assets where id = %s", [res.json()["asset_ids"][0]])
+        assert report["input"]["photos"]["IMAGE"] == chosen["path"]
+        assert report["product_safe"] and report["fit"][0]["photo_box"][3] < report["fit"][0]["title"]["box"][1]
+        assert db.val("select caption from social_posts where id = %s", [sid]) == "Moj copy"
+        bad = c.post(f"/api/social/{sid}/refresh-visuals", headers=hdr, json={"replace_photos": True, "photo_hash": "not-authorized"})
+        assert bad.status_code == 400
+    previous_version = db.val("select current_version_id from articles where id = %s", [aid])
+    reel = c.post(f"/api/articles/{aid}/reel-cover", headers=hdr, json={"photo_hash": chosen["sha"]})
+    assert reel.status_code == 200, reel.text
+    assert db.val("select meta->'reel_cover'->>'photo_hash' from articles where id = %s", [aid]) == chosen["sha"]
+    assert db.val("select current_version_id from articles where id = %s", [aid]) == previous_version
+    assert not canva
+
+
+def test_pexels_import_fixed_cdn_and_source_for_cover_and_inline(monkeypatch):
+    from app.routers import content
+    from app.services import social_photos, images
+    hdr, aid = _owner(), _article("awaiting_approval")
+    calls = []
+    def download(url):
+        calls.append(url)
+        return _img(2000, 3000), 2000, 3000
+    monkeypatch.setattr(images, "download_image", download)
+    page = "https://www.pexels.com/photo/woman-at-table-6627401/"
+    res = c.post(f"/api/articles/{aid}/assets", headers=hdr, params={"ownership":"third_party", "credit":"KoolShooters"},
+                 data={"pexels": page})
+    assert res.status_code == 200, res.text
+    cover = db.one("select * from visual_assets where article_id = %s and format = 'web_featured' and active", [aid])
+    assert cover["origin"] == "stock_photo" and cover["source_page_url"] == page
+    assert cover["width"] == 1600 and cover["height"] == 900
+    assert social_photos.of_article(aid)[0]["kind"] == "stock"
+    new_page = "https://www.pexels.com/photo/winter-walk-30055280/"
+    inline = c.post(f"/api/articles/{aid}/inline-photos", headers=hdr,
+                   data={"pexels": new_page, "ownership":"third_party", "credit":"Jeff Denlea"})
+    assert inline.status_code == 200, inline.text
+    assert calls == ["https://images.pexels.com/photos/6627401/pexels-photo-6627401.jpeg?auto=compress&cs=tinysrgb&w=2400",
+                     "https://images.pexels.com/photos/30055280/pexels-photo-30055280.jpeg?auto=compress&cs=tinysrgb&w=2400"]
+    with pytest.raises(Exception) as err:
+        content._pexels_photo("https://pexels.com.evil.invalid/photo/a-123/")
+    assert getattr(err.value, "status_code", None) == 400
+    assert len(calls) == 2
