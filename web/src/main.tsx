@@ -26,12 +26,13 @@ import Analytics from "./pages/Analytics";
 import CalendarPage from "./pages/Calendar";
 import Publishing from "./pages/Publishing";
 import Newsroom from "./pages/Newsroom";
+import ClicheTV from "./pages/ClicheTV";
 
 const qc = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: true, staleTime: 15_000, retry: 1 } } });
 
 const NAV: [string, string, string][] = [
   ["/", "overview", "◎"], ["/redakcija", "newsroom", "☕"], ["/approvals", "approvals", "✓"], ["/calendar", "calendar", "▦"], ["/topics", "topics", "✦"],
-  ["/pipeline", "pipeline", "≡"], ["/visuals", "visuals", "◧"], ["/social", "social", "◌"], ["/publishing", "publishing", "↗"],
+  ["/pipeline", "pipeline", "≡"], ["/visuals", "visuals", "◧"], ["/social", "social", "◌"], ["/tv", "tv", "▣"], ["/publishing", "publishing", "↗"],
   ["/analytics", "analytics", "◔"], ["/agents", "agents", "◈"], ["/budget", "budget", "€"], ["/kb", "kb", "❏"], ["/settings", "settings", "⚙"],
 ];
 
@@ -81,6 +82,7 @@ function Shell({ user }: { user: User }) {
           <Route path="/pipeline" element={<Pipeline />} />
           <Route path="/visuals" element={<Visuals />} />
           <Route path="/social" element={<Social />} />
+          <Route path="/tv" element={<ClicheTV />} />
           <Route path="/publishing" element={<Publishing />} />
           <Route path="/analytics" element={<Analytics />} />
           <Route path="/agents" element={<Agents />} />
