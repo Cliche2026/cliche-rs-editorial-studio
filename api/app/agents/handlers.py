@@ -1091,6 +1091,12 @@ def _render_pages(template_key: str, content: dict, photos: dict[str, bytes | No
         elif content.get("photo_only"):
             display_texts["TITLE"] = ""
     report: dict = {"master": m["design_id"], "texts": sorted(texts)}
+    if content.get("product_safe") and template_key in master_look.LAYOUTS:
+        if not renderer._logo_file():
+            raise ValueError("Originalni Cliché logo nije dostupan.")
+        pages, fitted = master_look.render_fitted(template_key, display_texts, photos, product_safe=True)
+        return tpl, pages, "template_render", {**report, "layout_version": master_look.LAYOUT_VERSION, "fit": fitted,
+                                               "product_safe": True, **({"role": content["tt_role"]} if content.get("tt_role") else {})}
     if template_key == "tiktok_cover" and content.get("tt_role"):
         report["role"] = content["tt_role"]
     prepared: dict[str, bytes | None] = {}
@@ -1149,6 +1155,8 @@ def _input_hash(template_key: str, content: dict, photos: list[bytes | None], lo
     parts = [template_key, m.get("design_id", ""), master_look.LAYOUT_VERSION if m else "", "local" if local else "any",
              json.dumps(canva_masters.fields(template_key, content) if m else content, sort_keys=True, default=str),
              str(bool(content.get("photo_only")))]
+    if content.get("product_safe"):
+        parts += ["product-safe-v1"]
     if template_key == "tiktok_cover" and content.get("tt_role"):
         parts += ["tiktok-editorial-v1", content["tt_role"], content.get("excerpt") or ""]
     parts += [hashlib.sha256(p).hexdigest() if p else "-" for p in photos]
@@ -1171,7 +1179,7 @@ def _render_asset(article_id: str | None, template_key: str, content: dict, phot
     # permission she has not confirmed never goes to Canva, an outside service: the internal renderer draws the same
     # template here, and the record says so. Pixabay/Pexels photos (known free licence) and Cliché's own keep Canva.
     ps = photo_source or {}
-    local = (bool(composition) and not composition.get("rights_ok")) or (bool(ps) and not ps.get("stock") and not ps.get("canva_ok"))
+    local = bool(content.get("product_safe")) or (bool(composition) and not composition.get("rights_ok")) or (bool(ps) and not ps.get("stock") and not ps.get("canva_ok"))
     # canva_ok (owner 2026-12-25): she recorded that exactly this photo may be processed and sent to Canva
     if composition:
         composition = {**composition, "rendered_by": "interni crtač Studija (Canvi nije poslato)" if local else "Canva ili interni crtač"}
@@ -1217,7 +1225,7 @@ def _carousel_assets(article_id: str | None, content: dict, photos: dict[str, di
     becomes its own visual. The photos come from services/social_photos: Canva is used only when all of them may go there."""
     key = "ig_carousel"
     raw = {f: x["data"] for f, x in photos.items()}
-    local = not all(x["canva_ok"] for x in photos.values())
+    local = bool(content.get("product_safe")) or not all(x["canva_ok"] for x in photos.values())
     src = [y for x in photos.values() if (y := social_photos.source_of(x))]
     rights = list(dict.fromkeys(y["rights"] for y in src if y.get("rights")))
     ih = _input_hash(key, content, [raw.get("IMAGE"), raw.get("IMAGE2")], local)
@@ -1453,7 +1461,8 @@ def _saved_social_groups(sp: dict, key: str, allowed: list[dict], category: str,
         # Text-only TikTok excerpt intentionally has no photo; all other cards need their recorded image.
         fields = ("IMAGE", "IMAGE2") if key == "ig_carousel" else ("IMAGE",)
         content = {**inp["content"], "category": category}
-        if key == "tiktok_cover" and content.get("tt_role") == "excerpt":
+        if key == "tiktok_cover" and (content.get("tt_role") == "excerpt" or
+                                      (content.get("tt_role") == "cta" and not paths.get("IMAGE"))):
             groups.append((content, []))
             continue
         photos = [recorded_photo(paths.get(f)) for f in fields]
@@ -1464,7 +1473,8 @@ def _saved_social_groups(sp: dict, key: str, allowed: list[dict], category: str,
 
 
 def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "carousel",
-                           replace_photos: bool = False, previous: bool = False, photo_hash: str | None = None) -> dict:
+                           replace_photos: bool = False, previous: bool = False, photo_hash: str | None = None,
+                           local_only: bool = False) -> dict:
     sp = db.one("select * from social_posts where id = %s", [post_id])
     if not sp:
         raise LookupError("Objava nije pronađena.")
@@ -1490,18 +1500,23 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
     allowed, _ = social_photos.split(items, platform)
     if previous and replace_photos:
         raise ValueError("Izaberi ili prethodne ili nove fotografije.")
-    if photo_hash and (not replace_photos or key == "ig_carousel" or key == "tiktok_cover"):
-        raise ValueError("Izbor jedne fotografije važi samo za pojedinačni vizual.")
+    if photo_hash and not replace_photos:
+        raise ValueError("Izbor fotografije zahteva izričitu zamenu.")
+    eligible = allowed
     if photo_hash:
-        allowed = [x for x in allowed if x["sha"] == photo_hash]
-    picked = allowed[:limit]
+        chosen = next((x for x in allowed if x["sha"] == photo_hash), None)
+        if chosen is None:
+            raise ValueError("Izabrana fotografija nije dostupna sa važećom dozvolom za ovu mrežu.")
+        eligible = [chosen, *[x for x in allowed if x["sha"] != photo_hash]]
+    picked = eligible[:limit]
     if replace_photos and len(picked) < need:
         why = social_photos.missing_note(items, [platform]) or "uz tekst nema dovoljno različitih fotografija"
         raise ValueError(f"Vizuali nisu menjani: {why}. Dozvolu upisuješ u kartici „Fotografije za mreže“.")
     title = v["headline"].replace("[TEST] ", "")
     horoscope = a["kind"] == "horoscope"
     category = cat["name_sr"] if cat else ("Horoskop" if horoscope else "Cliché")
-    content = {"title": title, "category": category}
+    product_safe = a["kind"] == "article" and _is_product_text(v)
+    content = {"title": title, "category": category, "product_safe": product_safe}
     if key == "ig_carousel":
         slides = sp["slides"] or []
         mid = slides[1] if len(slides) > 1 else (slides[0] if slides else {})
@@ -1512,6 +1527,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
     saved_groups = None
     if not replace_photos:
         saved_groups = _saved_social_groups(sp, key, allowed, category, previous=previous)
+        saved_groups = [({**cc, "product_safe": product_safe}, group) for cc, group in saved_groups]
         picked = list({x["sha"]: x for _, group in saved_groups for x in group}.values())
         if not renderer._logo_file():
             raise ValueError("Originalni Cliché logo nije dostupan. Slike nisu menjane.")
@@ -1535,7 +1551,7 @@ def refresh_social_visuals(post_id: str, *, user_id: str, tiktok_mode: str = "ca
         for card_content, group in groups:
             photos = {f: x["data"] for f, x in zip(("IMAGE", "IMAGE2"), group)}
             intentional_text = key == "tiktok_cover" and not group and card_content.get("tt_role") in ("excerpt", "cta")
-            local = saved_groups is not None or intentional_text or any(not x["canva_ok"] for x in group)
+            local = local_only or product_safe or saved_groups is not None or intentional_text or any(not x["canva_ok"] for x in group)
             if local and not renderer._logo_file():
                 raise ValueError("Originalni Cliché logo nije dostupan za lokalni šablon; vizuali nisu menjani.")
             tpl, pages, origin, rep = _render_pages(key, card_content, photos, canva_ok=not local)
@@ -4317,6 +4333,8 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
              assets=None) -> None:
         if channel in skip:
             return
+        if look.get("product_text"):
+            renders = [(tk, {**cc, "product_safe": True}, ph) for tk, cc, ph in renders]
         mine = keep.get(channel) or {}
         caption, hashtags = mine.get("caption", caption), mine.get("hashtags", hashtags)
         platform = social_photos.platform_of(channel)
@@ -4362,7 +4380,7 @@ def _social_package(look: dict, o: dict, run_id: str | None, url: str, alt: list
             notes.append(f"Karusel nije napravljen: {e}")
     if len(ig) > 1 and excerpt:
         last = slides[-1] if len(slides) > 2 else {}
-        cc = {"category": category, "title": title, "body_title": title, "body": excerpt,
+        cc = {"category": category, "title": title, "body_title": title, "body": excerpt, "product_safe": bool(look.get("product_text")),
               "title2": (look["subtitle"] or title) if look["kind"] == "horoscope" else (last.get("title") or last.get("text") or look["subtitle"] or title)}
         cslides = [{"title": title, "text": ""}, {"title": "", "text": cc["body"]},
                    {"title": cc["title2"], "text": "Više na cliche.rs"}]
@@ -4415,16 +4433,70 @@ def _reel_cover(look: dict, previous: dict, alt: list[dict] | None) -> dict:
     tiktok = {x["sha"] for x in social_photos.split(look["photos"], "tiktok")[0]}
     ok = [x for x in social_photos.split(look["photos"], "instagram")[0] if x["sha"] in tiktok]
     ok = ok or [{**x, "canva_ok": True} for x in social_photos.alternatives(alt)]
-    photo = ok[0] if ok else None
+    manual = next((x for x in ok if x["sha"] == previous.get("photo_hash")), None)
+    photo = manual or (ok[0] if ok else None)
     raw, canva_ok = (photo["data"], photo["canva_ok"]) if photo else (None, True)
-    content = {"category": look["category"], "title": look["title"], "palette": look["palette"] or "ivory"}
+    content = {"category": look["category"], "title": look["title"], "palette": look["palette"] or "ivory",
+               "product_safe": bool(look.get("product_text"))}
+    canva_ok = canva_ok and not content["product_safe"] and not manual
     ih = _input_hash("ig_reel_cover", content, [raw], not canva_ok)
     rights = {"rights": [photo["sha"]]} if photo and photo["permission"] else {}
     if previous.get("input_hash") == ih and previous.get("path") and storage.resolve(previous["path"]):
         return {**previous, **rights, "reused": True}   # unchanged: no new Canva call (control of PR 41, 5c)
     _, png, origin = _render_png("ig_reel_cover", content, raw, canva_ok=canva_ok)
     path, _h = storage.save(f"assets/{look['article_id'] or 'misc'}/reel-cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", png)
-    return {"path": path, "origin": origin, "input_hash": ih, **rights}
+    return {"path": path, "origin": origin, "input_hash": ih, **({"photo_hash": manual["sha"]} if manual else {}), **rights}
+
+
+def refresh_reel_cover(article_id: str, photo_hash: str, *, user_id: str) -> dict:
+    """Replace just the downloadable Reel cover, locally; never call an agent or edit the article/other posts."""
+    a = db.one("select * from articles where id = %s", [article_id])
+    if not a or not a["current_version_id"]:
+        raise LookupError("Tekst nije pronađen.")
+    if a["state"] in ("publishing", "rejected"):
+        raise PermissionError("Naslovna za Reel sada se ne može menjati.")
+    v = db.one("select * from article_versions where id = %s", [a["current_version_id"]])
+    cat = db.val("select name_sr from categories where id = %s", [a["category_id"]]) if a["category_id"] else None
+    look = _social_look(a, v, cat)
+    ig, _ = social_photos.split(look["photos"], "instagram")
+    tt, _ = social_photos.split(look["photos"], "tiktok")
+    chosen = next((x for x in ig if x["sha"] == photo_hash and any(y["sha"] == photo_hash for y in tt)), None)
+    if not chosen:
+        raise ValueError("Izaberi fotografiju dozvoljenu i za Instagram i za TikTok.")
+    if not renderer._logo_file():
+        raise ValueError("Originalni Cliché logo nije dostupan.")
+    claim = "refresh-reel-cover"
+    if not _claim(article_id, claim):
+        raise PermissionError("Naslovna za Reel se već pravi.")
+    path = None
+    try:
+        content = {"category": look["category"], "title": look["title"], "palette": look["palette"] or "ivory",
+                   "product_safe": look["product_text"]}
+        _, png, origin = _render_png("ig_reel_cover", content, chosen["data"], canva_ok=False)
+        path, _ = storage.save(f"assets/{article_id}/reel-cover-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.png", png)
+        with db.tx() as c:
+            now = c.execute("select state::text, current_version_id, meta from articles where id = %s for update", [article_id]).fetchone()
+            if not now or now["state"] != a["state"] or now["current_version_id"] != a["current_version_id"]:
+                raise PermissionError("Tekst se u međuvremenu promenio.")
+            if photo_hash not in {x["sha"] for x in social_photos.of_article(article_id)}:
+                raise PermissionError("Fotografija više nije dostupna.")
+            for platform in ("instagram", "tiktok"):
+                if chosen["permission"] and not ((grant := social_photos.permission(photo_hash, platform, conn=c)) and grant["edit_allowed"]):
+                    raise PermissionError("Dozvola je u međuvremenu povučena.")
+            prev = (now["meta"] or {}).get("reel_cover") or {}
+            if prev != ((a["meta"] or {}).get("reel_cover") or {}):
+                raise PermissionError("Naslovna je u međuvremenu promenjena.")
+            cover_meta = {"path": path, "origin": origin, "input_hash": _input_hash("ig_reel_cover", content, [chosen["data"]], True),
+                          "photo_hash": photo_hash, **({"rights": [photo_hash]} if chosen["permission"] else {})}
+            c.execute("update articles set meta = coalesce(meta, '{}'::jsonb) || %s where id = %s", [_j({"reel_cover": cover_meta}), article_id])
+            db.audit("user", str(user_id), "reel.cover_refreshed", "article", article_id, {"photo": photo_hash}, conn=c)
+        return {"ok": True, "origin": origin}
+    except Exception:
+        if path and (f := storage.resolve(path)):
+            f.unlink()
+        raise
+    finally:
+        _release(article_id, claim)
 
 
 def prepare_social(article_id: str, *, trigger: str = "workflow", user_id: str | None = None, execution_id: str | None = None) -> dict:

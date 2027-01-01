@@ -442,6 +442,7 @@ class RefreshVisualsBody(BaseModel):
     replace_photos: bool = False
     previous: bool = False
     photo_hash: str | None = None
+    local_only: bool = False
 
 
 @router.post("/social/{post_id}/refresh-visuals")
@@ -451,13 +452,30 @@ def refresh_social_visuals(post_id: str, body: RefreshVisualsBody | None = None,
         return {"ok": True, **h.refresh_social_visuals(post_id, user_id=user["id"], tiktok_mode=body.tiktok_mode if body else "carousel",
                                                       replace_photos=body.replace_photos if body else False,
                                                       previous=body.previous if body else False,
-                                                      photo_hash=body.photo_hash if body else None)}
+                                                      photo_hash=body.photo_hash if body else None,
+                                                       local_only=body.local_only if body else False)}
     except LookupError as e:
         raise HTTPException(404, str(e))
     except PermissionError as e:
         raise HTTPException(409, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+class ReelCoverBody(BaseModel):
+    photo_hash: str
+
+
+@router.post("/articles/{aid}/reel-cover")
+def refresh_reel_cover(aid: str, body: ReelCoverBody, user: dict = Depends(require("edit_content"))):
+    try:
+        return h.refresh_reel_cover(aid, body.photo_hash, user_id=str(user["id"]))
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except PermissionError as e:
+        raise HTTPException(409, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 MAX_VIDEO_BYTES = 200 * 1024 * 1024
@@ -654,24 +672,55 @@ def last_photo_test(aid: str, user: dict = Depends(require("edit_content"))):
 MAX_UPLOAD_PIXELS = 40_000_000
 
 
+def _pexels_photo(page: str) -> tuple[bytes, str]:
+    """Public Pexels photo page only. Download the corresponding stock image from its fixed CDN.
+    No arbitrary URL, no browser scraping, no AI and no Canva reservation."""
+    import re
+    from urllib.parse import urlsplit
+    p = urlsplit(page.strip())
+    match = re.fullmatch(r"/photo/(?:[a-zA-Z0-9-]+-)?([0-9]{1,12})/?", p.path)
+    if p.scheme != "https" or p.netloc not in ("www.pexels.com", "pexels.com") or not match or p.fragment:
+        raise HTTPException(400, "Upiši javni Pexels link do konkretne fotografije (pexels.com/photo/…).")
+    photo_id = match.group(1)
+    source = f"https://www.pexels.com{p.path}"
+    url = f"https://images.pexels.com/photos/{photo_id}/pexels-photo-{photo_id}.jpeg?auto=compress&cs=tinysrgb&w=2400"
+    try:
+        data, _, _ = images.download_image(url)
+    except (images.ImageRejected, ValueError) as e:
+        raise HTTPException(502, f"Pexels fotografija nije preuzeta: {str(e)[:200]}") from e
+    return data, source
+
+
 @router.post("/articles/{aid}/assets")
-async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", credit: str = "", ownership: str = "own",
-                       source_page: str = "", user: dict = Depends(require("edit_content"))):
+def upload_asset(aid: str, file: UploadFile | None = File(None), alt: str = "", credit: str = "", ownership: str = "own",
+                 source_page: str = "", pexels: str = Form(""), canva: str = Form(""), canva_page: int = Form(1),
+                 user: dict = Depends(require("edit_content"))):
     """„Postavi svoju fotografiju“: the photo becomes the portal cover AS IT IS — cropped to a clean 1600×900, no panel,
     title or logo (owner 2026-12-22/24). ownership: "own" (Cliché's photo: may also go on the social cards) or
     "third_party" (someone else's: its source page is required, the owner confirms the permission at approval, and it
     never reaches the social cards)."""
     if ownership not in ("own", "third_party"):
         raise HTTPException(400, "ownership: own ili third_party")
-    page = source_page.strip() if ownership == "third_party" else ""   # own photo: no source page is kept
+    page = (pexels.strip() or source_page.strip()) if ownership == "third_party" else ""   # own photo: no source page is kept
     if ownership == "third_party" and (why := photo_checks.source_page_error(page)):
         raise HTTPException(400, f"Za tuđu fotografiju upiši adresu stranice sa koje je (izvor): {why}.")
-    data = await file.read()
-    if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
-        raise HTTPException(400, "bad_image")
+    if sum((bool(file), bool(canva.strip()), bool(pexels.strip()))) != 1:
+        raise HTTPException(400, "Izaberi jednu fotografiju: računar, Canva ili Pexels.")
     a = db.one("select * from articles where id = %s", [aid])
     if not a:
         raise HTTPException(404, "article_not_found")
+    if a["state"] in ("publishing", "published"):
+        raise HTTPException(409, "Objavljen tekst se ne menja.")
+    if pexels.strip():
+        if ownership != "third_party" or not credit.strip():
+            raise HTTPException(400, "Za Pexels fotografiju navedi autora i izaberi tuđu fotografiju.")
+        data, page = _pexels_photo(pexels)
+    elif canva.strip():
+        data, _ = _canva_photo(canva, canva_page, a["title"] or "Cliché")
+    else:
+        data = file.file.read(15_000_001)
+        if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
+            raise HTTPException(400, "bad_image")
     from PIL import Image
     import io
     try:
@@ -699,23 +748,33 @@ async def upload_asset(aid: str, file: UploadFile = File(...), alt: str = "", cr
     if not credit.strip():
         from urllib.parse import urlsplit
         credit = f"Foto: {(urlsplit(page).hostname or '').removeprefix('www.')}" if third else "Cliché"
-    path, hsh = storage.save(f"assets/{aid}/owner-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", clean)
+    stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
+    path, hsh = storage.save(f"assets/{aid}/owner-{stamp}.jpg", clean)
+    full_path = None
+    if pexels.strip() or canva.strip():
+        img.thumbnail((2400, 3600))
+        full_path, _ = storage.save(f"assets/{aid}/cover-source-{stamp}.png", _to_png(img))
     withdrawn = 0
     try:
         with db.tx() as c:   # the old cover goes off in the same transaction that records the new one
+            if c.execute("select state::text from articles where id = %s for update", [aid]).fetchone()["state"] in ("publishing", "published"):
+                raise HTTPException(409, "Objavljen tekst se ne menja.")
             c.execute("""update visual_assets set active = false where article_id = %s and social_post_id is null and active
                          and format = 'web_featured'""", [aid])
             c.execute("""insert into visual_assets(article_id, template_id, format, width, height, storage_path, mime, origin,
-                         license, credit, alt_text, content_hash, is_primary, third_party, source_page_url)
-                         values (%s,%s,'web_featured',%s,%s,%s,'image/jpeg','owner_upload',%s,%s,%s,%s,true,%s,%s)""",
-                      [aid, tpl["id"], W, H, path, "tuđa fotografija — dozvolu potvrđuje vlasnik" if third else "vlasnik",
-                       credit, alt, hsh, third, photo_checks.safe_url(page) or None])
+                         license, credit, alt_text, content_hash, is_primary, third_party, source_page_url, render_report)
+                         values (%s,%s,'web_featured',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,true,%s,%s,%s)""",
+                      [aid, tpl["id"], W, H, path, "stock_photo" if pexels.strip() else "owner_upload",
+                       "Pexels licenca" if pexels.strip() else "tuđa fotografija — dozvolu potvrđuje vlasnik" if third else "vlasnik",
+                       credit, alt, hsh, third, photo_checks.safe_url(page) or None,
+                       Jsonb({"input": {"photos": {"IMAGE": full_path}}} if full_path else {})])
             if third:   # control of PR 41, 2c: posts already made from her earlier "own" photo are withdrawn
                 withdrawn = _withdraw_photo_posts(c, aid)
             db.audit("user", str(user["id"]), "cover.owner_upload", "article", aid, {"third_party": third}, conn=c)
     except Exception:
-        if f := storage.resolve(path):
-            f.unlink()
+        for saved_path in (path, full_path):
+            if saved_path and (f := storage.resolve(saved_path)):
+                f.unlink()
         raise
     # social cards take only Cliché's own photo (with its recorded origin): someone else's is never copied there
     if third:
@@ -932,7 +991,7 @@ def _canva_photo(ref: str, page: int, title: str) -> tuple[bytes, str]:
 
 @router.post("/articles/{aid}/inline-photos")
 def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str = Form(""), canva_page: int = Form(1),
-                           ownership: str = Form("own"), source_page: str = Form(""), credit: str = Form(""),
+                           ownership: str = Form("own"), source_page: str = Form(""), credit: str = Form(""), pexels: str = Form(""),
                            alt: str = Form(""), caption: str = Form(""), placement: str = Form(""),
                            replace_id: str = Form(""), user: dict = Depends(require("edit_content"))):
     """Owner 2026-12-25: adds one photo to the text, or replaces one (replace_id: it takes that photo's place),
@@ -943,11 +1002,13 @@ def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str 
     if ownership not in ("own", "third_party"):
         raise HTTPException(400, "ownership: own ili third_party")
     third = ownership == "third_party"
-    page = source_page.strip() if third else ""   # own photo: no source page is kept (control of PR 44, 3)
+    page = (pexels.strip() or source_page.strip()) if third else ""   # own photo: no source page is kept (control of PR 44, 3)
     if third and (why := photo_checks.source_page_error(page)):
         raise HTTPException(400, f"Za tuđu fotografiju upiši adresu stranice sa koje je (izvor): {why}.")
-    if bool(file) == bool(canva.strip()):
-        raise HTTPException(400, "Pošalji fotografiju sa računara ili upiši Canva link — jedno od ta dva.")
+    if sum((bool(file), bool(canva.strip()), bool(pexels.strip()))) != 1:
+        raise HTTPException(400, "Izaberi jednu fotografiju: računar, Canva ili Pexels.")
+    if pexels.strip() and (not third or not credit.strip()):
+        raise HTTPException(400, "Za Pexels fotografiju navedi autora i izaberi tuđu fotografiju.")
     a = db.one("select a.*, v.headline from articles a left join article_versions v on v.id = a.current_version_id "
                "where a.id = %s", [aid])
     if not a:
@@ -969,6 +1030,8 @@ def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str 
         data = file.file.read(15_000_001)
         if len(data) > 15_000_000 or not (file.content_type or "").startswith("image/"):
             raise HTTPException(400, "bad_image")
+    elif pexels.strip():
+        data, page = _pexels_photo(pexels)
     else:
         data, canva_design = _canva_photo(canva, canva_page, a["headline"] or a["title"] or "")
     try:
@@ -978,7 +1041,7 @@ def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str 
     if not credit.strip():
         from urllib.parse import urlsplit
         credit = f"Foto: {(urlsplit(page).hostname or '').removeprefix('www.')}" if third else "Cliché"
-    origin = "canva" if canva_design else "owner_upload"
+    origin = "stock_photo" if pexels.strip() else "canva" if canva_design else "owner_upload"
     path, hsh = storage.save(f"assets/{aid}/inline-{datetime.now().strftime('%Y%m%d%H%M%S%f')}.jpg", jpg)
     try:
         with db.tx() as c:
@@ -1001,10 +1064,10 @@ def add_inline_photo(aid: str, file: UploadFile | None = File(None), canva: str 
                                credit, alt_text, caption, content_hash, placement, sort, third_party, source_page_url,
                                render_report)
                                values (%s,'web_inline',%s,%s,%s,'image/jpeg',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning id""",
-                            [aid, w, hh, path, origin, "tuđa fotografija — dozvolu potvrđuje vlasnik" if third else "vlasnik",
+                            [aid, w, hh, path, origin, "Pexels licenca" if pexels.strip() else "tuđa fotografija — dozvolu potvrđuje vlasnik" if third else "vlasnik",
                              credit.strip(), alt.strip() or (a["headline"] or ""), caption.strip(), hsh, where, sort, third,
                              photo_checks.safe_url(page) or None,
-                             Jsonb({"input": {"from": "canva" if canva_design else "računar",
+                             Jsonb({"input": {"from": "pexels" if pexels.strip() else "canva" if canva_design else "računar",
                                               **({"canva_design": canva_design} if canva_design else {}),
                                               **({"replaces": str(old["id"])} if old else {})}})]).fetchone()
             back = st in ("approved", "scheduled")   # the DB trigger sends it back to approval and stops its jobs
