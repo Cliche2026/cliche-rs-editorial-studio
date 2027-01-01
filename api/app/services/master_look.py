@@ -206,18 +206,41 @@ def render_tiktok_excerpt(excerpt, category):
     return [_png(img)], [{"body": body, "category": cat, "heading": {"lines": []}}]
 
 
-def render_fitted(key, texts, photos, exports=None):
+def _product_base(key, photo, title_box):
+    """Keep the original product photo wholly outside the logo and title fields."""
+    w, h = MASTERS[key]["size"]
+    canvas = Image.new("RGB", (w, h), renderer._hex(PALETTE["bordo"]))
+    top, bottom = int(h * .16), title_box[1] - int(h * .035)
+    bounds = None
+    if photo:
+        im = _open(photo)
+        im.thumbnail((int(w * .96), bottom - top), Image.LANCZOS)
+        x, y = (w - im.width) // 2, top + (bottom - top - im.height) // 2
+        canvas.paste(im, (x, y))
+        bounds = [x, y, x + im.width, y + im.height]
+    renderer._draw_logo(canvas, w / 2, int(h * (.105 if key in ("ig_reel_cover", "tiktok_cover") else .065)), int(h * .022), PALETTE["champagne"])
+    return canvas, bounds
+
+
+def render_fitted(key, texts, photos, exports=None, *, product_safe=False):
     """One deterministic fit pass on every still PNG, including Canva exports.
     Preserve the Canva logo, original image and approved composition; fit text
     inside separate rectangles. The editable Canva copy remains unchanged."""
     layout = LAYOUTS[key]
     pages, report = [], []
     title_box, category_box, title_size, category_size = layout
+    if product_safe and key == "tiktok_cover":
+        title_box, category_box, title_size, category_size = LAYOUTS["ig_reel_cover"]
     def page(photo, idx, title, kicker, tb=title_box, kb=category_box, ts=title_size, ks=category_size):
-        img = _base(key, photo, exports[idx] if exports is not None else None)
+        if product_safe:
+            img, bounds = _product_base(key, photo, tb)
+        else:
+            img, bounds = _base(key, photo, exports[idx] if exports is not None else None), None
         d = ImageDraw.Draw(img)
         entries = {"title": _draw_fit(d, title, tb, "serif", ts, 32, weight=700),
                    "category": _draw_fit(d, kicker, kb, "sans", ks, 20)}
+        if product_safe:
+            entries["photo_box"] = bounds
         pages.append(_png(img))
         report.append(entries)
     page(photos.get("IMAGE"), 0, texts.get("TITLE", ""), texts.get("KICKER", ""))
