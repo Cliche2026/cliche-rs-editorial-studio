@@ -114,11 +114,12 @@ export function ApprovalDetail() {
           {tab === "social" && !working && <details className="card p-4 mb-4"><summary className="cursor-pointer font-semibold text-sm">Fotografije za mreže</summary>
             <div className="mt-3"><SocialPhotos text={{ article_id: id! }} canRebuild={!["publishing", "rejected"].includes(art.state)} /></div></details>}
           {tab === "social" && <div className="grid md:grid-cols-2 gap-4">{data.social.length === 0 ? <Empty /> : data.social.map((s: any) => <SocialCard key={s.id} s={s} onChange={refresh} />)}
-            {data.reel_cover_url && <Card title="Reel / kratki video — naslovna">
-              <img src={data.reel_cover_url} alt="Naslovna za Reel" className="w-48 rounded-lg border border-[var(--color-line)]" />
+            {(data.reel_cover_url || can(u, "edit_content")) && <Card title="Reel / kratki video — naslovna">
+              {data.reel_cover_url && <img src={data.reel_cover_url} alt="Naslovna za Reel" className="w-48 rounded-lg border border-[var(--color-line)]" />}
               {art.meta?.reel_concept && <p className="text-sm mt-3">{art.meta.reel_concept}</p>}
               <p className="text-xs text-[var(--color-muted)] mt-2">Reel se ne objavljuje automatski (nema videa). Ovu naslovnu, sa naslovom teksta na dnu, koristiš kad ga postavljaš.</p>
-              <a href={data.reel_cover_url} download className="btn btn-ghost btn-sm mt-3">Preuzmi naslovnu</a>
+              {data.reel_cover_url && <a href={data.reel_cover_url} download className="btn btn-ghost btn-sm mt-3">Preuzmi naslovnu</a>}
+              {can(u, "edit_content") && !["publishing", "rejected"].includes(art.state) && <ReelPhotoPicker id={id!} onDone={refresh} />}
               {Object.entries(data.videos || {}).map(([k, url]: any) => <div key={k} className="mt-3"><div className="label">{k === "reels_video" ? "Reels video" : "TikTok video"}</div>
                 <video src={url} controls className="w-48 rounded-lg border border-[var(--color-line)]" />
                 {art.meta?.[k]?.readability_note && <p className="text-xs text-[var(--color-warn)] mt-1">{art.meta[k].readability_note}</p>}</div>)}
@@ -252,20 +253,26 @@ function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
   const a = useAsync();
   const [open, setOpen] = useState(false);
   const [file, setFile] = useState<File | null>(null);
+  const [from, setFrom] = useState<"file" | "canva" | "pexels">("file");
+  const [remote, setRemote] = useState("");
   const [own, setOwn] = useState<"own" | "third_party">("own");
   const [page, setPage] = useState("");
   const [credit, setCredit] = useState("");
   if (!open) return <button className="btn btn-ghost justify-center" onClick={() => setOpen(true)}>Postavi svoju fotografiju</button>;
   return <div className="rounded-lg border border-[var(--color-line)] p-2 grid gap-1.5 text-xs">
     <b>Naslovna fotografija (preko celog formata, bez teksta; najmanje 1600 × 900 posle kropa 16:9)</b>
-    <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
-    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija — koristi se i na mrežama</label>
+    <select className="input" value={from} onChange={e => { const f = e.target.value as "file" | "canva" | "pexels"; setFrom(f); setRemote(""); if (f === "pexels") setOwn("third_party"); }}>
+      <option value="file">Sa računara</option><option value="canva">Iz Canve</option><option value="pexels">Pexels (besplatno)</option>
+    </select>
+    {from === "file" ? <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
+      : <input className="input text-xs" value={remote} onChange={e => setRemote(e.target.value)} placeholder={from === "pexels" ? "Pexels link fotografije" : "Canva link ili ID slike (M…)"} />}
+    <label className="flex gap-1.5 items-center"><input type="radio" disabled={from === "pexels"} checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija — koristi se i na mrežama</label>
     <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu za sajt potvrđujem pri odobravanju, a za mreže posebno</label>
-    {own === "third_party" && <><input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />
+    {own === "third_party" && <>{from !== "pexels" && <input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />}
       <input className="input text-xs" value={credit} onChange={e => setCredit(e.target.value)} placeholder="Autor / vlasnik (npr. Foto: Brend)" /></>}
-    <button className="btn btn-ghost btn-sm" disabled={a.busy || !file || (own === "third_party" && !page.trim())} onClick={() => a.run(async () => {
-      const fd = new FormData(); fd.append("file", file!);
-      const q = new URLSearchParams({ alt: file!.name, ownership: own, source_page: page.trim(), credit: credit.trim() });
+    <button className="btn btn-ghost btn-sm" disabled={a.busy || (from === "file" ? !file : !remote.trim()) || (own === "third_party" && (from === "pexels" ? !credit.trim() : !page.trim()))} onClick={() => a.run(async () => {
+      const fd = new FormData(); if (from === "file") fd.append("file", file!); else fd.append(from, remote.trim());
+      const q = new URLSearchParams({ alt: file?.name || "Naslovna fotografija", ownership: own, source_page: page.trim(), credit: credit.trim() });
       await api(`/api/articles/${id}/assets?${q}`, { method: "POST", form: fd }); setOpen(false); setFile(null); onDone();
     })}>{a.busy ? "…" : "Postavi kao naslovnu"}</button>
     <ErrorBox error={a.error} /></div>;
@@ -276,7 +283,7 @@ function UploadImage({ id, onDone }: { id: string; onDone: () => void }) {
 function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string; replaceId?: string; onDone: () => void }) {
   const a = useAsync();
   const [open, setOpen] = useState(false);
-  const [from, setFrom] = useState<"file" | "canva">("file");
+  const [from, setFrom] = useState<"file" | "canva" | "pexels">("file");
   const [file, setFile] = useState<File | null>(null);
   const [canva, setCanva] = useState("");
   const [own, setOwn] = useState<"own" | "third_party">("own");
@@ -288,18 +295,19 @@ function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string
   const heads = (body || "").split("\n").map(l => l.trim().match(/^#{2,4}\s+(.*)$/)?.[1]).filter(Boolean) as string[];
   if (!open) return <button className={`btn btn-ghost btn-sm ${replaceId ? "!py-0.5 mt-1.5" : ""}`} onClick={() => setOpen(true)}>
     {replaceId ? "Zameni sliku" : "Dodaj fotografiju u tekst"}</button>;
-  const ready = (from === "file" ? !!file : !!canva.trim()) && (own === "own" || !!page.trim());
+  const ready = (from === "file" ? !!file : !!canva.trim()) && (own === "own" || (from === "pexels" ? !!credit.trim() : !!page.trim()));
   return <div className="rounded-lg border border-[var(--color-line)] p-2 grid gap-1.5 text-xs w-full">
     <b>{replaceId ? "Nova fotografija na mestu ove" : "Fotografija u tekstu"} (bez teksta, logotipa i grafike; najmanje 800 px širine, ne uvećava se)</b>
     <div className="flex gap-3">
       <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "file"} onChange={() => setFrom("file")} /> Sa računara</label>
-      <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "canva"} onChange={() => setFrom("canva")} /> Iz Canve</label></div>
+      <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "canva"} onChange={() => { setFrom("canva"); setCanva(""); }} /> Iz Canve</label>
+      <label className="flex gap-1.5 items-center"><input type="radio" checked={from === "pexels"} onChange={() => { setFrom("pexels"); setOwn("third_party"); setCanva(""); }} /> Pexels (besplatno)</label></div>
     {from === "file" ? <input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
-      : <div className="flex gap-1.5"><input className="input text-xs flex-1" value={canva} onChange={e => setCanva(e.target.value)} placeholder="Link Canva dizajna (canva.com/design/D…) ili ID slike (M…)" />
-        <input className="input text-xs w-20" type="number" min={1} value={cpage} onChange={e => setCpage(Number(e.target.value) || 1)} title="Strana dizajna" /></div>}
-    <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija</label>
+      : <div className="flex gap-1.5"><input className="input text-xs flex-1" value={canva} onChange={e => setCanva(e.target.value)} placeholder={from === "pexels" ? "Pexels link fotografije" : "Link Canva dizajna (canva.com/design/D…) ili ID slike (M…)"} />
+        {from === "canva" && <input className="input text-xs w-20" type="number" min={1} value={cpage} onChange={e => setCpage(Number(e.target.value) || 1)} title="Strana dizajna" />}</div>}
+    <label className="flex gap-1.5 items-center"><input type="radio" disabled={from === "pexels"} checked={own === "own"} onChange={() => setOwn("own")} /> Moja (Cliché) fotografija</label>
     <label className="flex gap-1.5 items-center"><input type="radio" checked={own === "third_party"} onChange={() => setOwn("third_party")} /> Tuđa fotografija — dozvolu potvrđujem pri odobravanju</label>
-    {own === "third_party" && <><input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />
+    {own === "third_party" && <>{from !== "pexels" && <input className="input text-xs" value={page} onChange={e => setPage(e.target.value)} placeholder="https://stranica-sa-koje-je-fotografija (obavezno)" />}
       <input className="input text-xs" value={credit} onChange={e => setCredit(e.target.value)} placeholder="Autor / vlasnik (npr. Foto: Brend)" /></>}
     <input className="input text-xs" value={alt} onChange={e => setAlt(e.target.value)} placeholder="Opis fotografije (alt tekst)" />
     {!replaceId && <select className="input text-xs" value={where} onChange={e => setWhere(e.target.value)}>
@@ -307,7 +315,7 @@ function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string
       {heads.map(hd => <option key={hd} value={hd}>Na kraju odeljka: {hd}</option>)}</select>}
     <div className="flex gap-2"><button className="btn btn-ghost btn-sm" disabled={a.busy || !ready} onClick={() => a.run(async () => {
       const fd = new FormData();
-      if (from === "file") fd.append("file", file!); else fd.append("canva", canva.trim());
+      if (from === "file") fd.append("file", file!); else fd.append(from, canva.trim());
       fd.append("ownership", own); fd.append("source_page", page.trim()); fd.append("credit", credit.trim());
       fd.append("alt", alt.trim()); fd.append("placement", where);
       if (from === "canva") fd.append("canva_page", String(cpage || 1));
@@ -316,6 +324,23 @@ function InlinePhoto({ id, body, replaceId, onDone }: { id: string; body: string
     })}>{a.busy ? "…" : replaceId ? "Zameni" : "Dodaj u tekst"}</button>
       <button className="btn btn-ghost btn-sm" onClick={() => setOpen(false)}>Odustani</button></div>
     <ErrorBox error={a.error} /></div>;
+}
+
+function ReelPhotoPicker({ id, onDone }: { id: string; onDone: () => void }) {
+  const a = useAsync(); const [choice, setChoice] = useState("");
+  const { data } = useQuery<any[]>({ queryKey: ["social-photos", `article_id=${id}`], queryFn: () => api(`/api/social-photos?article_id=${id}`) });
+  const photos = (data || []).filter(x => x.kind === "own" || x.kind === "stock" || (x.networks?.instagram?.allowed && x.networks?.tiktok?.allowed));
+  return <div className="grid gap-2 mt-3">
+    <select className="input text-xs" aria-label="Izaberi fotografiju za Reel" value={choice} onChange={e => setChoice(e.target.value)}>
+      <option value="">Izaberi fotografiju za Reel</option>
+      {photos.map(x => <option key={x.hash} value={x.hash}>{x.label || x.where}</option>)}
+    </select>
+    <button className="btn btn-ghost btn-sm" disabled={a.busy || !choice} onClick={() => a.run(async () => {
+      await post(`/api/articles/${id}/reel-cover`, { photo_hash: choice }); onDone();
+    })}>Napravi samo Reels naslovnu</button>
+    <p className="text-xs text-[var(--color-muted)]">Lokalno, bez AI troška. Ne menja tekst, ostale vizuale niti objavljuje.</p>
+    <ErrorBox error={a.error} />
+  </div>;
 }
 
 /** Owner 2026-12-24: Reels/TikTok video from the CLICHÉ master — upload a clean clip (no text in the picture). */
@@ -400,12 +425,13 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
   const [selectedPhoto, setSelectedPhoto] = useState("");
   const pending = ["draft", "awaiting_approval"].includes(s.state);
   const singlePhoto = ["instagram_feed", "instagram_story", "facebook"].includes(s.channel);
+  const photoChoice = singlePhoto || ["instagram_carousel", "tiktok"].includes(s.channel);
   const network = s.channel?.startsWith("instagram") ? "instagram" : s.channel;
   const { data: availablePhotos } = useQuery({ queryKey: ["social-photos", `article_id=${s.article_id}`],
     queryFn: () => api(`/api/social-photos?article_id=${s.article_id}`),
-    enabled: !!s.article_id && pending && singlePhoto && can(u, "edit_content") });
+    enabled: !!s.article_id && pending && photoChoice && can(u, "edit_content") });
   const choices = (availablePhotos || []).filter((x: any) => x.kind === "own" || x.kind === "stock" || x.networks?.[network]?.allowed);
-  const refreshVisual = (body: any = {}) => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, body); setI(0); onChange(); });
+  const refreshVisual = (body: any = {}) => a.run(async () => { await post(`/api/social/${s.id}/refresh-visuals`, { local_only: true, ...body }); setI(0); onChange(); });
   const act = (p: string, b: any = {}) => a.run(async () => { await post(p, b); onChange(); });
   return (
     <div className="card overflow-hidden">
@@ -448,12 +474,12 @@ export function SocialCard({ s, onChange }: { s: any; onChange: () => void }) {
                 title="Izričito menja izbor fotografija i broj kartica. Ne menja copy niti objavljuje."
                 onClick={() => refreshVisual({tiktok_mode: mode, replace_photos: true})}>
                 {mode === "single" ? "TikTok: jedan vizual" : "TikTok: karusel"}</button>)}
-            {singlePhoto && choices.length > 0 && <div className="flex flex-wrap gap-2 w-full">
+            {photoChoice && choices.length > 0 && <div className="flex flex-wrap gap-2 w-full">
               <select className="input" aria-label="Izaberi novu fotografiju" value={selectedPhoto} onChange={e => setSelectedPhoto(e.target.value)}>
-                <option value="">Izaberi drugu fotografiju</option>
+                <option value="">{singlePhoto ? "Izaberi drugu fotografiju" : "Izaberi naslovnu fotografiju karusela"}</option>
                 {choices.map((x: any) => <option key={x.hash} value={x.hash}>{x.label || x.where}</option>)}
               </select>
-              <button className="btn btn-ghost btn-sm" disabled={a.busy || !selectedPhoto} onClick={() => refreshVisual({replace_photos: true, photo_hash: selectedPhoto})}>Zameni samo fotografiju</button>
+              <button className="btn btn-ghost btn-sm" disabled={a.busy || !selectedPhoto} onClick={() => refreshVisual({replace_photos: true, photo_hash: selectedPhoto, tiktok_mode: s.channel === "tiktok" && assets.length === 1 ? "single" : "carousel"})}>{singlePhoto ? "Zameni samo fotografiju" : "Zameni naslovnu fotografiju karusela"}</button>
             </div>}
           </div>}
         {s.channel === "instagram_story" && !edit && <StoryHandoff s={s} assets={assets} i={i} onChange={onChange} />}
