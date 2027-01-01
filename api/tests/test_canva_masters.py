@@ -1161,7 +1161,12 @@ def test_restore_previous_complete_carousel_uses_archived_inputs(canva, monkeypa
     ids = first.json()["asset_ids"]
     old = db.val("select render_report from visual_assets where id = %s", [ids[0]])["input"]["photos"]
     # The new article photo order deliberately chooses a different second photo.
-    db.exec("update visual_assets set sort = 3-sort where article_id = %s and social_post_id is null and format = 'web_inline'", [aid])
+    # Rows are immutable; replace the inline rows with identical stored bytes at new sort positions.
+    for row in db.all("select * from visual_assets where article_id = %s and social_post_id is null and format = 'web_inline'", [aid]):
+        db.exec("update visual_assets set active = false where id = %s", [row["id"]])
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary, sort) values (%s,'web_inline',1200,1500,%s,'image/jpeg','ai_generated','Cliché',%s,false,%s)""",
+                [aid, row["storage_path"], row["content_hash"], 3 - row["sort"]])
     second = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr, json={"replace_photos": True})
     assert second.status_code == 200, second.text
     new = db.val("select render_report from visual_assets where id = %s", [second.json()["asset_ids"][0]])["input"]["photos"]
