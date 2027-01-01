@@ -1366,10 +1366,13 @@ def _carousel_excerpt(v: dict) -> str:
             continue
         # The intro/subtitle are plain editorial text. A body fallback may contain Markdown.
         for paragraph in str(value).split("\n\n"):
+            # The simulated provider prepends a test marker, not Markdown from an article.
+            # Exclude it from the markup check, but retain the exact stored excerpt.
             paragraph = paragraph.strip()
-            if not paragraph or paragraph.startswith(("#", "|", "!", "-")):
+            plain = paragraph.removeprefix("[TEST] ")
+            if not plain or plain.startswith(("#", "|", "!", "-")):
                 continue
-            if any(x in paragraph for x in ("[", "]", "*", "http")):
+            if any(x in plain for x in ("[", "]", "*", "http")):
                 continue
             if len(paragraph) <= 280:
                 return paragraph
