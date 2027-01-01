@@ -1145,3 +1145,31 @@ def test_preserve_refresh_rejects_legacy_instead_of_silently_replacing_photo(can
     assert res.status_code == 400
     assert "postojećih vizuala" in res.json()["detail"]
     assert not canva
+
+
+def test_restore_previous_complete_carousel_uses_archived_inputs(canva, monkeypatch):
+    hdr, aid = _owner(), _article("published")
+    for i in range(3):
+        path, sha = storage.save(f"assets/{aid}/previous-source-{i}.jpg", _img(1200, 1500, (20 + 60*i, 90, 120)))
+        db.exec("""insert into visual_assets(article_id, format, width, height, storage_path, mime, origin,
+                   credit, content_hash, is_primary,sort) values (%s,%s,1200,1500,%s,'image/jpeg','ai_generated','Cliché',%s,%s,%s)""",
+                [aid, "web_featured" if i == 0 else "web_inline", path, sha, i == 0, i])
+    sp = db.val("""insert into social_posts(article_id, channel, caption, state)
+                   values (%s,'instagram_carousel','Copy karusela','awaiting_approval') returning id""", [aid])
+    first = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr, json={"replace_photos": True})
+    assert first.status_code == 200, first.text
+    ids = first.json()["asset_ids"]
+    old = db.val("select render_report from visual_assets where id = %s", [ids[0]])["input"]["photos"]
+    # The new article photo order deliberately chooses a different second photo.
+    db.exec("update visual_assets set sort = 3-sort where article_id = %s and social_post_id is null and format = 'web_inline'", [aid])
+    second = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr, json={"replace_photos": True})
+    assert second.status_code == 200, second.text
+    new = db.val("select render_report from visual_assets where id = %s", [second.json()["asset_ids"][0]])["input"]["photos"]
+    assert old != new
+    calls = len(canva)
+    monkeypatch.setattr(h, "run_agent", lambda *a, **kw: pytest.fail("No AI restore"))
+    restored = c.post(f"/api/social/{sp}/refresh-visuals", headers=hdr, json={"previous": True})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["origin"] == "template_render" and len(canva) == calls
+    assert db.val("select render_report from visual_assets where id = %s", [restored.json()["asset_ids"][0]])["input"]["photos"] == old
+    assert db.val("select caption from social_posts where id = %s", [sp]) == "Copy karusela"

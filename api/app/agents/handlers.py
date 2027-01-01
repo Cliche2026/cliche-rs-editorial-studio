@@ -1433,7 +1433,17 @@ def _saved_social_groups(sp: dict, key: str, allowed: list[dict], category: str,
         if any(i.get("photos") != inputs[0].get("photos") or i["content"] != inputs[0]["content"] for i in inputs):
             raise ValueError("Kartice nemaju isti izvorni paket; slike nisu menjane.")
         inputs = inputs[:1]
-    by_path = {x["path"]: x for x in allowed}
+    import hashlib
+    by_hash = {x["sha"]: x for x in allowed}
+    def recorded_photo(path):
+        # An immutable social-src copy may have a different path from the current article photo.
+        # Require identical bytes and use the recorded source, never the article's new selection.
+        if not path or not storage.resolve(path):
+            return None
+        data = storage.read(path)
+        match = by_hash.get(hashlib.sha256(data).hexdigest())
+        return {**match, "path": path, "data": data} if match else None
+
     groups = []
     for inp in inputs:
         paths = inp.get("photos") or {}
@@ -1443,9 +1453,10 @@ def _saved_social_groups(sp: dict, key: str, allowed: list[dict], category: str,
         if key == "tiktok_cover" and content.get("tt_role") == "excerpt":
             groups.append((content, []))
             continue
-        if any(not paths.get(f) or paths[f] not in by_path for f in fields):
+        photos = [recorded_photo(paths.get(f)) for f in fields]
+        if any(p is None for p in photos):
             raise ValueError("Originalna fotografija više nije dostupna sa važećom dozvolom. Slike nisu menjane.")
-        groups.append((content, [by_path[paths[f]] for f in fields]))
+        groups.append((content, photos))
     return groups
 
 
